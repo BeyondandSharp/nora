@@ -79,8 +79,10 @@ mod supervise;
 mod tokens;
 mod ui;
 mod upstream_client;
+mod upstream_select;
 mod url_userinfo;
 mod validation;
+mod version_order;
 
 #[cfg(test)]
 mod test_env;
@@ -526,6 +528,8 @@ pub struct AppState {
     /// OIDC validator for workload identity (CI/CD)
     pub oidc: Option<Arc<auth::OidcValidator>>,
     pub(crate) circuit_breaker: Arc<circuit_breaker::CircuitBreakerRegistry>,
+    /// Cached upstream rankings for multi-upstream selection (highest_version mode).
+    pub(crate) upstream_ranks: Arc<upstream_select::RankCache>,
     /// Single-flight coalescer for the proxy cache-miss path: collapses a
     /// thundering herd of concurrent requests for the same key into one
     /// upstream fetch (#595). In-memory and rebuildable (empty after restart).
@@ -3915,6 +3919,7 @@ async fn run_server(
         auth_failures: Arc::new(auth::AuthFailureTracker::new(5, 900)),
         oidc: oidc_validator.map(Arc::new),
         circuit_breaker: Arc::new(circuit_breaker::CircuitBreakerRegistry::new(cb_config)),
+        upstream_ranks: Arc::new(upstream_select::RankCache::new()),
         proxy_coalesce: proxy_coalesce::InflightMap::new(),
         blob_flights: proxy_coalesce::InflightMap::new(),
         package_fills: proxy_coalesce::InflightMap::new(),

@@ -10,11 +10,14 @@ use crate::proxy_coalesce::Flight;
 use crate::registry::docker_auth::{DockerAuth, TokenError};
 use crate::registry::spool::{spool_follower, SpoolFailure, SpoolFile, SpoolStatus};
 use crate::registry::{
-    content_length, sha256_of_file, stream_body_to_file, StreamOutcome, TempFileGuard,
+    content_length, record_origin, recorded_origin_url, sha256_of_file, stream_body_to_file,
+    StreamOutcome, TempFileGuard,
 };
 use crate::registry::{method_not_allowed, ProxyError, UpstreamMiss};
 use crate::secrets::expose_opt;
 use crate::storage::Storage;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{rank_upstreams, ProbeOutcome, UpstreamSelection};
 use crate::validation::{
     ends_with_ci, validate_digest, validate_docker_name, validate_docker_reference,
 };
@@ -353,6 +356,149 @@ pub(crate) fn canonicalize(
         route: Route::Chain,
         denied: deny_mode,
     }
+}
+
+/// Where copied objects from the fallback chain are stored and how long a per-repository
+/// ranking of them is trusted.
+///
+/// A positive global `metadata_ttl` applies; otherwise the longest positive per-upstream
+/// window is used. With none positive the ranking is probed on every request, matching
+/// Docker's default revalidate-every-pull behavior.
+fn docker_rank_ttl(config: &crate::config::DockerConfig) -> Duration {
+    let mut secs = if config.metadata_ttl > 0 {
+        config.metadata_ttl as u64
+    } else {
+        0
+    };
+    for upstream in &config.upstreams {
+        if let Some(ttl) = upstream.metadata_ttl {
+            if ttl > 0 {
+                secs = secs.max(ttl as u64);
+            }
+        }
+    }
+    Duration::from_secs(secs)
+}
+
+fn docker_selection_is_highest(state: &AppState) -> bool {
+    state
+        .config
+        .upstream_selection_of(crate::registry_type::RegistryType::Docker)
+        == UpstreamSelection::HighestVersion
+}
+
+fn highest_chain(state: &AppState, c: &Canonical) -> bool {
+    matches!(c.route, Route::Chain) && docker_selection_is_highest(state)
+}
+
+/// The fallback-chain upstreams of `c` in the order artifact requests try them.
+///
+/// Bound routes keep their single owner and are never ranked. A fallback chain is returned in
+/// configured order in `order` mode without probing anything; in `highest_version` mode it is
+/// ranked once per repository from the semver tags each upstream lists.
+async fn ordered_upstreams<'a>(
+    state: &'a AppState,
+    c: &Canonical,
+    coordinate: &str,
+) -> Result<Vec<&'a crate::config::DockerUpstream>, UpstreamError> {
+    let candidates = c.upstreams_to_try(&state.config.docker.upstreams);
+    if !matches!(c.route, Route::Chain) {
+        return Ok(candidates);
+    }
+    let urls: Vec<&str> = candidates.iter().map(|u| u.url.as_str()).collect();
+    let ttl = docker_rank_ttl(&state.config.docker);
+    let negative_ttl = ttl.min(Duration::from_secs(30));
+    let ranked = rank_upstreams(
+        state,
+        crate::registry_type::RegistryType::Docker,
+        coordinate,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, url| {
+            let state = state.clone();
+            let upstream = candidates.get(index).map(|u| (*u).clone());
+            let name = coordinate.to_string();
+            async move {
+                let Some(upstream) = upstream else {
+                    return Ok(ProbeOutcome::Missing);
+                };
+                match tags_from_upstream(&state, &upstream, &name).await {
+                    Ok(tags) => Ok(ProbeOutcome::Versions(tags)),
+                    Err(error) => crate::upstream_select::probe_from_proxy_error(&error, &url),
+                }
+            }
+        },
+    )
+    .await?;
+    if ranked.is_empty() {
+        // No candidate answered a usable tag list: keep the configured chain so an all-failed
+        // fetch still folds every answer into the usual UpstreamMiss.
+        return Ok(candidates);
+    }
+    Ok(ranked
+        .into_iter()
+        .filter_map(|index| candidates.get(index).copied())
+        .collect())
+}
+
+/// The storage namespaces a request may find a cached copy under before asking any upstream.
+///
+/// A bound route and `order` mode read only the request's namespace, exactly as before. In
+/// `highest_version` mode a fallback-chain copy may have been stored under the namespace of any
+/// chain upstream (the ranking winner at the time), so every chain namespace is searched.
+fn local_namespace_candidates(
+    c: &Canonical,
+    config: &crate::config::DockerConfig,
+    highest: bool,
+) -> Vec<Option<String>> {
+    if !highest {
+        return vec![c.namespace.clone()];
+    }
+    let mut namespaces: Vec<Option<String>> = Vec::new();
+    for upstream in c.upstreams_to_try(&config.upstreams) {
+        let ns = Some(upstream.resolved_namespace());
+        if !namespaces.contains(&ns) {
+            namespaces.push(ns);
+        }
+    }
+    if namespaces.is_empty() {
+        namespaces.push(c.namespace.clone());
+    }
+    namespaces
+}
+
+/// The upstream URL without userinfo and trailing slash, as `recorded_origin_url` writes it.
+fn normalized_upstream_url(url: &str) -> Option<String> {
+    let shown = crate::url_userinfo::without_userinfo(url)?;
+    Some(shown.trim_end_matches('/').to_string())
+}
+
+/// Put the upstream a cached object's provenance names first, leaving the ranked order for the
+/// rest. A provenance miss or an upstream no longer configured leaves the order untouched.
+fn order_recorded_origin_first(
+    upstreams: Vec<&crate::config::DockerUpstream>,
+    origin: Option<String>,
+) -> Vec<&crate::config::DockerUpstream> {
+    let Some(origin) = origin else {
+        return upstreams;
+    };
+    let Some(position) = upstreams.iter().position(|upstream| {
+        normalized_upstream_url(&upstream.url).as_deref() == Some(origin.as_str())
+    }) else {
+        return upstreams;
+    };
+    if position == 0 {
+        return upstreams;
+    }
+    let mut reordered = Vec::with_capacity(upstreams.len());
+    reordered.push(upstreams[position]);
+    for (index, upstream) in upstreams.into_iter().enumerate() {
+        if index != position {
+            reordered.push(upstream);
+        }
+    }
+    reordered
 }
 
 /// Open a streaming reader for a blob, trying namespaced then legacy key (#580). The one place a
@@ -1345,6 +1491,8 @@ async fn check_blob(
     let has_upstream = !c
         .upstreams_to_try(&state.config.docker.upstreams)
         .is_empty();
+    let search_namespaces =
+        local_namespace_candidates(&c, &state.config.docker, highest_chain(&state, &c));
     let name = c.name;
     let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
@@ -1361,16 +1509,31 @@ async fn check_blob(
         BlobName::Allowed => false,
     };
 
-    let (key, legacy_key) = blob_keys(c.namespace.as_deref(), &name, &local, &digest);
-    // The copy GET would serve, opened the way GET opens it; the reader is dropped unread.
-    match blob_open(&state.storage, &key, &legacy_key).await {
-        Ok((size, _reader)) => {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut opened = None;
+    for candidate_ns in &search_namespaces {
+        let (key, legacy_key) = blob_keys(candidate_ns.as_deref(), &name, &local, &digest);
+        if seen
+            .iter()
+            .any(|(known_key, known_legacy)| *known_key == key && *known_legacy == legacy_key)
+        {
+            continue;
+        }
+        seen.push((key.clone(), legacy_key.clone()));
+        // The copy GET would serve, opened the way GET opens it; the reader is dropped unread.
+        if let Ok((size, _reader)) = blob_open(&state.storage, &key, &legacy_key).await {
+            opened = Some(size);
+            break;
+        }
+    }
+    match opened {
+        Some(size) => {
             if let Some(resp) = stored_blob_refusal(&rc, &state, &name, &digest) {
                 return resp;
             }
             (StatusCode::OK, [(header::CONTENT_LENGTH, size.to_string())]).into_response()
         }
-        Err(_) => {
+        None => {
             // GET goes on to its upstreams, the first of which it asks only after the integrity
             // check of this name — a refusal it gives before any upstream answers, HEAD gives too.
             if !internal && has_upstream {
@@ -1542,10 +1705,8 @@ async fn download_blob(
     if let Some(r) = c.denied_response() {
         return r;
     }
-    let upstreams_to_try = c.upstreams_to_try(&state.config.docker.upstreams);
-    let ns = c.namespace;
-    let name = c.name;
-    let local = c.local;
+    let name = c.name.clone();
+    let local = c.local.clone();
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -1564,13 +1725,32 @@ async fn download_blob(
         BlobName::Allowed => false,
     };
 
-    let (key, legacy_key) = blob_keys(ns.as_deref(), &name, &local, &digest);
-
     // Try local storage first — streaming read, never loads full blob into RAM (#580)
-    if let Some(response) =
-        serve_local_blob(&state, &rc, &headers, &name, &digest, &key, &legacy_key).await
-    {
-        return response;
+    let search_namespaces =
+        local_namespace_candidates(&c, &state.config.docker, highest_chain(&state, &c));
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for candidate_ns in &search_namespaces {
+        let (candidate_key, candidate_legacy) =
+            blob_keys(candidate_ns.as_deref(), &name, &local, &digest);
+        if seen.iter().any(|(known_key, known_legacy)| {
+            *known_key == candidate_key && *known_legacy == candidate_legacy
+        }) {
+            continue;
+        }
+        seen.push((candidate_key.clone(), candidate_legacy.clone()));
+        if let Some(response) = serve_local_blob(
+            &state,
+            &rc,
+            &headers,
+            &name,
+            &digest,
+            &candidate_key,
+            &candidate_legacy,
+        )
+        .await
+        {
+            return response;
+        }
     }
 
     // #733/#821: an internal-namespace image's blob with no local copy is never proxied
@@ -1582,6 +1762,17 @@ async fn download_blob(
         crate::metrics::record_namespace_isolation_refused("docker");
         return blob_unknown_response(&digest);
     }
+
+    let ordered = match ordered_upstreams(&state, &c, &name).await {
+        Ok(ordered) => ordered,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    let ns = ordered
+        .first()
+        .map(|upstream| upstream.resolved_namespace())
+        .or_else(|| c.namespace.clone());
+    let (key, legacy_key) = blob_keys(ns.as_deref(), &name, &local, &digest);
+    let upstreams_to_try = ordered;
 
     let temp_dir = proxy_temp_dir(&state.config.storage.path);
 
@@ -2374,6 +2565,7 @@ async fn upload_blob(
 ///
 /// Returns `Some(Response)` on first successful upstream (or quarantine block),
 /// `None` if all upstreams failed.
+#[allow(clippy::too_many_arguments)]
 async fn try_fetch_and_cache(
     state: &AppState,
     upstreams: &[&crate::config::DockerUpstream],
@@ -2382,7 +2574,9 @@ async fn try_fetch_and_cache(
     name: &str,
     reference: &str,
     cache_key: &str,
+    storage_ns: Option<&str>,
 ) -> Option<Response> {
+    let record_provenance = docker_selection_is_highest(state);
     for (upstream, miss) in upstreams.iter().zip(misses.iter_mut()) {
         tracing::debug!(upstream_url = %upstream.url, upstream_name = %upstream_name, "Trying upstream");
         match fetch_manifest_from_upstream(
@@ -2467,6 +2661,7 @@ async fn try_fetch_and_cache(
                     {
                         let storage = state.storage.clone();
                         let key_clone = cache_key.to_string();
+                        let upstream_url = upstream.url.clone();
                         let repo_index = Arc::clone(&state.repo_index);
                         state.cache_writes.spawn("docker", async move {
                             if let Err(e) = storage.put(&key_clone, &data).await {
@@ -2474,6 +2669,10 @@ async fn try_fetch_and_cache(
                                 crate::metrics::CACHE_WRITE_ERRORS
                                     .with_label_values(&["docker", "manifest"])
                                     .inc();
+                            } else if record_provenance {
+                                if let Err(e) = record_origin(&storage, &key_clone, &upstream_url).await {
+                                    tracing::warn!(key = %key_clone, error = ?e, "failed to record docker manifest provenance");
+                                }
                             }
                             repo_index.invalidate("docker");
                         });
@@ -2482,7 +2681,11 @@ async fn try_fetch_and_cache(
                 }
 
                 // Cache manifest and create metadata (fire and forget)
-                let upstream_ns = Some(upstream.resolved_namespace());
+                let upstream_ns = match storage_ns {
+                    Some(ns) => Some(ns.to_string()),
+                    None => Some(upstream.resolved_namespace()),
+                };
+                let upstream_url = upstream.url.clone();
                 let storage = state.storage.clone();
                 let key_clone = cache_key.to_string();
                 let data_clone = data.clone();
@@ -2498,6 +2701,10 @@ async fn try_fetch_and_cache(
                         crate::metrics::CACHE_WRITE_ERRORS
                             .with_label_values(&["docker", "manifest"])
                             .inc();
+                    } else if record_provenance {
+                        if let Err(e) = record_origin(&storage, &key_clone, &upstream_url).await {
+                            tracing::warn!(key = %key_clone, error = ?e, "failed to record docker manifest provenance");
+                        }
                     }
                     let digest_key =
                         manifest_key(upstream_ns.as_deref(), &name_clone, &digest_clone);
@@ -2506,6 +2713,10 @@ async fn try_fetch_and_cache(
                         crate::metrics::CACHE_WRITE_ERRORS
                             .with_label_values(&["docker", "manifest"])
                             .inc();
+                    } else if record_provenance {
+                        if let Err(e) = record_origin(&storage, &digest_key, &upstream_url).await {
+                            tracing::warn!(key = %digest_key, error = ?e, "failed to record docker manifest provenance");
+                        }
                     }
 
                     // Extract and save metadata
@@ -2519,6 +2730,11 @@ async fn try_fetch_and_cache(
                             &name_clone,
                             &reference_clone,
                             &meta_json,
+                            if record_provenance {
+                                Some(upstream_url.as_str())
+                            } else {
+                                None
+                            },
                         )
                         .await
                         {
@@ -2534,6 +2750,11 @@ async fn try_fetch_and_cache(
                             &name_clone,
                             &digest_clone,
                             &meta_json,
+                            if record_provenance {
+                                Some(upstream_url.as_str())
+                            } else {
+                                None
+                            },
                         )
                         .await
                         {
@@ -2618,6 +2839,75 @@ async fn resolve_manifest(
                 Err(e) => Err(e),
             }
         }
+        Err(StorageError::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A stored manifest found for a request, with the copy that answered it.
+struct ResolvedManifest {
+    data: Bytes,
+    /// Served from the bare (pushed) key rather than a proxied copy.
+    hosted: bool,
+    /// The namespace of the copy that answered, `None` for a bare-key copy.
+    namespace: Option<String>,
+    /// The exact storage key that answered: its provenance sidecar names the source upstream.
+    key: String,
+}
+
+/// The stored copy that answers a manifest reference across the namespaces a request may find
+/// one under: a push record first, then each namespaced copy in search order, then the bare key.
+/// Storage errors other than `NotFound` propagate so a failed read never flips which copy answers.
+async fn resolve_manifest_in(
+    state: &AppState,
+    namespaces: &[Option<String>],
+    name: &str,
+    local: &str,
+    reference: &str,
+    pushed: Option<crate::storage::Result<PushedTag>>,
+) -> crate::storage::Result<Option<ResolvedManifest>> {
+    use crate::storage::StorageError;
+    let push_ns = namespaces.iter().find_map(|ns| ns.as_deref());
+    if consults_push_record(push_ns, name, local, reference) {
+        let pushed = match pushed {
+            Some(pushed) => pushed,
+            None => pushed_tag(&state.storage, local, reference).await,
+        };
+        if let PushedTag::Push { manifest, .. } = pushed? {
+            return Ok(Some(ResolvedManifest {
+                data: manifest,
+                hosted: true,
+                namespace: None,
+                key: manifest_key(None, local, reference),
+            }));
+        }
+    }
+    for ns in namespaces {
+        let Some(ns) = ns.as_deref() else {
+            continue;
+        };
+        let key = manifest_key(Some(ns), name, reference);
+        match state.storage.get(&key).await {
+            Ok(data) => {
+                return Ok(Some(ResolvedManifest {
+                    data,
+                    hosted: false,
+                    namespace: Some(ns.to_string()),
+                    key,
+                }))
+            }
+            Err(StorageError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let bare_key = manifest_key(None, local, reference);
+    match state.storage.get(&bare_key).await {
+        Ok(data) => Ok(Some(ResolvedManifest {
+            data,
+            hosted: true,
+            namespace: None,
+            key: bare_key,
+        })),
         Err(StorageError::NotFound) => Ok(None),
         Err(e) => Err(e),
     }
@@ -2779,10 +3069,20 @@ async fn ask_manifest_upstreams(
     name: &str,
     reference: &str,
     key: &str,
+    storage_ns: Option<&str>,
 ) -> ManifestAttempt {
     let mut misses: Vec<UpstreamMiss> = upstreams.iter().map(|_| UpstreamMiss::default()).collect();
-    if let Some(response) =
-        try_fetch_and_cache(state, upstreams, &mut misses, name, name, reference, key).await
+    if let Some(response) = try_fetch_and_cache(
+        state,
+        upstreams,
+        &mut misses,
+        name,
+        name,
+        reference,
+        key,
+        storage_ns,
+    )
+    .await
     {
         return ManifestAttempt::Found(response);
     }
@@ -2798,6 +3098,7 @@ async fn ask_manifest_upstreams(
             name,
             reference,
             key,
+            storage_ns,
         )
         .await
         {
@@ -2821,16 +3122,18 @@ async fn get_manifest(
     if let Some(r) = c.denied_response() {
         return r;
     }
-    let upstreams_to_try = c.upstreams_to_try(&state.config.docker.upstreams);
-    let ns = c.namespace;
-    let name = c.name;
-    let local = c.local;
+    let config_upstreams = c.upstreams_to_try(&state.config.docker.upstreams);
+    let ns = c.namespace.clone();
+    let name = c.name.clone();
+    let local = c.local.clone();
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
     if let Err(e) = validate_docker_reference(&reference) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
+    let highest = highest_chain(&state, &c);
+    let search_namespaces = local_namespace_candidates(&c, &state.config.docker, highest);
 
     // Whether a push answers the tag, read once: a tag that is the push's is dated by its record and
     // answered by its manifest; otherwise the date comes from the .meta.json sidecars (namespaced,
@@ -2840,7 +3143,7 @@ async fn get_manifest(
     } else {
         None
     };
-    let publish_date = match &pushed {
+    let mut publish_date = match &pushed {
         Some(Ok(PushedTag::Push { record, .. })) => {
             (record.push_timestamp > 0).then_some(record.push_timestamp as i64)
         }
@@ -2869,6 +3172,28 @@ async fn get_manifest(
             .await
         }
     };
+    // In `highest_version` a copy may live under another chain upstream's namespace, so its
+    // metadata sidecar (and publish date) may be there: check the other chain namespaces too.
+    if publish_date.is_none() && highest {
+        for candidate_ns in &search_namespaces {
+            if candidate_ns.as_deref() == ns.as_deref() {
+                continue;
+            }
+            publish_date = extract_docker_publish_date(
+                &state.storage,
+                &name,
+                &local,
+                &reference,
+                state.config.docker.upstreams.is_empty(),
+                candidate_ns.as_deref(),
+                &mut BareMeta::Unread,
+            )
+            .await;
+            if publish_date.is_some() {
+                break;
+            }
+        }
+    }
 
     // Curation check — manifests carry the image identity. #733 serve-local: an internal-namespace
     // image is operator-owned — skip curation and serve any local manifest below; block the
@@ -2892,21 +3217,19 @@ async fn get_manifest(
         }
     }
 
-    let (key, legacy_key) = manifest_keys(ns.as_deref(), &name, &local, &reference);
-
-    // Try local storage first (namespaced key, then bare-key fallback). Provenance lives in
-    // the key layout: the namespaced key only ever holds an upstream-proxied copy, while the
-    // bare key is what `put_manifest` writes — a bare-key hit is a locally pushed (hosted)
-    // manifest. (Pre-#349 flat-keyed proxy caches are consequently read as hosted; the cost
-    // is skipped tag revalidation on those legacy entries.)
+    // Try local storage first (namespaced keys in search order, then bare-key fallback).
+    // Provenance lives in the key layout: a namespaced key only ever holds an upstream-proxied
+    // copy, while the bare key is what `put_manifest` writes — a bare-key hit is a locally pushed
+    // (hosted) manifest. (Pre-#349 flat-keyed proxy caches are consequently read as hosted; the
+    // cost is skipped tag revalidation on those legacy entries.)
     // Provenance decides freshness below, so a transient storage error must fail closed
     // (500) rather than fall through to the legacy key or the proxy: an error-driven
     // fallback silently flips WHICH copy answers (proxied-current vs legacy/hosted), and
     // an error-driven proxy would resolve a hosted name against an upstream that may be
     // squatted. Only `NotFound` may advance to the next source.
-    let (cached, hosted) = match resolve_manifest(
+    let resolved = match resolve_manifest_in(
         &state,
-        ns.as_deref(),
+        &search_namespaces,
         &name,
         &local,
         &reference,
@@ -2914,8 +3237,7 @@ async fn get_manifest(
     )
     .await
     {
-        Ok(Some((data, hosted))) => (Some(data), hosted),
-        Ok(None) => (None, true),
+        Ok(resolved) => resolved,
         Err(e) => {
             tracing::error!(error = %e, name = %name, reference = %reference, "manifest read failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -2923,10 +3245,15 @@ async fn get_manifest(
     };
     // A copy under a digest reference that hashes to another digest (cached before fetches were
     // checked) is not that manifest: it is neither served nor treated as cached.
-    let cached = cached.filter(|data| content_has_digest(&reference, data));
+    let resolved = resolved.filter(|copy| content_has_digest(&reference, &copy.data));
+    let cached = resolved.as_ref().map(|copy| copy.data.clone());
+    let hosted = resolved.as_ref().is_none_or(|copy| copy.hosted);
     // A served copy's pull statistics live beside it: a bare-key (hosted) hit counts against
     // the pushed image's own metadata, a namespaced hit against the proxied copy's.
-    let served_ns = if hosted { None } else { ns.as_deref() };
+    let served_ns = resolved
+        .as_ref()
+        .and_then(|copy| (!copy.hosted).then(|| copy.namespace.clone()))
+        .flatten();
     // Digest references are immutable (content-addressed) → the cache is authoritative forever.
     // Tag references on PROXIED copies are MUTABLE: a tag can be re-pushed to point at a
     // different manifest, so a proxied tag must be revalidated against upstream before it is
@@ -2938,10 +3265,11 @@ async fn get_manifest(
     // an upstream that never had it, 404ing local images when upstream was down and
     // serve_stale off, and stale-marking every pull otherwise.
     let is_digest = reference.starts_with("sha256:");
-    let revalidate = !hosted && !upstreams_to_try.is_empty();
-    let cache_fresh = if cached.is_some() {
+    let revalidate = !hosted && !config_upstreams.is_empty();
+    let cache_fresh = if let Some(copy) = &resolved {
         let modified = if revalidate && !is_digest {
-            storage_stat_with_fallback(&state.storage, &key, &legacy_key)
+            let bare_key = manifest_key(None, &local, &reference);
+            storage_stat_with_fallback(&state.storage, &copy.key, &bare_key)
                 .await
                 .map(|m| m.modified)
         } else {
@@ -2950,7 +3278,7 @@ async fn get_manifest(
         manifest_cache_fresh(
             is_digest,
             revalidate,
-            docker_metadata_ttl(&state.config.docker, ns.as_deref()),
+            docker_metadata_ttl(&state.config.docker, copy.namespace.as_deref()),
             modified,
         )
     } else {
@@ -2960,7 +3288,14 @@ async fn get_manifest(
     // Serve fresh cache immediately
     if let Some(ref data) = cached {
         if cache_fresh {
-            return serve_cached_manifest(&state, data, &name, &local, &reference, served_ns);
+            return serve_cached_manifest(
+                &state,
+                data,
+                &name,
+                &local,
+                &reference,
+                served_ns.as_deref(),
+            );
         }
     }
 
@@ -2972,7 +3307,14 @@ async fn get_manifest(
     // lookups on locally-hosted images.
     if internal {
         if let Some(ref data) = cached {
-            return serve_cached_manifest(&state, data, &name, &local, &reference, served_ns);
+            return serve_cached_manifest(
+                &state,
+                data,
+                &name,
+                &local,
+                &reference,
+                served_ns.as_deref(),
+            );
         }
         crate::metrics::record_namespace_isolation_refused("docker");
         return manifest_unknown_response(&name, &reference);
@@ -2981,14 +3323,41 @@ async fn get_manifest(
     // A tag that no upstream has is remembered for `miss_ttl` seconds (#1192), so a repeat is
     // answered without asking again. Only a tag with no stored copy takes that shortcut: a copy
     // goes through the upstreams as before and, failing them, through the stale path below.
-    let miss_key = miss_key(ns.as_deref(), &name, &reference);
+    let now = std::time::Instant::now();
     if cached.is_none()
-        && state
-            .manifest_misses
-            .is_fresh(&miss_key, std::time::Instant::now())
+        && search_namespaces.iter().any(|candidate_ns| {
+            state
+                .manifest_misses
+                .is_fresh(&miss_key(candidate_ns.as_deref(), &name, &reference), now)
+        })
     {
         return manifest_unknown_response(&name, &reference);
     }
+
+    // Rank the fallback chain (a no-op with no probe in `order` mode) and, in
+    // `highest_version` mode, let the stored copy's recorded origin answer first. A refusal of
+    // the egress guard while ranking is final.
+    let ordered = match ordered_upstreams(&state, &c, &name).await {
+        Ok(ordered) => ordered,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    let ordered = if docker_selection_is_highest(&state) {
+        let origin = match &resolved {
+            Some(copy) => recorded_origin_url(&state.storage, &copy.key).await,
+            None => None,
+        };
+        order_recorded_origin_first(ordered, origin)
+    } else {
+        ordered
+    };
+    let storage_ns = ordered
+        .first()
+        .map(|upstream| upstream.resolved_namespace());
+    let effective_ns = storage_ns.clone().or_else(|| ns.clone());
+    let (key, _legacy_key) = manifest_keys(effective_ns.as_deref(), &name, &local, &reference);
+    let upstreams_to_try = ordered;
+    let miss_key = miss_key(effective_ns.as_deref(), &name, &reference);
+    let flight_storage_ns = if highest { storage_ns.clone() } else { None };
 
     // Try upstream proxies (always if no cache, or if cache is stale). Concurrent requests for the
     // same tag share one round of upstream requests: the leader asks, and a waiter takes the
@@ -3002,6 +3371,7 @@ async fn get_manifest(
     let flight_upstreams = upstreams_to_try.clone();
     let (flight_name, flight_reference, flight_key) =
         (name.clone(), reference.clone(), key.clone());
+    let request_storage_ns = flight_storage_ns.clone();
     let flight_miss_key = miss_key.clone();
     let (attempt, _lease) = match state
         .manifest_flights
@@ -3016,6 +3386,7 @@ async fn get_manifest(
                     &flight_name,
                     &flight_reference,
                     &flight_key,
+                    request_storage_ns.as_deref(),
                 )
                 .await;
                 let share = match &attempt {
@@ -3054,7 +3425,15 @@ async fn get_manifest(
             return crate::upstream_client::refused_response();
         }
         Some(Flight::Follower(_)) | None => (
-            ask_manifest_upstreams(&state, &upstreams_to_try, &name, &reference, &key).await,
+            ask_manifest_upstreams(
+                &state,
+                &upstreams_to_try,
+                &name,
+                &reference,
+                &key,
+                flight_storage_ns.as_deref(),
+            )
+            .await,
             None,
         ),
     };
@@ -3075,8 +3454,14 @@ async fn get_manifest(
                 reference = %reference,
                 "Upstream failed, serving stale cached manifest"
             );
-            let mut response =
-                serve_cached_manifest(&state, data, &name, &local, &reference, served_ns);
+            let mut response = serve_cached_manifest(
+                &state,
+                data,
+                &name,
+                &local,
+                &reference,
+                served_ns.as_deref(),
+            );
             response.headers_mut().insert(
                 axum::http::header::HeaderName::from_static("x-nora-stale"),
                 axum::http::header::HeaderValue::from_static("true"),
@@ -3300,6 +3685,8 @@ async fn put_manifest(
     if let Some(r) = c.denied_response() {
         return r;
     }
+    let chain_namespaces =
+        local_namespace_candidates(&c, &state.config.docker, highest_chain(&state, &c));
     let name = c.name;
     let local = c.local;
     let ns = c.namespace;
@@ -3377,7 +3764,9 @@ async fn put_manifest(
     let mut metadata = extract_metadata(&body, &state.storage, &local).await;
     metadata.pushed_digest = Some(digest.clone());
     if let Ok(meta_json) = serde_json::to_vec(&metadata) {
-        if let Err(e) = write_manifest_meta(&state, None, &local, &reference, &meta_json).await {
+        if let Err(e) =
+            write_manifest_meta(&state, None, &local, &reference, &meta_json, None).await
+        {
             tracing::warn!(name = %name, reference = %reference, error = %e, "cache write failed (push metadata by tag)");
             crate::metrics::CACHE_WRITE_ERRORS
                 .with_label_values(&["docker", "metadata"])
@@ -3385,7 +3774,7 @@ async fn put_manifest(
         }
 
         // Also save metadata by digest
-        if let Err(e) = write_manifest_meta(&state, None, &local, &digest, &meta_json).await {
+        if let Err(e) = write_manifest_meta(&state, None, &local, &digest, &meta_json, None).await {
             tracing::warn!(name = %name, digest = %digest, error = %e, "cache write failed (push metadata by digest)");
             crate::metrics::CACHE_WRITE_ERRORS
                 .with_label_values(&["docker", "metadata"])
@@ -3395,9 +3784,11 @@ async fn put_manifest(
 
     // A push takes its tag back from the upstream: the proxied copy of this tag goes, with its
     // metadata (this handler holds the manifest lock; the metadata lock is taken after it).
-    if let Some(ns) = ns.as_deref() {
-        if manifest_key(Some(ns), &name, &reference) != key {
-            delete_proxied_tag(&state, ns, &name, &reference).await;
+    for candidate_ns in &chain_namespaces {
+        if let Some(candidate_ns) = candidate_ns.as_deref() {
+            if manifest_key(Some(candidate_ns), &name, &reference) != key {
+                delete_proxied_tag(&state, candidate_ns, &name, &reference).await;
+            }
         }
     }
 
@@ -3418,9 +3809,11 @@ async fn put_manifest(
     ));
     state.repo_index.invalidate("docker");
     // The tag exists here now, so a miss remembered for it no longer applies (#1192).
-    state
-        .manifest_misses
-        .forget(&miss_key(ns.as_deref(), &name, &reference));
+    for candidate_ns in &chain_namespaces {
+        state
+            .manifest_misses
+            .forget(&miss_key(candidate_ns.as_deref(), &name, &reference));
+    }
 
     let location = format!("/v2/{}/manifests/{}", repository, reference);
     (
@@ -3448,10 +3841,10 @@ async fn list_tags(
     if let Some(r) = c.denied_response() {
         return r;
     }
-    let upstreams_to_try = c.upstreams_to_try(&state.config.docker.upstreams);
-    let ns = c.namespace;
-    let name = c.name;
-    let local = c.local;
+    let highest = highest_chain(&state, &c);
+    let mut ns = c.namespace.clone();
+    let name = c.name.clone();
+    let local = c.local.clone();
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -3481,11 +3874,11 @@ async fn list_tags(
         }
     }
     let legacy_prefix = manifest_prefix(None, &local);
-    let prefix = ns.as_deref().map_or_else(
+    let initial_prefix = ns.as_deref().map_or_else(
         || legacy_prefix.clone(),
         |ns| manifest_prefix(Some(ns), &name),
     );
-    let mut keys = match state.storage.list(&prefix).await {
+    let mut keys = match state.storage.list(&initial_prefix).await {
         Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e.operator_detail(), "docker: failed to list manifests for tags");
@@ -3497,7 +3890,7 @@ async fn list_tags(
     // answered from local storage alone, so the upstream is not asked. The legacy keys are
     // listed here whether or not a namespace separates them, and a failure to list them is a
     // failure to know whether the name is hosted, so it answers 503 as the namespaced list does.
-    let legacy_keys = if prefix != legacy_prefix {
+    let legacy_keys = if initial_prefix != legacy_prefix {
         match state.storage.list(&legacy_prefix).await {
             Ok(legacy_keys) => legacy_keys,
             Err(e) => {
@@ -3513,6 +3906,31 @@ async fn list_tags(
             .and_then(tag_from_manifest_file)
             .is_some()
     });
+    let mut prefix = initial_prefix;
+    let mut upstreams_to_try = Vec::new();
+    if !(internal || hosted) {
+        let ordered = match ordered_upstreams(&state, &c, &name).await {
+            Ok(ordered) => ordered,
+            Err(_) => return crate::upstream_client::refused_response(),
+        };
+        if highest {
+            if let Some(winner) = ordered.first() {
+                let winner_ns = winner.resolved_namespace();
+                if Some(winner_ns.as_str()) != ns.as_deref() {
+                    ns = Some(winner_ns);
+                    prefix = manifest_prefix(ns.as_deref(), &name);
+                    keys = match state.storage.list(&prefix).await {
+                        Ok(k) => k,
+                        Err(e) => {
+                            tracing::error!(error = %e.operator_detail(), "docker: failed to list winning manifests for tags");
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                    };
+                }
+            }
+        }
+        upstreams_to_try = ordered;
+    }
     // Also include legacy non-namespaced keys during migration
     if prefix != legacy_prefix {
         keys.extend(legacy_keys);
@@ -3529,8 +3947,18 @@ async fn list_tags(
         })
         .collect();
     let mut miss = UpstreamMiss::default();
-    let remote = if internal || hosted {
+    let remote = if internal || hosted || upstreams_to_try.is_empty() {
         Vec::new()
+    } else if highest {
+        match elected_tags(&state, &upstreams_to_try, &name).await {
+            Ok(listed) => listed,
+            Err(errors) => {
+                for error in &errors {
+                    miss.record(error);
+                }
+                Vec::new()
+            }
+        }
     } else {
         list_upstream_tags(&state, &upstreams_to_try, &name, &mut miss).await
     };
@@ -3601,6 +4029,27 @@ async fn list_upstream_tags(
         }
     }
     tags
+}
+
+/// The tags of the one upstream a `highest_version` listing elects: the first one, in ranked
+/// order, that answers. Their tags are not merged with another upstream's. When every ranked
+/// upstream fails, all failures are returned so the caller folds them into the usual miss.
+async fn elected_tags(
+    state: &AppState,
+    upstreams: &[&crate::config::DockerUpstream],
+    name: &str,
+) -> Result<Vec<String>, Vec<ProxyError>> {
+    let mut errors = Vec::new();
+    for upstream in upstreams {
+        match tags_from_upstream(state, upstream, name).await {
+            Ok(tags) => return Ok(tags),
+            Err(error) => {
+                tracing::debug!(error = ?error, upstream = %upstream.url, name = %name, "Docker tag list failed for upstream");
+                errors.push(error);
+            }
+        }
+    }
+    Err(errors)
 }
 
 /// One upstream's tags for a name. A short name is also the official image of Docker Hub, and a
@@ -3686,11 +4135,18 @@ async fn write_manifest_meta(
     name: &str,
     reference: &str,
     json: &[u8],
+    origin: Option<&str>,
 ) -> crate::storage::Result<()> {
     let key = manifest_meta_key(ns, name, reference);
     let lock = state.publish_lock(&key);
     let _guard = lock.lock().await;
-    state.storage.put(&key, json).await
+    state.storage.put(&key, json).await?;
+    if let Some(origin) = origin {
+        if let Err(e) = record_origin(&state.storage, &key, origin).await {
+            tracing::warn!(key = %key, error = ?e, "failed to record docker metadata provenance");
+        }
+    }
+    Ok(())
 }
 
 /// Delete a manifest — the namespaced copy and the bare one (`both`), or the namespaced copy
@@ -4354,6 +4810,7 @@ fn spawn_blob_spool(
         target.digest.to_string(),
         target.upstream_url.to_string(),
     );
+    let record_provenance = docker_selection_is_highest(&state);
 
     let read_timeout = state.config.docker.read_timeout;
     let progress = Arc::new(progress);
@@ -4418,6 +4875,11 @@ fn spawn_blob_spool(
         {
             Ok(()) => {
                 fetched._guard.disarm();
+                if record_provenance {
+                    if let Err(e) = record_origin(&state.storage, &key, &upstream).await {
+                        tracing::warn!(key = %key, error = ?e, "failed to record docker blob provenance");
+                    }
+                }
                 state.repo_index.invalidate("docker");
             }
             Err(e) => {
@@ -15389,6 +15851,530 @@ mod integration_tests {
         let parsed: crate::config::DockerConfig = toml::from_str("miss_ttl = 60\n").unwrap();
         assert_eq!(parsed.miss_ttl, 60);
         assert_eq!(crate::config::DockerConfig::default().miss_ttl, 30);
+    }
+
+    /// A fallback-chain upstream for the multi-upstream tests.
+    fn chain_upstream(
+        url: String,
+        namespace: &str,
+        metadata_ttl: Option<i64>,
+    ) -> crate::config::DockerUpstream {
+        crate::config::DockerUpstream {
+            url,
+            auth: None,
+            namespace: Some(namespace.to_string()),
+            prefix: None,
+            namespaces: Vec::new(),
+            metadata_ttl,
+        }
+    }
+
+    fn multi_manifest(marker: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "size": 0,
+                "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "layers": [],
+            "annotations": { "marker": marker }
+        }))
+        .unwrap()
+    }
+
+    async fn mount_multi_tags(server: &wiremock::MockServer, image: &str, tags: &[&str]) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{image}/tags/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": image,
+                "tags": tags
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_multi_manifest(
+        server: &wiremock::MockServer,
+        image: &str,
+        tag: &str,
+        status: u16,
+        body: &[u8],
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let template = if status == 200 {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                .set_body_bytes(body.to_vec())
+        } else {
+            ResponseTemplate::new(status)
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{image}/manifests/{tag}")))
+            .respond_with(template)
+            .mount(server)
+            .await;
+    }
+
+    async fn wait_for_key(ctx: &crate::test_helpers::TestContext, key: &str) {
+        for _ in 0..300 {
+            if ctx.state.storage.get(key).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("key {key} was not cached");
+    }
+
+    async fn wait_for_origin(ctx: &crate::test_helpers::TestContext, key: &str) -> Option<String> {
+        for _ in 0..300 {
+            if let Some(origin) = super::recorded_origin_url(&ctx.state.storage, key).await {
+                return Some(origin);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    /// `highest_version`: the upstream whose tags list carries the higher version wins the
+    /// manifest, its copy is stored under its own namespace with provenance, and no bytes or
+    /// host from the losing upstream reach the response.
+    #[tokio::test]
+    async fn docker_highest_version_serves_the_higher_version_upstream() {
+        use crate::config::UpstreamSelection;
+        use wiremock::MockServer;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        let loser = multi_manifest("loser-a");
+        let winner = multi_manifest("winner-b");
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0"]).await;
+        mount_multi_manifest(&a, image, "latest", 200, &loser).await;
+        mount_multi_manifest(&b, image, "latest", 200, &winner).await;
+        // A's manifest would name its own host if it ever leaked into an answer.
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let expected_origin = b_url.trim_end_matches('/').to_string();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.docker.upstreams = vec![
+                chain_upstream(a_url.clone(), "ns-a", None),
+                chain_upstream(b_url, "ns-b", None),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        assert_eq!(body.as_ref(), winner.as_slice());
+        assert!(!String::from_utf8_lossy(&body).contains("loser-a"));
+        let key = super::manifest_key(Some("ns-b"), image, "latest");
+        wait_for_key(&ctx, &key).await;
+        assert_eq!(
+            wait_for_origin(&ctx, &key).await.as_deref(),
+            Some(expected_origin.as_str())
+        );
+        // A was asked only for its tag probe, never for the manifest.
+        assert_eq!(
+            a.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().contains("/manifests/"))
+                .count(),
+            0
+        );
+    }
+
+    /// Equal (or unparseable) versions fall back to the written order.
+    #[tokio::test]
+    async fn docker_highest_version_ties_and_unknown_versions_keep_written_order() {
+        use crate::config::UpstreamSelection;
+        use wiremock::MockServer;
+        for (a_tags, b_tags) in [
+            (&["1.0.0"][..], &["1.0.0"][..]),
+            (&["latest"][..], &["stable"][..]),
+        ] {
+            let (a, b) = (MockServer::start().await, MockServer::start().await);
+            let image = "org/image";
+            let first = multi_manifest("first-a");
+            let second = multi_manifest("second-b");
+            mount_multi_tags(&a, image, a_tags).await;
+            mount_multi_tags(&b, image, b_tags).await;
+            mount_multi_manifest(&a, image, "latest", 200, &first).await;
+            mount_multi_manifest(&b, image, "latest", 200, &second).await;
+            let (a_url, b_url) = (a.uri(), b.uri());
+            let ctx = create_test_context_with_config(move |cfg| {
+                cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+                cfg.docker.upstreams = vec![
+                    chain_upstream(a_url.clone(), "ns-a", None),
+                    chain_upstream(b_url.clone(), "ns-b", None),
+                ];
+            });
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/v2/org/image/manifests/latest",
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{a_tags:?} {b_tags:?}");
+            assert_eq!(
+                body_bytes(resp).await.as_ref(),
+                first.as_slice(),
+                "{a_tags:?} {b_tags:?}"
+            );
+            assert_eq!(
+                b.received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.url.path().contains("/manifests/"))
+                    .count(),
+                0,
+                "the later upstream answered a tie: {a_tags:?} {b_tags:?}"
+            );
+        }
+    }
+
+    /// The ranking winner lacking the requested tag, or failing it with 5xx, falls back along
+    /// the ranking to the next upstream.
+    #[tokio::test]
+    async fn docker_highest_version_falls_back_when_the_winner_misses_or_fails() {
+        use crate::config::UpstreamSelection;
+        use wiremock::MockServer;
+        for winner_status in [404u16, 500u16] {
+            let (a, b) = (MockServer::start().await, MockServer::start().await);
+            let image = "org/image";
+            let fallback = multi_manifest("fallback-a");
+            mount_multi_tags(&a, image, &["1.0.0"]).await;
+            mount_multi_tags(&b, image, &["2.0.0"]).await;
+            mount_multi_manifest(&a, image, "1.0.0", 200, &fallback).await;
+            mount_multi_manifest(&b, image, "1.0.0", winner_status, &[]).await;
+            let (a_url, b_url) = (a.uri(), b.uri());
+            let ctx = create_test_context_with_config(move |cfg| {
+                cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+                cfg.docker.serve_stale = false;
+                cfg.docker.upstreams = vec![
+                    chain_upstream(a_url.clone(), "ns-a", None),
+                    chain_upstream(b_url.clone(), "ns-b", None),
+                ];
+            });
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/v2/org/image/manifests/1.0.0",
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "winner {winner_status}");
+            assert_eq!(
+                body_bytes(resp).await.as_ref(),
+                fallback.as_slice(),
+                "winner {winner_status}"
+            );
+        }
+    }
+
+    /// In `highest_version` the tags listing answers with the ranking winner's tags only, not
+    /// a merge with the other upstreams.
+    #[tokio::test]
+    async fn docker_highest_version_tags_list_returns_only_the_winner() {
+        use crate::config::UpstreamSelection;
+        use wiremock::MockServer;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        mount_multi_tags(&a, image, &["1.0.0", "1.5.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0", "2.1.0"]).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.docker.upstreams = vec![
+                chain_upstream(a_url.clone(), "ns-a", None),
+                chain_upstream(b_url.clone(), "ns-b", None),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/org/image/tags/list",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("2.1.0") && text.contains("2.0.0"), "{text}");
+        assert!(!text.contains("1.5.0") && !text.contains("1.0.0"), "{text}");
+    }
+
+    /// Each upstream receives only its own configured credential, including on the ranking
+    /// probe and the artifact fetch.
+    #[tokio::test]
+    async fn docker_upstream_credentials_stay_with_their_own_upstream() {
+        use crate::config::UpstreamSelection;
+        use crate::secrets::ProtectedString;
+        use base64::Engine as _;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let encode = |raw: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            )
+        };
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        let winner = multi_manifest("winner-b");
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0"]).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{image}/manifests/latest")))
+            .and(header("authorization", encode("user:b").as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                    .set_body_bytes(winner.clone()),
+            )
+            .mount(&b)
+            .await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.docker.upstreams = vec![
+                crate::config::DockerUpstream {
+                    url: a_url.clone(),
+                    auth: Some(ProtectedString::from("user:a")),
+                    namespace: Some("ns-a".to_string()),
+                    prefix: None,
+                    namespaces: Vec::new(),
+                    metadata_ttl: None,
+                },
+                crate::config::DockerUpstream {
+                    url: b_url.clone(),
+                    auth: Some(ProtectedString::from("user:b")),
+                    namespace: Some("ns-b".to_string()),
+                    prefix: None,
+                    namespaces: Vec::new(),
+                    metadata_ttl: None,
+                },
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), winner.as_slice());
+        for (server, own) in [(&a, encode("user:a")), (&b, encode("user:b"))] {
+            let requests = server.received_requests().await.unwrap();
+            assert!(!requests.is_empty());
+            for request in requests {
+                let got = request
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                assert_eq!(got, own.as_str(), "{}", request.url.path());
+            }
+        }
+    }
+
+    /// Within the ranking TTL the tag list is probed once: a second request for another tag of
+    /// the same repository asks no upstream for a probe again.
+    #[tokio::test]
+    async fn docker_rank_is_probed_once_within_its_ttl() {
+        use crate::config::UpstreamSelection;
+        use wiremock::MockServer;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        let one = multi_manifest("one-b");
+        let two = multi_manifest("two-b");
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0"]).await;
+        mount_multi_manifest(&a, image, "1.0.0", 404, &[]).await;
+        mount_multi_manifest(&a, image, "2.0.0", 404, &[]).await;
+        mount_multi_manifest(&b, image, "1.0.0", 200, &one).await;
+        mount_multi_manifest(&b, image, "2.0.0", 200, &two).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.docker.upstreams = vec![
+                chain_upstream(a_url.clone(), "ns-a", Some(60)),
+                chain_upstream(b_url.clone(), "ns-b", Some(60)),
+            ];
+        });
+        for tag in ["1.0.0", "2.0.0"] {
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                &format!("/v2/org/image/manifests/{tag}"),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{tag}");
+        }
+        for server in [&a, &b] {
+            let probes = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().ends_with("/tags/list"))
+                .count();
+            assert_eq!(probes, 1, "a ranking probe repeated inside its TTL");
+        }
+    }
+
+    /// `order` mode (the default) asks no upstream for a tag probe and keeps first-success
+    /// failover in written order.
+    #[tokio::test]
+    async fn docker_order_mode_makes_no_extra_upstream_requests() {
+        use wiremock::MockServer;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        let manifest = multi_manifest("first-a");
+        mount_multi_manifest(&a, image, "latest", 200, &manifest).await;
+        mount_multi_manifest(&b, image, "latest", 200, &multi_manifest("second-b")).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                chain_upstream(a_url.clone(), "ns-a", None),
+                chain_upstream(b_url.clone(), "ns-b", None),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), manifest.as_slice());
+        let a_paths: Vec<String> = a
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(a_paths, vec!["/v2/org/image/manifests/latest"]);
+        assert!(b.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A prefix-bound upstream is never ranked or fallen back from, even under
+    /// `highest_version`.
+    #[tokio::test]
+    async fn docker_bound_route_never_ranks_or_falls_back() {
+        use crate::config::UpstreamSelection;
+        use wiremock::MockServer;
+        let (bound, fallback) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        let manifest = multi_manifest("bound");
+        mount_multi_manifest(&bound, image, "latest", 200, &manifest).await;
+        mount_multi_manifest(&fallback, image, "latest", 200, &multi_manifest("fallback")).await;
+        let (bound_url, fallback_url) = (bound.uri(), fallback.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.docker.upstreams = vec![
+                crate::config::DockerUpstream {
+                    url: bound_url.clone(),
+                    auth: None,
+                    namespace: Some("ns-bound".to_string()),
+                    prefix: Some("hub".to_string()),
+                    namespaces: Vec::new(),
+                    metadata_ttl: None,
+                },
+                chain_upstream(fallback_url.clone(), "ns-fallback", None),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/hub/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), manifest.as_slice());
+        let bound_paths: Vec<String> = bound
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(bound_paths, vec!["/v2/org/image/manifests/latest"]);
+        assert!(fallback.received_requests().await.unwrap().is_empty());
+    }
+
+    /// A blob request follows the ranked chain to the winner and records its provenance.
+    #[tokio::test]
+    async fn docker_highest_version_blob_comes_from_the_winner() {
+        use crate::config::UpstreamSelection;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        let bytes = b"winner-layer-bytes".to_vec();
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&bytes)));
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0"]).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{image}/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .mount(&a)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{image}/blobs/{digest}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.clone()))
+            .mount(&b)
+            .await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let expected_origin = b_url.trim_end_matches('/').to_string();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.docker.upstreams = vec![
+                chain_upstream(a_url.clone(), "ns-a", None),
+                chain_upstream(b_url, "ns-b", None),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/v2/{image}/blobs/{digest}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), bytes.as_slice());
+        let blob_key = super::blob_key(Some("ns-b"), image, &digest);
+        wait_for_key(&ctx, &blob_key).await;
+        assert_eq!(
+            wait_for_origin(&ctx, &blob_key).await.as_deref(),
+            Some(expected_origin.as_str())
+        );
+        assert_eq!(
+            a.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().contains("/blobs/"))
+                .count(),
+            0
+        );
     }
 }
 

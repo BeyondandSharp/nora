@@ -19,10 +19,14 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
+use crate::circuit_breaker::BreakerScope;
 use crate::config::registry::RepoProxyEntry;
-use crate::config::UpstreamAuth;
+use crate::config::{UpstreamAuth, UpstreamSelection};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
+use crate::registry_type::RegistryType;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{probe_from_proxy_error, ProbeOutcome};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -38,6 +42,7 @@ use rpm::PackageMetadata;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::io::Write;
+use std::time::Duration;
 
 /// Dashboard index: group stored .rpm files by repository name.
 pub const INDEX_PATTERN: (&str, &str) = ("rpm/", ".rpm");
@@ -888,6 +893,7 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
                     &Repomd(repo),
                     served,
                     content_type(path),
+                    None,
                 )
                 .await
             }
@@ -905,10 +911,7 @@ fn proxy_file<'a>(
     path: &str,
 ) -> Option<crate::registry::RepoProxyFile<'a>> {
     let key = package_key(repo, path);
-    if !crate::registry::rpm_upstream_path_ok(path)
-        || validate_storage_key(&key).is_err()
-        || path.starts_with(META_DIR)
-    {
+    if !proxied_path_ok(repo, path) {
         return None;
     }
     Some(crate::registry::RepoProxyFile {
@@ -922,7 +925,682 @@ fn proxy_file<'a>(
         timeout_secs: state.config.rpm.proxy_timeout,
         content_type: content_type(path),
         rate_limited_upstream: state.config.rpm.upstream_429_retryable.then(|| entry.url()),
+        breaker_upstream: None,
     })
+}
+
+fn proxied_path_ok(repo: &str, path: &str) -> bool {
+    let key = package_key(repo, path);
+    crate::registry::rpm_upstream_path_ok(path)
+        && validate_storage_key(&key).is_ok()
+        && !path.starts_with(META_DIR)
+}
+
+const MAX_PRIMARY_XML_BYTES: usize = 64 * 1024 * 1024;
+
+fn rpm_selects_highest(state: &AppState) -> bool {
+    state.config.upstream_selection_of(RegistryType::Rpm) == UpstreamSelection::HighestVersion
+}
+
+fn rpm_attr_value(element: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in element.attributes().with_checks(true) {
+        let attr = attr.ok()?;
+        if attr.key.as_ref() == key {
+            let raw = std::str::from_utf8(&attr.value).ok()?;
+            return quick_xml::escape::unescape(raw)
+                .ok()
+                .map(|v| v.into_owned());
+        }
+    }
+    None
+}
+
+fn parse_repomd_revision(body: &[u8]) -> Option<String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(body);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(element) => {
+                if depth == 1 && element.local_name().as_ref() == b"revision" {
+                    let text = reader.read_text(element.name()).ok()?;
+                    let decoded = text.decode().ok()?;
+                    let unescaped = quick_xml::escape::unescape(&decoded).ok()?;
+                    let revision = unescaped.trim().to_string();
+                    return (!revision.is_empty()).then_some(revision);
+                }
+                depth += 1;
+            }
+            Event::Empty(_) => {}
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+struct RepomdEntry {
+    kind: Option<String>,
+    href: String,
+    checksum: Option<Sha256Hex>,
+}
+
+fn parse_repomd_entries(body: &[u8]) -> Vec<RepomdEntry> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(body);
+    let mut entries = Vec::new();
+    let mut current: Option<RepomdEntry> = None;
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                let name = element.local_name();
+                if depth == 1 && name.as_ref() == b"data" {
+                    current = Some(RepomdEntry {
+                        kind: rpm_attr_value(&element, b"type"),
+                        href: String::new(),
+                        checksum: None,
+                    });
+                } else if current.is_some() && name.as_ref() == b"location" {
+                    if let Some(href) = rpm_attr_value(&element, b"href") {
+                        if let Some(entry) = current.as_mut() {
+                            entry.href = href;
+                        }
+                    }
+                } else if current.is_some() && name.as_ref() == b"checksum" {
+                    let sha256 = rpm_attr_value(&element, b"type").as_deref() == Some("sha256");
+                    if sha256 {
+                        if let Ok(text) = reader.read_text(element.name()) {
+                            if let Ok(decoded) = text.decode() {
+                                if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
+                                    if let Some(entry) = current.as_mut() {
+                                        entry.checksum = Sha256Hex::parse(unescaped.trim());
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(element)) => {
+                if current.is_some() && element.local_name().as_ref() == b"location" {
+                    if let Some(href) = rpm_attr_value(&element, b"href") {
+                        if let Some(entry) = current.as_mut() {
+                            entry.href = href;
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(element)) => {
+                if depth == 2 && element.local_name().as_ref() == b"data" {
+                    if let Some(entry) = current.take() {
+                        if !entry.href.is_empty() {
+                            entries.push(entry);
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    entries
+}
+
+fn gunzip_capped(data: &[u8], cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() <= cap).then_some(out)
+}
+
+fn parse_primary_package_checksums(xml: &[u8]) -> std::collections::BTreeMap<String, Sha256Hex> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut map = std::collections::BTreeMap::new();
+    let mut depth = 0usize;
+    let mut package_depth: Option<usize> = None;
+    let mut href: Option<String> = None;
+    let mut checksum: Option<Sha256Hex> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                let name = element.local_name();
+                if package_depth.is_none() && name.as_ref() == b"package" {
+                    package_depth = Some(depth);
+                    href = None;
+                    checksum = None;
+                } else if package_depth.is_some() && name.as_ref() == b"location" {
+                    href = rpm_attr_value(&element, b"href");
+                } else if package_depth.is_some()
+                    && name.as_ref() == b"checksum"
+                    && rpm_attr_value(&element, b"type").as_deref() == Some("sha256")
+                {
+                    if let Ok(text) = reader.read_text(element.name()) {
+                        if let Ok(decoded) = text.decode() {
+                            if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
+                                checksum = Sha256Hex::parse(unescaped.trim());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(element)) => {
+                if package_depth.is_some() && element.local_name().as_ref() == b"location" {
+                    href = rpm_attr_value(&element, b"href");
+                }
+            }
+            Ok(Event::End(element)) => {
+                if element.local_name().as_ref() == b"package"
+                    && package_depth.is_some_and(|package| depth == package + 1)
+                {
+                    if let (Some(href), Some(checksum)) = (href.take(), checksum.take()) {
+                        map.insert(href, checksum);
+                    }
+                    package_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    map
+}
+
+async fn rpm_probe_generation(
+    state: &AppState,
+    upstream: &str,
+    auth: Option<&str>,
+) -> Result<ProbeOutcome, UpstreamError> {
+    let url = format!("{}/{REPOMD}", upstream.trim_end_matches('/'));
+    let scope = BreakerScope::upstream(RegistryType::Rpm, upstream);
+    let on_429 = if state.config.rpm.upstream_429_retryable {
+        crate::registry::On429::RateLimited
+    } else {
+        crate::registry::On429::NotFound
+    };
+    match crate::registry::proxy_fetch_on_429(
+        &state.http_client,
+        &url,
+        Duration::from_secs(state.config.rpm.proxy_timeout),
+        auth.map(UpstreamAuth::Basic),
+        &state.circuit_breaker,
+        scope,
+        on_429,
+    )
+    .await
+    {
+        Ok(data) => match parse_repomd_revision(&data) {
+            Some(revision)
+                if crate::version_order::compare_repo_generation(
+                    RegistryType::Rpm,
+                    &revision,
+                    &revision,
+                )
+                .is_some() =>
+            {
+                Ok(ProbeOutcome::Versions(vec![revision]))
+            }
+            _ => Ok(ProbeOutcome::Unknown),
+        },
+        Err(error) => probe_from_proxy_error(&error, upstream),
+    }
+}
+
+async fn rpm_rank_order(
+    state: &AppState,
+    repo: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Result<Vec<usize>, Response> {
+    let coordinate = format!("{repo}:repomd");
+    let (ttl, negative_ttl) = repo_pin::rank_ttls(state.config.rpm.metadata_ttl);
+    repo_pin::rank_repo_upstreams(
+        state,
+        RegistryType::Rpm,
+        &coordinate,
+        upstreams,
+        ttl,
+        negative_ttl,
+        |index, url| {
+            let state = state.clone();
+            let auth = upstreams.get(index).and_then(|u| u.auth.clone());
+            async move { rpm_probe_generation(&state, &url, auth.as_deref()).await }
+        },
+    )
+    .await
+}
+
+async fn current_repomd_body(state: &AppState, repo: &str) -> Option<Vec<u8>> {
+    if let Ok(body) = state.storage.get(&repomd_key(repo)).await {
+        return Some(body.to_vec());
+    }
+    if let Some(index) =
+        repo_pin::latest_served_index(&state.storage, RegistryType::Rpm, repo).await
+    {
+        if index.key.ends_with("/repodata/repomd.xml") || index.key.contains("/.nora-meta/repomd/")
+        {
+            if let Ok(body) = state.storage.get(&index.key).await {
+                return Some(body.to_vec());
+            }
+        }
+    }
+    let prefix = format!("rpm/{repo}/{META_DIR}/repomd/");
+    let keys = state.storage.list(&prefix).await.ok()?;
+    let mut best: Option<(u64, String)> = None;
+    for key in keys {
+        let modified = state
+            .storage
+            .stat(&key)
+            .await
+            .map(|meta| meta.modified)
+            .unwrap_or(0);
+        if best
+            .as_ref()
+            .is_none_or(|(best_modified, _)| modified >= *best_modified)
+        {
+            best = Some((modified, key));
+        }
+    }
+    let (_, key) = best?;
+    state.storage.get(&key).await.ok().map(|body| body.to_vec())
+}
+
+async fn rpm_repodata_expected_sha256(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+) -> Option<Sha256Hex> {
+    let body = current_repomd_body(state, repo).await?;
+    parse_repomd_entries(&body)
+        .into_iter()
+        .find(|entry| entry.href == path)
+        .and_then(|entry| entry.checksum)
+}
+
+async fn rpm_package_expected_sha256(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+) -> Option<Sha256Hex> {
+    let body = current_repomd_body(state, repo).await?;
+    let entries = parse_repomd_entries(&body);
+    let primary = entries.iter().find(|entry| {
+        entry.kind.as_deref() == Some("primary") || entry.href.contains("-primary.")
+    })?;
+    let primary_key = package_key(repo, &primary.href);
+    if validate_storage_key(&primary_key).is_err() {
+        return None;
+    }
+    let stored = state.storage.get(&primary_key).await.ok()?;
+    let xml = if primary.href.ends_with(".gz") {
+        gunzip_capped(&stored, MAX_PRIMARY_XML_BYTES)?
+    } else {
+        stored.to_vec()
+    };
+    parse_primary_package_checksums(&xml).remove(path)
+}
+
+async fn rpm_order_preferring_path_origin(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Result<Vec<usize>, Response> {
+    let mut order = rpm_rank_order(state, repo, upstreams).await?;
+    let key = package_key(repo, path);
+    let recorded = crate::registry::recorded_origin(&state.storage, &key).await;
+    repo_pin::prefer_recorded_origin(
+        &mut order,
+        upstreams,
+        RegistryType::Rpm,
+        recorded.as_deref(),
+    );
+    Ok(order)
+}
+
+async fn rpm_order_preferring_index_origin(
+    state: &AppState,
+    repo: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+    index_key: Option<&str>,
+) -> Result<Vec<usize>, Response> {
+    let mut order = rpm_rank_order(state, repo, upstreams).await?;
+    let recorded = match index_key {
+        Some(key) => crate::registry::recorded_origin(&state.storage, key).await,
+        None => repo_pin::latest_served_index(&state.storage, RegistryType::Rpm, repo)
+            .await
+            .map(|index| index.origin),
+    };
+    repo_pin::prefer_recorded_origin(
+        &mut order,
+        upstreams,
+        RegistryType::Rpm,
+        recorded.as_deref(),
+    );
+    Ok(order)
+}
+
+fn ranked_repo_file<'a>(
+    state: &'a AppState,
+    repo: &str,
+    path: &str,
+    upstream: &'a repo_pin::RepoUpstream,
+) -> crate::registry::RepoProxyFile<'a> {
+    crate::registry::RepoProxyFile {
+        state,
+        registry: "rpm",
+        rt: RegistryType::Rpm,
+        display: format!("{repo}/{path}"),
+        key: package_key(repo, path),
+        url: format!("{}/{}", upstream.url.trim_end_matches('/'), path),
+        auth: upstream.auth.as_deref().map(UpstreamAuth::Basic),
+        timeout_secs: state.config.rpm.proxy_timeout,
+        content_type: content_type(path),
+        rate_limited_upstream: state
+            .config
+            .rpm
+            .upstream_429_retryable
+            .then_some(upstream.url.as_str()),
+        breaker_upstream: Some(upstream.url.as_str()),
+    }
+}
+
+async fn ranked_proxied_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    path: &str,
+) -> Response {
+    if !proxied_path_ok(repo, path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let upstreams = repo_pin::repo_upstreams(entry);
+    match ProxiedFile::of(path) {
+        ProxiedFile::Package => ranked_package(state, repo, path, &upstreams).await,
+        ProxiedFile::Repomd => ranked_repomd(state, repo, path, &upstreams).await,
+        ProxiedFile::HashedRepodata => {
+            let expected = rpm_repodata_expected_sha256(state, repo, path).await;
+            ranked_immutable_metadata(state, repo, path, &upstreams, expected.as_ref()).await
+        }
+        ProxiedFile::Metadata => {
+            let expected = rpm_repodata_expected_sha256(state, repo, path).await;
+            ranked_mutable_metadata(state, repo, path, &upstreams, expected.as_ref()).await
+        }
+    }
+}
+
+async fn ranked_repomd(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    let cached = state.storage.get(&key).await.ok();
+    if let Some(data) = &cached {
+        let modified = state.storage.stat(&key).await.map(|meta| meta.modified);
+        if crate::cache_ttl::mutable_ref_fresh(true, state.config.rpm.metadata_ttl, modified) {
+            let origin = crate::registry::recorded_origin_url(&state.storage, &key).await;
+            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, true);
+            return repo_pin::keep(
+                &state.storage,
+                "rpm",
+                &Repomd(repo),
+                crate::registry::ServedMetadata::Current(data.clone()),
+                content_type(path),
+                origin.as_deref(),
+            )
+            .await;
+        }
+    }
+    let order = match rpm_order_preferring_path_origin(state, repo, path, upstreams).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Rpm,
+        upstreams,
+        &order,
+        path,
+        None,
+        state.config.rpm.upstream_429_retryable,
+        state.config.rpm.proxy_timeout,
+    )
+    .await
+    {
+        Ok((data, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), false).await;
+            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, false);
+            repo_pin::keep(
+                &state.storage,
+                "rpm",
+                &Repomd(repo),
+                crate::registry::ServedMetadata::Current(data),
+                content_type(path),
+                Some(origin),
+            )
+            .await
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => {
+            if miss.open_key().is_some() {
+                return miss.response("rpm", &display_name);
+            }
+            match cached {
+                Some(data) => {
+                    tracing::warn!(
+                        registry = "rpm",
+                        path = display_name.as_str(),
+                        "all upstreams failed, serving stale cached repomd"
+                    );
+                    let origin = crate::registry::recorded_origin_url(&state.storage, &key).await;
+                    repo_pin::keep(
+                        &state.storage,
+                        "rpm",
+                        &Repomd(repo),
+                        crate::registry::ServedMetadata::Stale(data),
+                        content_type(path),
+                        origin.as_deref(),
+                    )
+                    .await
+                }
+                None => miss.response("rpm", &display_name),
+            }
+        }
+    }
+}
+
+async fn ranked_mutable_metadata(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+    expected: Option<&Sha256Hex>,
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    let cached = state.storage.get(&key).await.ok();
+    if let Some(data) = &cached {
+        let modified = state.storage.stat(&key).await.map(|meta| meta.modified);
+        if crate::cache_ttl::mutable_ref_fresh(true, state.config.rpm.metadata_ttl, modified) {
+            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, true);
+            return crate::registry::ServedMetadata::Current(data.clone())
+                .response(content_type(path));
+        }
+    }
+    let order = match rpm_order_preferring_path_origin(state, repo, path, upstreams).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Rpm,
+        upstreams,
+        &order,
+        path,
+        expected,
+        state.config.rpm.upstream_429_retryable,
+        state.config.rpm.proxy_timeout,
+    )
+    .await
+    {
+        Ok((data, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), false).await;
+            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, false);
+            crate::registry::ServedMetadata::Current(data).response(content_type(path))
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => {
+            if miss.open_key().is_some() {
+                return miss.response("rpm", &display_name);
+            }
+            match cached {
+                Some(data) => {
+                    tracing::warn!(
+                        registry = "rpm",
+                        path = display_name.as_str(),
+                        "all upstreams failed, serving stale cached metadata"
+                    );
+                    crate::registry::ServedMetadata::Stale(data).response(content_type(path))
+                }
+                None => miss.response("rpm", &display_name),
+            }
+        }
+    }
+}
+
+async fn ranked_immutable_metadata(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+    expected: Option<&Sha256Hex>,
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    if let Ok(data) = state.storage.get(&key).await {
+        repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, true);
+        return crate::registry::ServedMetadata::Current(data).response(content_type(path));
+    }
+    let order = match rpm_order_preferring_path_origin(state, repo, path, upstreams).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Rpm,
+        upstreams,
+        &order,
+        path,
+        expected,
+        state.config.rpm.upstream_429_retryable,
+        state.config.rpm.proxy_timeout,
+    )
+    .await
+    {
+        Ok((data, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), true).await;
+            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, false);
+            crate::registry::ServedMetadata::Current(data).response(content_type(path))
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => miss.response("rpm", &display_name),
+    }
+}
+
+async fn ranked_package(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    let expected = rpm_package_expected_sha256(state, repo, path).await;
+    if state.storage.get_reader(&key).await.is_ok() {
+        if let Some(expected) = expected.as_ref() {
+            let expected = expected.to_string();
+            if state.storage.pin(&key).await.as_deref() != Some(expected.as_str()) {
+                tracing::debug!(registry = "rpm", key = %key, "stored upstream package does not match the index checksum");
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        }
+        if let Some(upstream) = upstreams.first() {
+            let file = ranked_repo_file(state, repo, path, upstream);
+            match file.package_outcome(state.config.rpm.max_file_size).await {
+                Ok(response) => return response,
+                Err(error) => {
+                    return crate::registry::UpstreamMiss::of(&error).response("rpm", &display_name)
+                }
+            }
+        }
+    }
+    let order = match rpm_order_preferring_index_origin(state, repo, upstreams, None).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let mut miss = crate::registry::UpstreamMiss::default();
+    for index in order {
+        let Some(upstream) = upstreams.get(index) else {
+            continue;
+        };
+        let file = ranked_repo_file(state, repo, path, upstream);
+        match file.package_outcome(state.config.rpm.max_file_size).await {
+            Ok(response) => {
+                if response.status() == StatusCode::NOT_FOUND {
+                    miss.record(&crate::registry::ProxyError::Network(
+                        "upstream package download broke off".to_string(),
+                    ));
+                    continue;
+                }
+                if response.status().is_success() {
+                    if let Some(expected) = expected.as_ref() {
+                        let expected = expected.to_string();
+                        if state.storage.pin(&key).await.as_deref() != Some(expected.as_str()) {
+                            tracing::debug!(registry = "rpm", key = %key, "stored upstream package does not match the index checksum");
+                            let _ = state.storage.delete(&key).await;
+                            let _ = state
+                                .storage
+                                .delete(&crate::registry::origin_key(&key))
+                                .await;
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                    }
+                }
+                return response;
+            }
+            Err(crate::registry::ProxyError::Refused) => {
+                return crate::upstream_client::refused_response()
+            }
+            Err(error) => miss.record(&error),
+        }
+    }
+    miss.response("rpm", &display_name)
 }
 
 /// Why a kept `repomd.xml` cannot be served as a pin.
@@ -1056,6 +1734,78 @@ async fn pinned_index(
     repo_pin::immutable_response(content_type(REPOMD), body)
 }
 
+async fn ranked_pinned_index(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    digest: &Sha256Hex,
+) -> Response {
+    let body = match repo_pin::read_kept(&state.storage, "rpm", &Repomd(repo), digest).await {
+        Ok(Some(body)) => body,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(response) => return response,
+    };
+    let hrefs = match pinned_repodata(&body) {
+        Ok(hrefs) => hrefs,
+        Err(why) => {
+            tracing::warn!(repo = %repo, digest = %digest, reason = %why, "rpm: a kept repomd.xml cannot be served as a pin");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let checksums: std::collections::HashMap<String, Sha256Hex> = parse_repomd_entries(&body)
+        .into_iter()
+        .filter_map(|entry| entry.checksum.map(|checksum| (entry.href, checksum)))
+        .collect();
+    let upstreams = repo_pin::repo_upstreams(entry);
+    let kept_key = Repomd(repo).key(digest);
+    let order =
+        match rpm_order_preferring_index_origin(state, repo, &upstreams, Some(&kept_key)).await {
+            Ok(order) => order,
+            Err(response) => return response,
+        };
+    for href in &hrefs {
+        if !proxied_path_ok(repo, href) {
+            tracing::warn!(repo = %repo, href = %href, "rpm: pinned repomd.xml names a path that is not proxied");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        let key = package_key(repo, href);
+        if state.storage.stat(&key).await.is_some() {
+            continue;
+        }
+        let expected = checksums.get(href);
+        match repo_pin::fetch_ranked_bytes(
+            state,
+            RegistryType::Rpm,
+            &upstreams,
+            &order,
+            href,
+            expected,
+            state.config.rpm.upstream_429_retryable,
+            state.config.rpm.proxy_timeout,
+        )
+        .await
+        {
+            Ok((data, index)) => {
+                let origin = upstreams[index].url.as_str();
+                repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), false).await;
+            }
+            Err(repo_pin::RankedFetchFailure::Refused) => {
+                return crate::upstream_client::refused_response()
+            }
+            Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+                return StatusCode::BAD_GATEWAY.into_response()
+            }
+            Err(repo_pin::RankedFetchFailure::Miss(miss)) => {
+                if miss.open_key().is_some() || miss.only_rate_limited() {
+                    return miss.response("rpm", &format!("{repo}/{href}"));
+                }
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        }
+    }
+    repo_pin::immutable_response(content_type(REPOMD), body)
+}
+
 async fn download(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1065,10 +1815,21 @@ async fn download(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(entry) = state.config.rpm.proxies.get(&repo) {
+        let highest = rpm_selects_highest(&state);
         return match ProxiedRequest::parse(&path) {
-            Some(ProxiedRequest::Live(path)) => proxied_get(&state, &repo, entry, path).await,
+            Some(ProxiedRequest::Live(path)) => {
+                if highest {
+                    ranked_proxied_get(&state, &repo, entry, path).await
+                } else {
+                    proxied_get(&state, &repo, entry, path).await
+                }
+            }
             Some(ProxiedRequest::PinnedIndex(digest)) => {
-                pinned_index(&state, &repo, entry, &digest).await
+                if highest {
+                    ranked_pinned_index(&state, &repo, entry, &digest).await
+                } else {
+                    pinned_index(&state, &repo, entry, &digest).await
+                }
             }
             Some(ProxiedRequest::PinnedSignature) => StatusCode::NOT_FOUND.into_response(),
             None => StatusCode::BAD_REQUEST.into_response(),
@@ -2409,10 +3170,11 @@ mod reindex_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
-    use crate::config::registry::RepoProxyEntry;
+    use crate::config::registry::{RepoProxy, RepoProxyEntry};
+    use crate::config::UpstreamSelection;
     use crate::test_helpers::{
-        body_bytes, create_test_context_with_config, create_test_context_with_storage_and_config,
-        send,
+        body_bytes, create_test_context_in_memory, create_test_context_with_config,
+        create_test_context_with_storage_and_config, send,
     };
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
@@ -2604,6 +3366,420 @@ mod proxy_tests {
         // A hosted repo (not in the proxies map) is untouched by the guard.
         let resp = send(&ctx.app, Method::PUT, "/rpm/hosted/not-an-rpm.txt", "x").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn upstream_entry(url: &str, auth: Option<&str>) -> RepoProxyEntry {
+        match auth {
+            Some(auth) => RepoProxyEntry::Full(RepoProxy {
+                url: url.to_string(),
+                auth: Some(auth.into()),
+            }),
+            None => RepoProxyEntry::Simple(url.to_string()),
+        }
+    }
+
+    fn ranked_context(
+        upstreams: Vec<RepoProxyEntry>,
+        selection: UpstreamSelection,
+        metadata_ttl: i64,
+    ) -> crate::test_helpers::TestContext {
+        create_test_context_in_memory(move |cfg| {
+            cfg.rpm.enabled = true;
+            cfg.rpm.metadata_ttl = metadata_ttl;
+            cfg.rpm.upstream_selection = selection;
+            cfg.rpm
+                .proxies
+                .insert("fedora".to_string(), RepoProxyEntry::Multiple(upstreams));
+        })
+    }
+
+    async fn serve(up: &MockServer, file: &str, body: impl Into<Vec<u8>>) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.into()))
+            .mount(up)
+            .await;
+    }
+
+    async fn serve_status(up: &MockServer, file: &str, status: u16) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(up)
+            .await;
+    }
+
+    async fn asked(up: &MockServer, file: &str) -> usize {
+        let path = format!("/{file}");
+        up.received_requests().await.map_or(0, |requests| {
+            requests
+                .into_iter()
+                .filter(|request| request.url.path() == path)
+                .count()
+        })
+    }
+
+    async fn total_asked(up: &MockServer) -> usize {
+        up.received_requests()
+            .await
+            .map_or(0, |requests| requests.len())
+    }
+
+    async fn get(ctx: &crate::test_helpers::TestContext, path: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    fn repomd(rev: &str) -> String {
+        format!("<repomd><revision>{rev}</revision></repomd>")
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data))
+    }
+
+    #[tokio::test]
+    async fn highest_revision_wins_metadata_and_packages() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        serve(&a, "repodata/primary.xml.gz", b"from-a".to_vec()).await;
+        serve(&a, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-a".to_vec()).await;
+        serve(&b, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve(&b, "repodata/primary.xml.gz", b"from-b".to_vec()).await;
+        serve(&b, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-b".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+
+        let (status, body) = get(&ctx, "/rpm/fedora/repodata/repomd.xml").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8_lossy(&body), repomd("200"));
+        let (status, body) = get(&ctx, "/rpm/fedora/repodata/primary.xml.gz").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"from-b");
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains(&a.uri()) && !text.contains(&b.uri()));
+        let (status, body) = get(&ctx, "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"pkg-b");
+        assert_eq!(asked(&a, "Packages/foo-1.0-1.x86_64.rpm").await, 0);
+    }
+
+    #[tokio::test]
+    async fn equal_revision_uses_written_order() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let body_a = "<repomd><!-- a --><revision>100</revision></repomd>";
+        let body_b = "<repomd><!-- b --><revision>100</revision></repomd>";
+        serve(&a, "repodata/repomd.xml", body_a.as_bytes().to_vec()).await;
+        serve(&b, "repodata/repomd.xml", body_b.as_bytes().to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/repodata/repomd.xml").await,
+            (StatusCode::OK, body_a.as_bytes().to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_revision_uses_written_order() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let body_a = "<repomd><!-- a --></repomd>";
+        let body_b = "<repomd><!-- b --></repomd>";
+        serve(&a, "repodata/repomd.xml", body_a.as_bytes().to_vec()).await;
+        serve(&b, "repodata/repomd.xml", body_b.as_bytes().to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/repodata/repomd.xml").await,
+            (StatusCode::OK, body_a.as_bytes().to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn winner_missing_package_falls_back_to_next_upstream() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve(&b, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        serve(&b, "Packages/foo-1.0-1.x86_64.rpm", b"from-b".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm").await,
+            (StatusCode::OK, b"from-b".to_vec())
+        );
+        assert!(asked(&a, "Packages/foo-1.0-1.x86_64.rpm").await >= 1);
+        assert_eq!(asked(&b, "Packages/foo-1.0-1.x86_64.rpm").await, 1);
+    }
+
+    #[tokio::test]
+    async fn winner_failing_package_falls_back_to_next_upstream() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve_status(&a, "Packages/foo-1.0-1.x86_64.rpm", 500).await;
+        serve(&b, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        serve(&b, "Packages/foo-1.0-1.x86_64.rpm", b"from-b".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm").await,
+            (StatusCode::OK, b"from-b".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_go_only_to_their_own_upstream() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve(&a, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-a".to_vec()).await;
+        serve(&b, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), Some("user:pass")),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm").await,
+            (StatusCode::OK, b"pkg-a".to_vec())
+        );
+        let a_requests = a.received_requests().await.unwrap();
+        assert!(!a_requests.is_empty());
+        for request in &a_requests {
+            let auth = request.headers.get("authorization").unwrap();
+            assert!(auth.to_str().unwrap().starts_with("Basic "), "{auth:?}");
+        }
+        for request in b.received_requests().await.unwrap() {
+            assert!(request.headers.get("authorization").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ranking_probes_once_within_the_ttl() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve(&a, "Packages/one-1.0-1.x86_64.rpm", b"one".to_vec()).await;
+        serve(&a, "Packages/two-1.0-1.x86_64.rpm", b"two".to_vec()).await;
+        serve(&b, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/Packages/one-1.0-1.x86_64.rpm")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let a_probes = asked(&a, "repodata/repomd.xml").await;
+        let b_probes = asked(&b, "repodata/repomd.xml").await;
+        assert_eq!(a_probes, 1);
+        assert_eq!(b_probes, 1);
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/Packages/two-1.0-1.x86_64.rpm")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(asked(&a, "repodata/repomd.xml").await, a_probes);
+        assert_eq!(asked(&b, "repodata/repomd.xml").await, b_probes);
+    }
+
+    #[tokio::test]
+    async fn order_mode_never_probes_or_falls_back() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-a".to_vec()).await;
+        serve(&b, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-b".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::Order,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm").await,
+            (StatusCode::OK, b"pkg-a".to_vec())
+        );
+        assert_eq!(total_asked(&b).await, 0);
+        assert_eq!(asked(&a, "repodata/repomd.xml").await, 0);
+    }
+
+    #[tokio::test]
+    async fn pinned_repomd_prefers_recorded_origin_and_verifies_checksums() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let file = b"primary-bytes";
+        let file_path = format!("repodata/{}-primary.xml.gz", sha256_hex(file));
+        let body = format!(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">{}</checksum><location href=\"{file_path}\"/></data></repomd>",
+            sha256_hex(file)
+        );
+        let pinned = format!(
+            "/rpm/fedora/@sha256:{}/repodata/repomd.xml",
+            sha256_hex(body.as_bytes())
+        );
+        serve(&a, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve(&b, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        serve(&b, &file_path, file.to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        let kept_key = format!(
+            "rpm/fedora/.nora-meta/repomd/{}.xml",
+            sha256_hex(body.as_bytes())
+        );
+        ctx.state
+            .storage
+            .put(&kept_key, body.as_bytes())
+            .await
+            .unwrap();
+        crate::registry::record_origin(&ctx.state.storage, &kept_key, &b.uri())
+            .await
+            .unwrap();
+
+        let (status, served) = get(&ctx, &pinned).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(served, body.as_bytes());
+        assert_eq!(asked(&a, &file_path).await, 0);
+        assert_eq!(asked(&b, &file_path).await, 1);
+        assert_eq!(
+            crate::registry::recorded_origin_url(
+                &ctx.state.storage,
+                &format!("rpm/fedora/{file_path}")
+            )
+            .await,
+            Some(b.uri())
+        );
+
+        // A fallback body that does not match the index checksum fails closed with 502.
+        let (c, d) = (MockServer::start().await, MockServer::start().await);
+        let wrong = b"wrong-bytes";
+        let expected = sha256_hex(b"right-bytes");
+        let mismatch_path = format!("repodata/{expected}-primary.xml.gz");
+        let mismatch_body = format!(
+            "<repomd><data type=\"primary\"><checksum type=\"sha256\">{expected}</checksum><location href=\"{mismatch_path}\"/></data></repomd>"
+        );
+        let mismatch_pin = format!(
+            "/rpm/fedora/@sha256:{}/repodata/repomd.xml",
+            sha256_hex(mismatch_body.as_bytes())
+        );
+        serve_status(&c, "repodata/repomd.xml", 404).await;
+        serve(&d, &mismatch_path, wrong.to_vec()).await;
+        let mismatch_ctx = ranked_context(
+            vec![
+                upstream_entry(&c.uri(), None),
+                upstream_entry(&d.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        let mismatch_key = format!(
+            "rpm/fedora/.nora-meta/repomd/{}.xml",
+            sha256_hex(mismatch_body.as_bytes())
+        );
+        mismatch_ctx
+            .state
+            .storage
+            .put(&mismatch_key, mismatch_body.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&mismatch_ctx, &mismatch_pin).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(mismatch_ctx
+            .state
+            .storage
+            .stat(&format!("rpm/fedora/{mismatch_path}"))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn package_bytes_must_match_the_cached_primary_checksum() {
+        use std::io::Write;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("200").into_bytes()).await;
+        serve(&b, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        let package = "Packages/foo-1.0-1.x86_64.rpm";
+        serve(&b, package, b"wrong-package".to_vec()).await;
+        let expected = sha256_hex(b"right-package");
+        let primary_xml = format!(
+            "<metadata><package type=\"rpm\"><name>foo</name><checksum type=\"sha256\">{expected}</checksum><location href=\"{package}\"/></package></metadata>"
+        );
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(primary_xml.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        let repomd_body = "<repomd><data type=\"primary\"><location href=\"repodata/primary.xml.gz\"/></data></repomd>";
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        ctx.state
+            .storage
+            .put("rpm/fedora/repodata/repomd.xml", repomd_body.as_bytes())
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put("rpm/fedora/repodata/primary.xml.gz", &gz)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            get(&ctx, &format!("/rpm/fedora/{package}")).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(ctx
+            .state
+            .storage
+            .stat(&format!("rpm/fedora/{package}"))
+            .await
+            .is_none());
     }
 }
 

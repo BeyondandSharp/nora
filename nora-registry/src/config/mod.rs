@@ -41,6 +41,7 @@ pub use self::server::{ServerConfig, TlsConfig};
 pub use self::storage::{StorageConfig, StorageMode};
 
 // Registry configs (re-exported from registry/ submodule tree)
+pub(crate) use self::registry::UpstreamSelection;
 pub use self::registry::*;
 
 // Secrets config lives in crate::secrets — just re-export
@@ -271,9 +272,9 @@ pub(crate) fn upstream_setting(value: String) -> Option<String> {
     (!value.trim().is_empty()).then_some(value)
 }
 
-/// The upstream a handler may ask: None when the setting is absent or blank, whatever wrote it
-/// (environment, config file, or code). Every handler reads its upstream through this, so a blank
-/// value can never reach a request.
+/// The upstream a format's list folds in from its legacy single setting: None when the setting is
+/// absent or blank, whatever wrote it (environment, config file, or code). Every format's
+/// `upstreams()` goes through this, so a blank value can never reach a request.
 pub(crate) fn configured_upstream(setting: &Option<String>) -> Option<&str> {
     setting.as_deref().filter(|value| !value.trim().is_empty())
 }
@@ -765,26 +766,49 @@ impl Config {
             RegistryType::Docker => self.docker.enabled && !self.docker.upstreams.is_empty(),
             RegistryType::Maven => self.maven.enabled && !self.maven.proxies.is_empty(),
             RegistryType::Npm => self.npm.enabled && !self.npm.upstream_urls().is_empty(),
-            RegistryType::Cargo => self.cargo.enabled && self.cargo.proxy.is_some(),
-            RegistryType::PyPI => {
-                self.pypi.enabled && (self.pypi.proxy.is_some() || !self.pypi.proxies.is_empty())
-            }
-            RegistryType::Go => self.go.enabled && self.go.proxy.is_some(),
+            RegistryType::Cargo => self.cargo.enabled && !self.cargo.upstreams().is_empty(),
+            RegistryType::PyPI => self.pypi.enabled && !self.pypi.upstreams().is_empty(),
+            RegistryType::Go => self.go.enabled && !self.go.upstreams().is_empty(),
             RegistryType::Raw => false, // raw file storage has no upstream
-            RegistryType::Gems => self.gems.enabled && self.gems.proxy.is_some(),
-            RegistryType::Terraform => self.terraform.enabled && self.terraform.proxy.is_some(),
-            RegistryType::Ansible => self.ansible.enabled && self.ansible.proxy.is_some(),
-            RegistryType::Nuget => self.nuget.enabled && self.nuget.proxy.is_some(),
-            RegistryType::PubDart => self.pub_dart.enabled && self.pub_dart.proxy.is_some(),
-            RegistryType::Conan => self.conan.enabled && self.conan.proxy.is_some(),
-            RegistryType::Rpm => self.rpm.enabled && !self.rpm.proxies.is_empty(),
-            RegistryType::Deb => self.deb.enabled && !self.deb.proxies.is_empty(),
-            RegistryType::Cpan => self.cpan.enabled && self.cpan.proxy.is_some(),
-            RegistryType::Composer => {
-                self.composer.enabled
-                    && (self.composer.proxy.is_some() || !self.composer.proxies.is_empty())
+            RegistryType::Gems => self.gems.enabled && !self.gems.upstreams().is_empty(),
+            RegistryType::Terraform => {
+                self.terraform.enabled && !self.terraform.upstreams().is_empty()
             }
-            RegistryType::HuggingFace => self.hf.enabled && self.hf.proxy.is_some(),
+            RegistryType::Ansible => self.ansible.enabled && !self.ansible.upstreams().is_empty(),
+            RegistryType::Nuget => self.nuget.enabled && !self.nuget.upstreams().is_empty(),
+            RegistryType::PubDart => self.pub_dart.enabled && !self.pub_dart.upstreams().is_empty(),
+            RegistryType::Conan => self.conan.enabled && !self.conan.upstreams().is_empty(),
+            RegistryType::Rpm => self.rpm.enabled && !self.rpm.upstreams().is_empty(),
+            RegistryType::Deb => self.deb.enabled && !self.deb.upstreams().is_empty(),
+            RegistryType::Cpan => self.cpan.enabled && !self.cpan.upstreams().is_empty(),
+            RegistryType::Composer => {
+                self.composer.enabled && !self.composer.upstreams().is_empty()
+            }
+            RegistryType::HuggingFace => self.hf.enabled && !self.hf.upstreams().is_empty(),
+        }
+    }
+
+    /// The upstream-selection mode configured for `reg`.
+    pub(crate) fn upstream_selection_of(&self, reg: RegistryType) -> UpstreamSelection {
+        match reg {
+            RegistryType::Docker => self.docker.upstream_selection,
+            RegistryType::Maven => self.maven.upstream_selection,
+            RegistryType::Npm => self.npm.upstream_selection,
+            RegistryType::Cargo => self.cargo.upstream_selection,
+            RegistryType::PyPI => self.pypi.upstream_selection,
+            RegistryType::Go => self.go.upstream_selection,
+            RegistryType::Raw => UpstreamSelection::Order,
+            RegistryType::Gems => self.gems.upstream_selection,
+            RegistryType::Terraform => self.terraform.upstream_selection,
+            RegistryType::Ansible => self.ansible.upstream_selection,
+            RegistryType::Nuget => self.nuget.upstream_selection,
+            RegistryType::PubDart => self.pub_dart.upstream_selection,
+            RegistryType::Conan => self.conan.upstream_selection,
+            RegistryType::Rpm => self.rpm.upstream_selection,
+            RegistryType::Deb => self.deb.upstream_selection,
+            RegistryType::Cpan => self.cpan.upstream_selection,
+            RegistryType::Composer => self.composer.upstream_selection,
+            RegistryType::HuggingFace => self.hf.upstream_selection,
         }
     }
 
@@ -967,6 +991,100 @@ impl Config {
         if self.cargo.proxy_auth.is_some() && std::env::var("NORA_CARGO_PROXY_AUTH").is_err() {
             tracing::warn!("Cargo proxy credentials in config.toml are plaintext — consider NORA_CARGO_PROXY_AUTH env var");
         }
+        // Legacy single-proxy credentials of the formats that had no warning yet.
+        for (format, env_var, credential) in [
+            (
+                "Gems",
+                "NORA_GEMS_PROXY_AUTH",
+                self.gems.proxy_auth.as_ref(),
+            ),
+            (
+                "Terraform",
+                "NORA_TF_PROXY_AUTH",
+                self.terraform.proxy_auth.as_ref(),
+            ),
+            (
+                "Ansible",
+                "NORA_ANSIBLE_PROXY_AUTH",
+                self.ansible.proxy_auth.as_ref(),
+            ),
+            (
+                "NuGet",
+                "NORA_NUGET_PROXY_AUTH",
+                self.nuget.proxy_auth.as_ref(),
+            ),
+            (
+                "Pub",
+                "NORA_PUB_PROXY_AUTH",
+                self.pub_dart.proxy_auth.as_ref(),
+            ),
+            (
+                "Conan",
+                "NORA_CONAN_PROXY_AUTH",
+                self.conan.proxy_auth.as_ref(),
+            ),
+            (
+                "CPAN",
+                "NORA_CPAN_PROXY_AUTH",
+                self.cpan.proxy_auth.as_ref(),
+            ),
+        ] {
+            if credential.is_some() && std::env::var(env_var).is_err() {
+                tracing::warn!(
+                    "{format} proxy credentials in config.toml are plaintext — consider {env_var} env var"
+                );
+            }
+        }
+        // Generic multi-upstream `proxies` lists: warn for every plaintext auth not set by env.
+        for (format, env_var, entries) in [
+            ("cargo", "NORA_CARGO_PROXIES", &self.cargo.proxies),
+            ("go", "NORA_GO_PROXIES", &self.go.proxies),
+            ("gems", "NORA_GEMS_PROXIES", &self.gems.proxies),
+            ("terraform", "NORA_TF_PROXIES", &self.terraform.proxies),
+            ("ansible", "NORA_ANSIBLE_PROXIES", &self.ansible.proxies),
+            ("nuget", "NORA_NUGET_PROXIES", &self.nuget.proxies),
+            ("pub", "NORA_PUB_PROXIES", &self.pub_dart.proxies),
+            ("conan", "NORA_CONAN_PROXIES", &self.conan.proxies),
+            ("cpan", "NORA_CPAN_PROXIES", &self.cpan.proxies),
+            ("hf", "NORA_HF_PROXIES", &self.hf.proxies),
+        ] {
+            if std::env::var(env_var).is_ok() {
+                continue;
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                if entry.auth().is_some() {
+                    tracing::warn!(
+                        registry = format,
+                        upstream_index = index,
+                        url = %entry.url(),
+                        "{format} upstream credentials in config.toml are plaintext — consider {env_var} env var"
+                    );
+                    break;
+                }
+            }
+        }
+        // RPM/DEB per-repo upstream lists (single values and arrays).
+        for (format, env_var, entry_list) in [
+            ("rpm", "NORA_RPM_PROXIES", &self.rpm.proxies),
+            ("deb", "NORA_DEB_PROXIES", &self.deb.proxies),
+        ] {
+            if std::env::var(env_var).is_ok() {
+                continue;
+            }
+            'outer: for (repo, entry) in entry_list {
+                for upstream in entry.entries() {
+                    if upstream.auth().is_some() {
+                        tracing::warn!(
+                            registry = format,
+                            repo = %repo,
+                            url = %upstream.url(),
+                            "{format} upstream credentials in config.toml are plaintext — consider {env_var} env var"
+                        );
+                        break 'outer;
+                    }
+                }
+            }
+        }
         // Auth posture: a silently-unauthenticated instance must not look safe.
         // The zero-config default is auth.enabled=false, which accepts BOTH reads
         // and writes from anyone; surface it loudly so it is a deliberate choice.
@@ -1014,41 +1132,91 @@ impl Config {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
-            RegistryType::Cargo => self.cargo.proxy.clone().into_iter().collect(),
+            RegistryType::Cargo => self
+                .cargo
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
             RegistryType::PyPI => self
                 .pypi
                 .upstreams()
                 .iter()
                 .map(|u| u.url().to_string())
                 .collect(),
-            RegistryType::Go => self.go.proxy.clone().into_iter().collect(),
+            RegistryType::Go => self
+                .go
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
             RegistryType::Raw => vec![],
-            RegistryType::Gems => self.gems.proxy.clone().into_iter().collect(),
-            RegistryType::Terraform => self.terraform.proxy.clone().into_iter().collect(),
-            RegistryType::Ansible => self.ansible.proxy.clone().into_iter().collect(),
-            RegistryType::Nuget => self.nuget.proxy.clone().into_iter().collect(),
-            RegistryType::PubDart => self.pub_dart.proxy.clone().into_iter().collect(),
-            RegistryType::Conan => self.conan.proxy.clone().into_iter().collect(),
+            RegistryType::Gems => self
+                .gems
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::Terraform => self
+                .terraform
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::Ansible => self
+                .ansible
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::Nuget => self
+                .nuget
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::PubDart => self
+                .pub_dart
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::Conan => self
+                .conan
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
             RegistryType::Rpm => self
                 .rpm
-                .proxies
-                .values()
-                .map(|p| p.url().to_string())
+                .upstreams()
+                .iter()
+                .map(|u| u.url.to_string())
                 .collect(),
             RegistryType::Deb => self
                 .deb
-                .proxies
-                .values()
-                .map(|p| p.url().to_string())
+                .upstreams()
+                .iter()
+                .map(|u| u.url.to_string())
                 .collect(),
-            RegistryType::Cpan => self.cpan.proxy.clone().into_iter().collect(),
+            RegistryType::Cpan => self
+                .cpan
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
             RegistryType::Composer => self
                 .composer
                 .upstreams()
                 .iter()
                 .map(|u| u.url().to_string())
                 .collect(),
-            RegistryType::HuggingFace => self.hf.proxy.clone().into_iter().collect(),
+            RegistryType::HuggingFace => self
+                .hf
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
         }
     }
 
@@ -1081,33 +1249,19 @@ impl Config {
             Some(host.to_lowercase())
         };
 
-        // Simple proxy: Option<String>
-        let simple = [
-            ("cargo", self.cargo.proxy.as_deref()),
-            ("go", self.go.proxy.as_deref()),
-            ("gems", self.gems.proxy.as_deref()),
-            ("terraform", self.terraform.proxy.as_deref()),
-            ("ansible", self.ansible.proxy.as_deref()),
-            ("nuget", self.nuget.proxy.as_deref()),
-            ("pub", self.pub_dart.proxy.as_deref()),
-            ("conan", self.conan.proxy.as_deref()),
-            ("cpan", self.cpan.proxy.as_deref()),
-            // Not hf: its metadata carries the Hub's host as content (a model card's
-            // `license_link`), so a body scan reports leaks that are not; the URLs NORA
-            // hands an hf client travel in headers, which the handler lists by name.
-        ];
-        for (name, url) in simple {
-            if let Some(url) = url {
-                if let Some(host) = extract_host(url) {
-                    result.push((name.to_string(), host));
-                }
+        // Every upstream of every format, private ones included (#1055) — a private
+        // registry host in a served body is exactly the leak this list exists to catch.
+        // Not hf: its metadata carries the Hub's host as content (a model card's
+        // `license_link`), so a body scan reports leaks that are not; the URLs NORA
+        // hands an hf client travel in headers, which the handler lists by name.
+        for registry in RegistryType::all() {
+            if *registry == RegistryType::HuggingFace {
+                continue;
             }
-        }
-        // npm: every upstream, private ones included (#1055) — a private registry
-        // host in a served packument is exactly the leak this list exists to catch.
-        for url in self.npm.upstream_urls() {
-            if let Some(host) = extract_host(url) {
-                result.push((RegistryType::Npm.as_str().to_string(), host));
+            for url in self.upstream_urls_of(*registry) {
+                if let Some(host) = extract_host(&url) {
+                    result.push((registry.as_str().to_string(), host));
+                }
             }
         }
 
@@ -1127,61 +1281,6 @@ impl Config {
                     .to_string(),
                 host,
             ));
-        }
-
-        // Docker upstreams: Vec<DockerUpstream>
-        for upstream in &self.docker.upstreams {
-            if let Some(host) = extract_host(&upstream.url) {
-                result.push((
-                    crate::registry_type::RegistryType::Docker
-                        .as_str()
-                        .to_string(),
-                    host,
-                ));
-            }
-        }
-
-        // Maven proxies: Vec<MavenProxyEntry>
-        for proxy in &self.maven.proxies {
-            if let Some(host) = extract_host(proxy.url()) {
-                result.push((
-                    crate::registry_type::RegistryType::Maven
-                        .as_str()
-                        .to_string(),
-                    host,
-                ));
-            }
-        }
-
-        // RPM/DEB per-repo proxies: BTreeMap<repo, RepoProxyEntry>
-        for (name, proxies) in [("rpm", &self.rpm.proxies), ("deb", &self.deb.proxies)] {
-            for entry in proxies.values() {
-                if let Some(host) = extract_host(entry.url()) {
-                    result.push((name.to_string(), host));
-                }
-            }
-        }
-
-        // PyPI upstreams: Vec<PypiProxyEntry> via upstreams() so the multi-upstream
-        // list (#663) AND the legacy single `proxy` are both registered with the
-        // leak detector — otherwise a secondary upstream's host (e.g. an internal
-        // mirror with embedded credentials) would be invisible to leak scanning.
-        for up in self.pypi.upstreams() {
-            if let Some(host) = extract_host(up.url()) {
-                result.push((
-                    crate::registry_type::RegistryType::PyPI
-                        .as_str()
-                        .to_string(),
-                    host,
-                ));
-            }
-        }
-
-        // Composer upstreams: every one, the single `proxy` included.
-        for up in self.composer.upstreams() {
-            if let Some(host) = extract_host(up.url()) {
-                result.push((RegistryType::Composer.as_str().to_string(), host));
-            }
         }
 
         // Deduplicate
@@ -1674,6 +1773,29 @@ impl Config {
             warnings.extend(w);
             errors.extend(e);
         }
+        // 9c'. Every format's effective proxy lists: URL validity, duplicates, auth form.
+        for (w, e) in [
+            self.docker.proxies_problems(),
+            self.maven.proxies_problems(),
+            self.pypi.proxies_problems(),
+            self.composer.proxies_problems(),
+            self.cargo.proxies_problems(),
+            self.go.proxies_problems(),
+            self.gems.proxies_problems(),
+            self.terraform.proxies_problems(),
+            self.ansible.proxies_problems(),
+            self.nuget.proxies_problems(),
+            self.pub_dart.proxies_problems(),
+            self.conan.proxies_problems(),
+            self.rpm.proxies_problems(),
+            self.deb.proxies_problems(),
+            self.cpan.proxies_problems(),
+            self.hf.proxies_problems(),
+        ] {
+            warnings.extend(w);
+            errors.extend(e);
+        }
+        errors.extend(registry::upstream_selection_env_problems());
 
         // 9d. NuGet push (#1210): it takes packages only from a caller who writes, so it needs
         // authentication, and its limits must let a push through.
@@ -1943,6 +2065,13 @@ impl Config {
         self.curation.apply_env_overrides()?;
         self.circuit_breaker.apply_env_overrides();
         self.audit.apply_env_overrides()?;
+
+        if let Some(problem) = registry::upstream_selection_env_problems()
+            .into_iter()
+            .next()
+        {
+            return Err(problem);
+        }
 
         Ok(())
     }
@@ -2329,9 +2458,10 @@ proxies = [
         ];
         let (_, errors) = bad.validate_with_config_path(None);
         assert!(
-            errors.iter().any(|e| e.contains("have no scopes")),
-            "{errors:?}"
+            !errors.iter().any(|e| e.contains("have no scopes")),
+            "multiple unscoped upstreams are allowed: {errors:?}"
         );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
@@ -2345,6 +2475,200 @@ proxies = [
         assert_eq!(bearer, "Bearer npm_tok-1");
         assert!(bearer.is_sensitive());
         assert_eq!(format!("{bearer:?}"), "Sensitive");
+    }
+
+    #[test]
+    fn generic_proxy_env_and_selection_override_apply() {
+        let _lock = env_lock();
+        std::env::set_var(
+            "NORA_CARGO_PROXIES",
+            "https://a.example,https://b.example|user:pass",
+        );
+        std::env::set_var("NORA_CARGO_UPSTREAM_SELECTION", "highest_version");
+        let mut config = Config::default();
+        config.apply_env_overrides().unwrap();
+        std::env::remove_var("NORA_CARGO_PROXIES");
+        std::env::remove_var("NORA_CARGO_UPSTREAM_SELECTION");
+        let upstreams = config.cargo.upstreams();
+        assert_eq!(upstreams.len(), 2);
+        assert_eq!(upstreams[0].url(), "https://a.example");
+        assert_eq!(upstreams[0].auth(), None);
+        assert_eq!(upstreams[1].url(), "https://b.example");
+        assert_eq!(upstreams[1].auth(), Some("user:pass"));
+        assert_eq!(
+            config.cargo.upstream_selection,
+            crate::upstream_select::UpstreamSelection::HighestVersion
+        );
+        assert!(config.validate_with_config_path(None).1.is_empty());
+    }
+
+    #[test]
+    fn invalid_selection_env_is_fatal_and_invalid_selection_toml_is_refused() {
+        let _lock = env_lock();
+        std::env::set_var("NORA_GO_UPSTREAM_SELECTION", "newest");
+        let mut config = Config::default();
+        let applied = config.apply_env_overrides();
+        let (_, errors_env) = Config::default().validate_with_config_path(None);
+        std::env::remove_var("NORA_GO_UPSTREAM_SELECTION");
+        assert!(applied.is_err(), "an invalid selection env value is fatal");
+        assert!(
+            errors_env.iter().any(|e| e.contains("upstream_selection")),
+            "{errors_env:?}"
+        );
+        assert!(parse_config("[cargo]\nupstream_selection = \"newest\"\n").is_err());
+    }
+
+    #[test]
+    fn new_proxy_fields_fail_closed_and_auth_shape_only_warns() {
+        let _lock = crate::test_env::env_lock();
+        let (config, keys) = parse_config(
+            r#"
+            [cargo]
+            proxies = ["https://a.example", "https://a.example/", "ftp://b.example"]
+            [rpm.proxies]
+            fedora = ["https://r1.example", "https://r1.example/", { url = "https://r2.example", auth = "no-colon" }]
+            [deb.proxies]
+            debian = ["https://d1.example", "https://d1.example/"]
+        "#,
+        )
+        .unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        let (warnings, errors) = config.validate_with_config_path(None);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.proxies") && e.contains("duplicate")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.proxies") && e.contains("must start with http")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("rpm.proxies.fedora") && e.contains("duplicate")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("deb.proxies.debian") && e.contains("duplicate")),
+            "{errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("auth is not")),
+            "auth shape is only a warning: {errors:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("rpm.proxies.fedora") && w.contains("auth is not")),
+            "{warnings:?}"
+        );
+        let (empty, _) = parse_config("[cargo]\nproxies = [{ url = \"\" }]\n").unwrap();
+        let (_, errors_empty) = empty.validate_with_config_path(None);
+        assert!(
+            errors_empty.iter().any(|e| e.contains("must not be empty")),
+            "{errors_empty:?}"
+        );
+    }
+
+    #[test]
+    fn existing_proxy_fields_only_warn_never_error() {
+        let _lock = crate::test_env::env_lock();
+        let (config, keys) = parse_config(
+            r#"
+            [cargo]
+            proxy = "ftp://legacy.example"
+            proxy_auth = "bare-token"
+            [pypi]
+            proxies = ["https://a.example", "https://a.example/", { url = "ftp://p.example", auth = "bare" }]
+            [maven]
+            proxies = [{ url = "ftp://m.example", auth = "bare" }]
+            [nuget]
+            proxy = "ftp://n.example"
+            proxy_auth = "bare"
+            [pub_dart]
+            proxy = ""
+            [rpm.proxies]
+            fedora = "ftp://r.example"
+            epel = { url = "https://r2.example", auth = "bare" }
+            [deb.proxies]
+            debian = "ftp://d.example"
+            [docker]
+            upstreams = [
+                { url = "ftp://docker.example" },
+                { url = "https://docker.example", auth = "bare" },
+            ]
+        "#,
+        )
+        .unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        let (warnings, errors) = config.validate_with_config_path(None);
+        assert!(
+            errors.is_empty(),
+            "pre-existing proxy fields must not fail startup: {errors:?}"
+        );
+        for needle in [
+            "must start with http",
+            "duplicate",
+            "auth is not",
+            "must not be empty",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.contains(needle)),
+                "missing warning {needle:?}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_generic_format_separates_new_proxies_from_legacy_proxy() {
+        let _lock = crate::test_env::env_lock();
+        let formats = [
+            ("ansible", "ansible"),
+            ("cargo", "cargo"),
+            ("conan", "conan"),
+            ("cpan", "cpan"),
+            ("gems", "gems"),
+            ("go", "go"),
+            ("hf", "hf"),
+            ("nuget", "nuget"),
+            ("pub_dart", "pub"),
+            ("terraform", "terraform"),
+        ];
+        for (section, label) in formats {
+            let (config, keys) =
+                parse_config(&format!("[{section}]\nproxies = [\"ftp://bad.example\"]\n")).unwrap();
+            assert!(keys.is_empty(), "{section}: {keys:?}");
+            let (_, errors) = config.validate_with_config_path(None);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("{label}.proxies"))
+                        && e.contains("must start with http")),
+                "{section}: new proxies must fail closed: {errors:?}"
+            );
+
+            let (config, keys) =
+                parse_config(&format!("[{section}]\nproxy = \"ftp://legacy.example\"\n")).unwrap();
+            assert!(keys.is_empty(), "{section}: {keys:?}");
+            let (warnings, errors) = config.validate_with_config_path(None);
+            assert!(
+                errors.is_empty(),
+                "{section}: legacy proxy must not fail startup: {errors:?}"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("{label}.proxy"))
+                        && w.contains("must start with http")),
+                "{section}: legacy proxy should warn: {warnings:?}"
+            );
+        }
     }
 
     #[test]
@@ -3291,6 +3615,7 @@ proxies = [
             proxy_auth = "u:p"  # secret
             [cargo]
             proxy_auth = "u:p"  # secret
+            proxies = [{ url = "https://cargo.example", auth = "u:p" }]  # secret
             [gems]
             proxy_auth = "u:p"  # secret
             [terraform]
@@ -3363,6 +3688,20 @@ proxies = [
                 "pypi.proxies.0.auht",
                 "rpm.proxies.fedora.auht",
             ]
+        );
+    }
+
+    #[test]
+    fn typo_inside_a_generic_proxy_or_repo_array_is_listed() {
+        let content = r#"
+            [cargo]
+            proxies = ["https://c.example", { url = "https://d.example", auht = "u:p" }]
+            [rpm.proxies]
+            fedora = ["https://a.example", { url = "https://b.example", auht = "u:p" }]
+        "#;
+        assert_eq!(
+            unknown_keys(content),
+            ["cargo.proxies.1.auht", "rpm.proxies.fedora.1.auht"]
         );
     }
 
@@ -6223,6 +6562,8 @@ proxies = [
         let HfConfig {
             enabled: _,
             proxy: _,
+            proxies: _,
+            upstream_selection: _,
             proxy_timeout: _,
             // Host names a file redirect may go to, not a credential.
             cdn_hosts: _,

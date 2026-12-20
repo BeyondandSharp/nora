@@ -12,10 +12,13 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
+use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
-use crate::registry::{circuit_open_response, proxy_fetch, proxy_fetch_text, ProxyError};
+use crate::registry::{
+    circuit_open_response, proxy_fetch, proxy_fetch_text, ProxyError, UpstreamMiss,
+};
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::validation::ends_with_ci;
 use crate::AppState;
 use axum::body::Bytes;
@@ -27,6 +30,7 @@ use axum::{
     Router,
 };
 use percent_encoding::percent_decode;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub fn routes() -> Router<AppState> {
@@ -120,6 +124,7 @@ async fn handle(
 
     let storage_key = format!("go/{}", path);
     let content_type = content_type_for(&file);
+    let has_upstream = !state.config.go.upstreams().is_empty();
 
     // Mutable endpoints: @v/list, @latest, and a non-canonical `@v/<query>.info` (a branch,
     // revision, or partial version like `v1`/`v1.2`) all resolve to a moving target and may be
@@ -144,7 +149,7 @@ async fn handle(
     let cache_fresh = cached.is_some()
         && go_cache_fresh(
             is_immutable,
-            state.config.go.proxy.is_some(),
+            has_upstream,
             state.config.go.metadata_ttl,
             modified,
         );
@@ -247,10 +252,10 @@ async fn handle(
         }
     }
 
-    let proxy_url = match &state.config.go.proxy {
-        Some(url) => url.clone(),
-        None => return StatusCode::NOT_FOUND.into_response(),
-    };
+    let ups = state.config.go.upstreams();
+    if ups.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
 
     // Validate module path encoding (but keep encoded for upstream — proxy.golang.org expects ! encoding)
     if decode_module_path(&module_encoded).is_err() {
@@ -279,11 +284,19 @@ async fn handle(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let upstream_url = format!(
-        "{}/{}",
-        proxy_url.trim_end_matches('/'),
-        format_upstream_path(&module_encoded, &file)
-    );
+    let mode = state.config.upstream_selection_of(RegistryType::Go);
+    let highest_version = mode == crate::config::UpstreamSelection::HighestVersion;
+    let single_order_error = !highest_version && ups.len() == 1;
+    let indices: Vec<usize> = if !highest_version {
+        (0..ups.len()).collect()
+    } else {
+        match rank_go_upstreams(&state, &module_path, &module_encoded, &ups).await {
+            Ok(ranked) if !ranked.is_empty() => ranked,
+            Ok(_) => (0..ups.len()).collect(),
+            Err(_) => return crate::upstream_client::refused_response(),
+        }
+    };
+    let per_upstream_breaker = highest_version || ups.len() > 1;
 
     // Use longer timeout for .zip files
     let timeout = Duration::from_secs(if ends_with_ci(&file, ".zip") {
@@ -292,126 +305,171 @@ async fn handle(
         state.config.go.proxy_timeout
     });
 
+    let mut miss = UpstreamMiss::default();
+    let mut last_error: Option<ProxyError> = None;
     // Fetch: binary for .zip, text for everything else
-    let data = if ends_with_ci(&file, ".zip") {
-        proxy_fetch(
-            &state.http_client,
-            &upstream_url,
-            timeout,
-            expose_opt(&state.config.go.proxy_auth).map(UpstreamAuth::Basic),
-            &state.circuit_breaker,
-            RegistryType::Go,
-        )
-        .await
-    } else {
-        proxy_fetch_text(
-            &state.http_client,
-            &upstream_url,
-            timeout,
-            expose_opt(&state.config.go.proxy_auth).map(UpstreamAuth::Basic),
-            None,
-            &state.circuit_breaker,
-            RegistryType::Go,
-        )
-        .await
-        .map(|s| s.into_bytes())
-    };
+    for index in indices {
+        let upstream = &ups[index];
+        let proxy_url = upstream.url();
+        let upstream_url = format!(
+            "{}/{}",
+            proxy_url.trim_end_matches('/'),
+            format_upstream_path(&module_encoded, &file)
+        );
+        let scope = if per_upstream_breaker {
+            BreakerScope::upstream(RegistryType::Go, proxy_url)
+        } else {
+            BreakerScope::from(RegistryType::Go)
+        };
+        let auth = upstream.auth().map(UpstreamAuth::Basic);
+        let data = if ends_with_ci(&file, ".zip") {
+            proxy_fetch(
+                &state.http_client,
+                &upstream_url,
+                timeout,
+                auth,
+                &state.circuit_breaker,
+                scope,
+            )
+            .await
+        } else {
+            proxy_fetch_text(
+                &state.http_client,
+                &upstream_url,
+                timeout,
+                auth,
+                None,
+                &state.circuit_breaker,
+                scope,
+            )
+            .await
+            .map(|s| s.into_bytes())
+        };
 
-    match data {
-        Ok(bytes) => {
-            // Enforce size limit for .zip
-            if ends_with_ci(&file, ".zip") && bytes.len() as u64 > state.config.go.max_zip_size {
-                tracing::warn!(
-                    module = module_encoded,
-                    size = bytes.len(),
-                    limit = state.config.go.max_zip_size,
-                    "Go module zip exceeds size limit"
-                );
-                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-            }
-
-            // The allowlist's pinned integrity holds on the first download too, before anything
-            // is cached: the cache-hit branch checks the same rule.
-            if let Some((ref module_name, ref version)) = go_curation {
-                if let Some(response) = crate::curation::verify_integrity(
-                    &state.curation().curation_engine,
-                    crate::curation::RegistryType::Go,
-                    module_name,
-                    version.as_deref(),
-                    &bytes,
-                ) {
-                    return response;
+        match data {
+            Ok(bytes) => {
+                // Enforce size limit for .zip
+                if ends_with_ci(&file, ".zip") && bytes.len() as u64 > state.config.go.max_zip_size
+                {
+                    tracing::warn!(
+                        module = module_encoded,
+                        size = bytes.len(),
+                        limit = state.config.go.max_zip_size,
+                        "Go module zip exceeds size limit"
+                    );
+                    return StatusCode::PAYLOAD_TOO_LARGE.into_response();
                 }
-            }
 
-            state.metrics.record_download("go");
-            state.metrics.record_cache_miss("go");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                format_artifact(&module_encoded, &file),
-                crate::registry_type::RegistryType::Go,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "go", ""));
-
-            // Background cache: immutable = put_if_absent, mutable = always overwrite
-            if is_immutable {
-                state.spawn_cache_immutable("go", storage_key, Bytes::from(bytes.clone()));
-            } else {
-                state.spawn_cache("go", storage_key, Bytes::from(bytes.clone()));
-            }
-
-            // Quarantine only the .zip module archive; metadata endpoints pass through.
-            if ends_with_ci(&file, ".zip") {
-                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                    state.config.curation.go.quarantine.as_ref().or(state
-                        .config
-                        .curation
-                        .quarantine
-                        .as_ref()),
-                    state.config.curation.go.quarantine_ttl.as_deref().or(state
-                        .config
-                        .curation
-                        .quarantine_ttl
-                        .as_deref()),
-                );
-                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                    &state.digest_store,
-                    "go",
-                    &bytes,
-                    &q_mode,
-                    q_secs,
-                    &upstream_url,
-                    crate::digest_quarantine::first_seen_seed(
-                        state.config.server.trust_upstream_dates,
-                        publish_date,
-                    ),
-                ) {
-                    return resp;
+                // The allowlist's pinned integrity holds on the first download too, before anything
+                // is cached: the cache-hit branch checks the same rule.
+                if let Some((ref module_name, ref version)) = go_curation {
+                    if let Some(response) = crate::curation::verify_integrity(
+                        &state.curation().curation_engine,
+                        crate::curation::RegistryType::Go,
+                        module_name,
+                        version.as_deref(),
+                        &bytes,
+                    ) {
+                        return response;
+                    }
                 }
+
+                state.metrics.record_download("go");
+                state.metrics.record_cache_miss("go");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    format_artifact(&module_encoded, &file),
+                    crate::registry_type::RegistryType::Go,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "go", ""));
+
+                // Background cache: immutable = put_if_absent, mutable = always overwrite
+                if highest_version {
+                    spawn_go_cache(
+                        &state,
+                        storage_key.clone(),
+                        Bytes::from(bytes.clone()),
+                        is_immutable,
+                        Some(proxy_url),
+                    );
+                } else if is_immutable {
+                    state.spawn_cache_immutable(
+                        "go",
+                        storage_key.clone(),
+                        Bytes::from(bytes.clone()),
+                    );
+                } else {
+                    state.spawn_cache("go", storage_key.clone(), Bytes::from(bytes.clone()));
+                }
+
+                // Quarantine only the .zip module archive; metadata endpoints pass through.
+                if ends_with_ci(&file, ".zip") {
+                    let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                        state.config.curation.go.quarantine.as_ref().or(state
+                            .config
+                            .curation
+                            .quarantine
+                            .as_ref()),
+                        state.config.curation.go.quarantine_ttl.as_deref().or(state
+                            .config
+                            .curation
+                            .quarantine_ttl
+                            .as_deref()),
+                    );
+                    if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                        &state.digest_store,
+                        "go",
+                        &bytes,
+                        &q_mode,
+                        q_secs,
+                        &upstream_url,
+                        crate::digest_quarantine::first_seen_seed(
+                            state.config.server.trust_upstream_dates,
+                            publish_date,
+                        ),
+                    ) {
+                        return resp;
+                    }
+                }
+                return with_content_type(bytes, content_type, is_mutable);
             }
-            with_content_type(bytes, content_type, is_mutable)
-        }
-        Err(e) => {
-            // Upstream unreachable — serve the stale cached copy if we have one (graceful).
-            // Only the mutable listing endpoints reach here with a cached copy; immutable hits
-            // returned above, so this never serves a wrong content-addressed file.
-            if let Some(ref data) = cached {
-                tracing::warn!(
+            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
+            Err(e) => {
+                tracing::debug!(
                     module = module_encoded,
                     file = file,
-                    "Go upstream failed, serving stale cached copy"
+                    upstream = proxy_url,
+                    error = ?e,
+                    "Go upstream proxy error, trying next ranked upstream"
                 );
-                let mut response = with_content_type(data.to_vec(), content_type, is_mutable);
-                response.headers_mut().insert(
-                    axum::http::header::HeaderName::from_static("x-nora-stale"),
-                    axum::http::header::HeaderValue::from_static("true"),
-                );
-                return response;
+                miss.record(&e);
+                last_error = Some(e);
             }
-            match e {
+        }
+    }
+
+    // Upstream unreachable — serve the stale cached copy if we have one (graceful).
+    // Only the mutable listing endpoints reach here with a cached copy; immutable hits
+    // returned above, so this never serves a wrong content-addressed file.
+    if let Some(ref data) = cached {
+        tracing::warn!(
+            module = module_encoded,
+            file = file,
+            "Go upstream failed, serving stale cached copy"
+        );
+        let mut response = with_content_type(data.to_vec(), content_type, is_mutable);
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-nora-stale"),
+            axum::http::header::HeaderValue::from_static("true"),
+        );
+        return response;
+    }
+    if single_order_error {
+        if let Some(e) = last_error {
+            return match e {
                 ProxyError::NotFound => StatusCode::NOT_FOUND.into_response(),
                 ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
                 _ => {
@@ -423,9 +481,10 @@ async fn handle(
                     );
                     StatusCode::BAD_GATEWAY.into_response()
                 }
-            }
+            };
         }
     }
+    miss.response("go", &format_artifact(&module_encoded, &file))
 }
 
 // ============================================================================
@@ -569,6 +628,86 @@ fn content_type_for(file: &str) -> &'static str {
 /// Build upstream URL path (uses decoded module path)
 fn format_upstream_path(module_decoded: &str, file: &str) -> String {
     format!("{}/{}", module_decoded, file)
+}
+
+/// Rank the configured Go upstreams by the highest version their `@v/list` names.
+///
+/// `order` mode returns the configured indices without asking any upstream.
+async fn rank_go_upstreams(
+    state: &AppState,
+    module_path: &str,
+    module_encoded: &str,
+    ups: &[crate::config::ProxyEntry],
+) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let ttl = Duration::from_secs(state.config.go.metadata_ttl.max(0) as u64);
+    let negative_ttl = ttl.min(Duration::from_secs(30));
+    let list_path = format_upstream_path(module_encoded, "@v/list");
+    rank_upstreams(
+        state,
+        RegistryType::Go,
+        module_path,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, url| {
+            let state = state.clone();
+            let auth = ups[index].auth().map(str::to_string);
+            let list_path = list_path.clone();
+            async move {
+                let fetch_url = format!("{}/{}", url.trim_end_matches('/'), list_path);
+                match proxy_fetch_text(
+                    &state.http_client,
+                    &fetch_url,
+                    Duration::from_secs(state.config.go.proxy_timeout),
+                    auth.as_deref().map(UpstreamAuth::Basic),
+                    None,
+                    &state.circuit_breaker,
+                    BreakerScope::upstream(RegistryType::Go, &url),
+                )
+                .await
+                {
+                    Ok(text) => Ok(ProbeOutcome::Versions(
+                        text.lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    )),
+                    Err(e) => probe_from_proxy_error(&e, &url),
+                }
+            }
+        },
+    )
+    .await
+}
+
+/// Cache a Go response in the background and record its origin when it was written.
+fn spawn_go_cache(
+    state: &AppState,
+    key: String,
+    data: Bytes,
+    immutable: bool,
+    origin: Option<&str>,
+) {
+    let storage = state.storage.clone();
+    let repo_index = Arc::clone(&state.repo_index);
+    let origin = origin.map(str::to_string);
+    state.cache_writes.spawn("go", async move {
+        let wrote = if immutable {
+            storage.stat(&key).await.is_none() && storage.put(&key, &data).await.is_ok()
+        } else {
+            storage.put(&key, &data).await.is_ok()
+        };
+        if wrote {
+            if let Some(url) = origin.as_deref() {
+                if let Err(e) = crate::registry::record_origin(&storage, &key, url).await {
+                    tracing::warn!(key = %key, error = ?e, "go: failed to record cache provenance");
+                }
+            }
+            repo_index.invalidate("go");
+        }
+    });
 }
 
 /// Human-readable artifact name for activity log
@@ -1590,6 +1729,333 @@ mod url_fold {
         assert!(
             refused.is_empty(),
             "legitimate versions refused: {refused:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod upstream_selection_tests {
+    use crate::config::UpstreamSelection;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const MOD: &str = "example.com/mod";
+
+    fn go_context(a: &str, b: &str, selection: UpstreamSelection, breaker: bool) -> TestContext {
+        let entries = serde_json::json!([a, b]);
+        let proxies: Vec<crate::config::ProxyEntry> = serde_json::from_value(entries).unwrap();
+        create_test_context_with_config(move |cfg| {
+            cfg.go.proxies = proxies;
+            cfg.go.proxy = None;
+            cfg.go.upstream_selection = selection;
+            cfg.go.metadata_ttl = 300;
+            if breaker {
+                cfg.circuit_breaker.enabled = true;
+                cfg.circuit_breaker.failure_threshold = 1;
+                cfg.circuit_breaker.reset_timeout = 300;
+            }
+        })
+    }
+
+    async fn mount_bytes(up: &MockServer, at: &str, status: u16, body: Vec<u8>) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(body))
+            .mount(up)
+            .await;
+    }
+
+    async fn mount_list(up: &MockServer, version: &str) {
+        mount_bytes(
+            up,
+            &format!("/{MOD}/@v/list"),
+            200,
+            version.as_bytes().to_vec(),
+        )
+        .await;
+    }
+
+    async fn count_path(up: &MockServer, at: &str) -> usize {
+        up.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == at)
+            .count()
+    }
+
+    fn highest() -> UpstreamSelection {
+        UpstreamSelection::HighestVersion
+    }
+
+    #[tokio::test]
+    async fn higher_version_upstream_wins_for_list_and_artifacts() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v1.0.0\n").await;
+        mount_list(&b, "v2.0.0\n").await;
+        mount_bytes(&a, &format!("/{MOD}/@v/v2.0.0.info"), 200, b"A".to_vec()).await;
+        mount_bytes(
+            &b,
+            &format!("/{MOD}/@v/v2.0.0.info"),
+            200,
+            b"{\"Version\":\"v2.0.0\"}".to_vec(),
+        )
+        .await;
+        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v2.0.0"), "{body}");
+        assert!(!body.contains("v1.0.0"), "looser list merged: {body}");
+        assert!(
+            !body.contains(&a.uri()) && !body.contains(&b.uri()),
+            "{body}"
+        );
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/go/{MOD}/@v/v2.0.0.info"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        assert_eq!(&body[..], b"{\"Version\":\"v2.0.0\"}");
+        assert_eq!(count_path(&a, &format!("/{MOD}/@v/v2.0.0.info")).await, 0);
+        ctx.state.cache_writes.settled().await;
+        let origin = crate::registry::recorded_origin_url(
+            &ctx.state.storage,
+            &format!("go/{MOD}/@v/v2.0.0.info"),
+        )
+        .await;
+        assert_eq!(origin.as_deref(), Some(b.uri().as_str()));
+    }
+
+    #[tokio::test]
+    async fn equal_versions_keep_the_configured_order() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v2.0.0\nv1.0.0\n").await;
+        mount_list(&b, "v2.0.0\nv1.2.0\n").await;
+        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v1.0.0"), "{body}");
+        assert!(
+            !body.contains("v1.2.0"),
+            "second upstream list merged: {body}"
+        );
+        assert_eq!(count_path(&a, &format!("/{MOD}/@v/list")).await, 2);
+        assert_eq!(count_path(&b, &format!("/{MOD}/@v/list")).await, 1);
+    }
+
+    #[tokio::test]
+    async fn unparseable_versions_keep_the_configured_order() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "not-a-version-a\n").await;
+        mount_list(&b, "not-a-version-b\n").await;
+        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("not-a-version-a"), "{body}");
+        assert!(!body.contains("not-a-version-b"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn winner_lacking_the_requested_version_falls_back() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v2.0.0\n").await;
+        mount_list(&b, "v1.0.0\n").await;
+        let zip = format!("/{MOD}/@v/v1.0.0.zip");
+        mount_bytes(&a, &zip, 404, Vec::new()).await;
+        mount_bytes(&b, &zip, 200, b"ZIP-B".to_vec()).await;
+        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/go/{MOD}/@v/v1.0.0.zip"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"ZIP-B");
+        assert_eq!(count_path(&a, &zip).await, 1);
+        assert_eq!(count_path(&b, &zip).await, 1);
+    }
+
+    #[tokio::test]
+    async fn winner_failure_and_open_breaker_fall_back() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v2.0.0\nv1.0.1\nv1.0.0\n").await;
+        mount_list(&b, "v1.0.1\nv1.0.0\n").await;
+        let zip1 = format!("/{MOD}/@v/v1.0.0.zip");
+        let zip2 = format!("/{MOD}/@v/v1.0.1.zip");
+        mount_bytes(&a, &zip1, 503, Vec::new()).await;
+        mount_bytes(&b, &zip1, 200, b"ZIP-B1".to_vec()).await;
+        mount_bytes(&a, &zip2, 200, b"ZIP-A2".to_vec()).await;
+        mount_bytes(&b, &zip2, 200, b"ZIP-B2".to_vec()).await;
+        let ctx = go_context(&a.uri(), &b.uri(), highest(), true);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/go/{MOD}/@v/v1.0.0.zip"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"ZIP-B1");
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/go/{MOD}/@v/v1.0.1.zip"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"ZIP-B2");
+        assert_eq!(count_path(&a, &zip2).await, 0);
+        assert_eq!(count_path(&b, &zip2).await, 1);
+    }
+
+    #[tokio::test]
+    async fn all_missing_is_404_and_all_failed_is_502() {
+        for status in [404u16, 503u16] {
+            let a = MockServer::start().await;
+            let b = MockServer::start().await;
+            let list = format!("/{MOD}/@v/list");
+            mount_bytes(&a, &list, status, Vec::new()).await;
+            mount_bytes(&b, &list, status, Vec::new()).await;
+            let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+            let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+            let want = if status == 404 {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            assert_eq!(resp.status(), want, "upstream status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_go_only_to_their_own_upstream() {
+        use base64::Engine;
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v1.0.0\n").await;
+        mount_list(&b, "v2.0.0\n").await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "auth": "alice:secret"},
+            {"url": b.uri(), "auth": "bob:other"}
+        ]);
+        let proxies: Vec<crate::config::ProxyEntry> = serde_json::from_value(entries).unwrap();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.go.proxies = proxies;
+            cfg.go.proxy = None;
+            cfg.go.upstream_selection = highest();
+        });
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        assert!(!String::from_utf8_lossy(&body).contains(&a.uri()));
+        let expected = |raw: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(raw)
+            )
+        };
+        let alice = expected("alice:secret");
+        let bob = expected("bob:other");
+        let a_reqs = a.received_requests().await.unwrap();
+        assert!(!a_reqs.is_empty());
+        for req in &a_reqs {
+            assert_eq!(
+                req.headers.get("authorization").unwrap().to_str().unwrap(),
+                alice
+            );
+        }
+        let b_reqs = b.received_requests().await.unwrap();
+        assert!(!b_reqs.is_empty());
+        for req in &b_reqs {
+            assert_eq!(
+                req.headers.get("authorization").unwrap().to_str().unwrap(),
+                bob
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ranking_probes_once_within_ttl() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v1.0.0\n").await;
+        mount_list(&b, "v2.0.0\nv1.0.0\n").await;
+        mount_bytes(&a, &format!("/{MOD}/@v/v1.0.0.info"), 404, Vec::new()).await;
+        mount_bytes(
+            &b,
+            &format!("/{MOD}/@v/v1.0.0.info"),
+            200,
+            b"{\"Version\":\"v1.0.0\"}".to_vec(),
+        )
+        .await;
+        mount_bytes(
+            &b,
+            &format!("/{MOD}/@v/v1.0.0.mod"),
+            200,
+            b"module example.com/mod".to_vec(),
+        )
+        .await;
+        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/go/{MOD}/@v/v1.0.0.info"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let a_lists = count_path(&a, &format!("/{MOD}/@v/list")).await;
+        let b_lists = count_path(&b, &format!("/{MOD}/@v/list")).await;
+        assert_eq!((a_lists, b_lists), (1, 1));
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/go/{MOD}/@v/v1.0.0.mod"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(count_path(&a, &format!("/{MOD}/@v/list")).await, a_lists);
+        assert_eq!(count_path(&b, &format!("/{MOD}/@v/list")).await, b_lists);
+    }
+
+    #[tokio::test]
+    async fn order_mode_asks_only_the_first_upstream() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_list(&a, "v1.0.0\n").await;
+        mount_list(&b, "v2.0.0\n").await;
+        let ctx = go_context(&a.uri(), &b.uri(), UpstreamSelection::Order, false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v1.0.0"), "{body}");
+        assert_eq!(count_path(&a, &format!("/{MOD}/@v/list")).await, 1);
+        assert!(
+            b.received_requests().await.unwrap().is_empty(),
+            "order mode asked another upstream"
         );
     }
 }

@@ -27,10 +27,14 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
+use crate::circuit_breaker::BreakerScope;
 use crate::config::registry::RepoProxyEntry;
-use crate::config::UpstreamAuth;
+use crate::config::{UpstreamAuth, UpstreamSelection};
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
+use crate::registry_type::RegistryType;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{probe_from_proxy_error, ProbeOutcome};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -46,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::time::Duration;
 
 /// Dashboard index: group stored .deb files by repository name.
 pub const INDEX_PATTERN: (&str, &str) = ("deb/", ".deb");
@@ -414,7 +419,7 @@ fn extract_record(
     })
 }
 
-/// RFC 1123 date as apt expects in Release (`Thu, 10 Jul 2026 12:00:00 UTC`).
+/// RFC 1123 date as apt expects in Release (`Fri, 10 Jul 2026 12:00:00 UTC`).
 fn release_date() -> String {
     crate::datetime::UtcTime::now().apt_release_date()
 }
@@ -900,6 +905,10 @@ struct Listed {
     sha256: Sha256Hex,
     by_hash: String,
     acquire_by_hash: bool,
+    /// The directory of the InRelease that listed the file (`""` for a flat repo).
+    index_dir: String,
+    /// The upstream identity recorded for that kept InRelease, when there is one.
+    origin: Option<String>,
 }
 
 enum Pinned {
@@ -951,6 +960,8 @@ impl Pinned {
                     },
                     sha256,
                     acquire_by_hash: release.acquire_by_hash,
+                    index_dir: dir.trim_end_matches('/').to_string(),
+                    origin: crate::registry::recorded_origin(storage, &index.key(digest)).await,
                 }));
             }
         }
@@ -972,6 +983,7 @@ async fn pinned_get(
     if !proxied_path_ok(repo, path) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let highest = deb_selects_highest(state);
     match Pinned::resolve(&state.storage, repo, digest, path).await {
         Ok(Pinned::InRelease) => {
             let index = InReleaseAt { repo, path };
@@ -982,8 +994,20 @@ async fn pinned_get(
             }
         }
         Ok(Pinned::Detached) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Pinned::Listed(listed)) => listed_get(state, repo, entry, path, listed).await,
-        Ok(Pinned::Live) => proxied_get(state, repo, entry, path).await,
+        Ok(Pinned::Listed(listed)) => {
+            if highest {
+                ranked_listed_get(state, repo, entry, path, listed).await
+            } else {
+                listed_get(state, repo, entry, path, listed).await
+            }
+        }
+        Ok(Pinned::Live) => {
+            if highest {
+                ranked_proxied_get(state, repo, entry, path).await
+            } else {
+                proxied_get(state, repo, entry, path).await
+            }
+        }
         Err(response) => response,
     }
 }
@@ -1019,6 +1043,82 @@ async fn listed_get(
     }
 }
 
+async fn ranked_listed_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    path: &str,
+    listed: Listed,
+) -> Response {
+    let key = package_key(repo, &listed.by_hash);
+    let matches = |body: &Bytes| Sha256Hex::of(body) == listed.sha256;
+    if let Ok(body) = state.storage.get(&key).await {
+        if matches(&body) {
+            return repo_pin::immutable_response(content_type(path), body);
+        }
+    }
+    let live_key = package_key(repo, path);
+    if let Ok(body) = state.storage.get(&live_key).await {
+        if matches(&body) {
+            let origin = crate::registry::recorded_origin_url(&state.storage, &live_key).await;
+            repo_pin::cache_served(state, "deb", &key, &body, origin.as_deref(), true).await;
+            return repo_pin::immutable_response(content_type(path), body);
+        }
+    }
+    let upstreams = repo_pin::repo_upstreams(entry);
+    let recorded = match listed.origin.as_deref() {
+        Some(origin) => Some(origin.to_string()),
+        None => repo_pin::latest_served_index(&state.storage, RegistryType::Deb, repo)
+            .await
+            .map(|index| index.origin),
+    };
+    let order = match deb_order_preferring_origin(
+        state,
+        repo,
+        &listed.index_dir,
+        &upstreams,
+        recorded.as_deref(),
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let fetch_path = if listed.acquire_by_hash {
+        listed.by_hash.as_str()
+    } else {
+        path
+    };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Deb,
+        &upstreams,
+        &order,
+        fetch_path,
+        Some(&listed.sha256),
+        state.config.deb.upstream_429_retryable,
+        state.config.deb.proxy_timeout,
+    )
+    .await
+    {
+        Ok((body, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "deb", &key, &body, Some(origin), false).await;
+            repo_pin::immutable_response(content_type(path), body)
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => {
+            if miss.open_key().is_some() || miss.only_rate_limited() {
+                return miss.response("deb", &format!("{repo}/{path}"));
+            }
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
 async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1028,7 +1128,15 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
         ProxiedFile::InRelease => match file.served_metadata(state.config.deb.metadata_ttl).await {
             Ok(served) => {
                 let index = InReleaseAt { repo, path };
-                repo_pin::keep(&state.storage, "deb", &index, served, content_type(path)).await
+                repo_pin::keep(
+                    &state.storage,
+                    "deb",
+                    &index,
+                    served,
+                    content_type(path),
+                    None,
+                )
+                .await
             }
             Err(response) => response,
         },
@@ -1067,7 +1175,710 @@ fn proxy_file<'a>(
         timeout_secs: state.config.deb.proxy_timeout,
         content_type: content_type(path),
         rate_limited_upstream: state.config.deb.upstream_429_retryable.then(|| entry.url()),
+        breaker_upstream: None,
     })
+}
+
+const MAX_DEB_INDEX_BYTES: usize = 64 * 1024 * 1024;
+
+fn deb_selects_highest(state: &AppState) -> bool {
+    state.config.upstream_selection_of(RegistryType::Deb) == UpstreamSelection::HighestVersion
+}
+
+/// The directory holding the suite's index: `""` for a flat repo, `dists/<suite>` for a
+/// structured one. `None` for a path that belongs to no index directory (a `pool/` package).
+fn deb_index_dir(path: &str) -> Option<String> {
+    if !path.contains('/') {
+        return Some(String::new());
+    }
+    let mut parts = path.split('/');
+    if parts.next()? != "dists" {
+        return None;
+    }
+    let suite = parts.next()?;
+    if suite.is_empty() {
+        return None;
+    }
+    Some(format!("dists/{suite}"))
+}
+
+fn deb_index_dir_of_key(key: &str, repo: &str) -> Option<String> {
+    let rest = key.strip_prefix(&format!("deb/{repo}/"))?;
+    let original = match rest.strip_prefix(".nora-meta/inrelease/") {
+        Some(after) => after.split_once('/').map(|(_, original)| original)?,
+        None => rest,
+    };
+    deb_index_dir(original)
+}
+
+/// The `Date:` value of a clearsigned `InRelease` or a plain `Release`.
+fn deb_release_date(body: &str) -> Option<String> {
+    let signed = signed_text(body)?;
+    for line in signed.lines() {
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        if field.trim().eq_ignore_ascii_case("Date") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+enum DebProbeAttempt {
+    Date(String),
+    Absent,
+    Failed,
+    Refused(UpstreamError),
+}
+
+async fn deb_probe_file(
+    state: &AppState,
+    url: &str,
+    upstream: &str,
+    auth: Option<&str>,
+) -> DebProbeAttempt {
+    let scope = BreakerScope::upstream(RegistryType::Deb, upstream);
+    let on_429 = if state.config.deb.upstream_429_retryable {
+        crate::registry::On429::RateLimited
+    } else {
+        crate::registry::On429::NotFound
+    };
+    match crate::registry::proxy_fetch_on_429(
+        &state.http_client,
+        url,
+        Duration::from_secs(state.config.deb.proxy_timeout),
+        auth.map(UpstreamAuth::Basic),
+        &state.circuit_breaker,
+        scope,
+        on_429,
+    )
+    .await
+    {
+        Ok(data) => match deb_release_date(&String::from_utf8_lossy(&data)) {
+            Some(date)
+                if crate::version_order::compare_repo_generation(
+                    RegistryType::Deb,
+                    &date,
+                    &date,
+                )
+                .is_some() =>
+            {
+                DebProbeAttempt::Date(date)
+            }
+            _ => DebProbeAttempt::Absent,
+        },
+        Err(error) => match probe_from_proxy_error(&error, upstream) {
+            Ok(ProbeOutcome::Missing) => DebProbeAttempt::Absent,
+            Ok(_) => DebProbeAttempt::Failed,
+            Err(refusal) => DebProbeAttempt::Refused(refusal),
+        },
+    }
+}
+
+async fn deb_probe_generation(
+    state: &AppState,
+    index_dir: &str,
+    upstream: &str,
+    auth: Option<&str>,
+) -> Result<ProbeOutcome, UpstreamError> {
+    let base = upstream.trim_end_matches('/');
+    let path_for = |name: &str| {
+        if index_dir.is_empty() {
+            format!("{base}/{name}")
+        } else {
+            format!("{base}/{index_dir}/{name}")
+        }
+    };
+    match deb_probe_file(state, &path_for("InRelease"), upstream, auth).await {
+        DebProbeAttempt::Date(date) => return Ok(ProbeOutcome::Versions(vec![date])),
+        DebProbeAttempt::Failed => return Ok(ProbeOutcome::Failed),
+        DebProbeAttempt::Refused(refusal) => return Err(refusal),
+        DebProbeAttempt::Absent => {}
+    }
+    match deb_probe_file(state, &path_for("Release"), upstream, auth).await {
+        DebProbeAttempt::Date(date) => Ok(ProbeOutcome::Versions(vec![date])),
+        DebProbeAttempt::Absent => Ok(ProbeOutcome::Unknown),
+        DebProbeAttempt::Failed => Ok(ProbeOutcome::Failed),
+        DebProbeAttempt::Refused(refusal) => Err(refusal),
+    }
+}
+
+async fn deb_rank_order(
+    state: &AppState,
+    repo: &str,
+    index_dir: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Result<Vec<usize>, Response> {
+    let coordinate = format!("{repo}:{index_dir}");
+    let (ttl, negative_ttl) = repo_pin::rank_ttls(state.config.deb.metadata_ttl);
+    let dir = index_dir.to_string();
+    repo_pin::rank_repo_upstreams(
+        state,
+        RegistryType::Deb,
+        &coordinate,
+        upstreams,
+        ttl,
+        negative_ttl,
+        |index, url| {
+            let state = state.clone();
+            let auth = upstreams.get(index).and_then(|u| u.auth.clone());
+            let dir = dir.clone();
+            async move { deb_probe_generation(&state, &dir, &url, auth.as_deref()).await }
+        },
+    )
+    .await
+}
+
+async fn deb_order_preferring_path_origin(
+    state: &AppState,
+    repo: &str,
+    index_dir: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Result<Vec<usize>, Response> {
+    let mut order = deb_rank_order(state, repo, index_dir, upstreams).await?;
+    let key = package_key(repo, path);
+    let recorded = crate::registry::recorded_origin(&state.storage, &key).await;
+    repo_pin::prefer_recorded_origin(
+        &mut order,
+        upstreams,
+        RegistryType::Deb,
+        recorded.as_deref(),
+    );
+    Ok(order)
+}
+
+async fn deb_order_preferring_origin(
+    state: &AppState,
+    repo: &str,
+    index_dir: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+    recorded: Option<&str>,
+) -> Result<Vec<usize>, Response> {
+    let mut order = deb_rank_order(state, repo, index_dir, upstreams).await?;
+    repo_pin::prefer_recorded_origin(&mut order, upstreams, RegistryType::Deb, recorded);
+    Ok(order)
+}
+
+fn gunzip_deb(data: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() <= cap).then_some(out)
+}
+
+fn parse_packages_checksums(body: &[u8], gzip: bool) -> BTreeMap<String, Option<Sha256Hex>> {
+    let text = if gzip {
+        match gunzip_deb(body, MAX_DEB_INDEX_BYTES) {
+            Some(xml) => String::from_utf8_lossy(&xml).into_owned(),
+            None => return BTreeMap::new(),
+        }
+    } else {
+        String::from_utf8_lossy(body).into_owned()
+    };
+    let mut map = BTreeMap::new();
+    for stanza in text.split("\n\n") {
+        let mut filename = None;
+        let mut sha256 = None;
+        for line in stanza.lines() {
+            let line = line.trim_end_matches('\r');
+            let Some((field, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            if field.eq_ignore_ascii_case("Filename") {
+                filename = Some(value.trim_start_matches("./").to_string());
+            } else if field.eq_ignore_ascii_case("SHA256") {
+                sha256 = Sha256Hex::parse(value);
+            }
+        }
+        if let Some(filename) = filename {
+            if let Some(sha256) = sha256 {
+                map.entry(filename)
+                    .and_modify(|listed: &mut Option<Sha256Hex>| {
+                        if listed.as_ref() != Some(&sha256) {
+                            *listed = None;
+                        }
+                    })
+                    .or_insert(Some(sha256));
+            }
+        }
+    }
+    map
+}
+
+async fn deb_packages_expected_sha256(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+) -> Option<Sha256Hex> {
+    let prefix = format!("deb/{repo}/");
+    let mut keys = state.storage.list(&prefix).await.ok()?;
+    let mut candidates: Vec<(u64, String)> = Vec::new();
+    for key in keys.drain(..) {
+        if key.contains("/.nora-meta/") || key.contains("/by-hash/") {
+            continue;
+        }
+        let name = key.rsplit('/').next().unwrap_or("");
+        if name != "Packages" && name != "Packages.gz" {
+            continue;
+        }
+        let modified = state
+            .storage
+            .stat(&key)
+            .await
+            .map(|meta| meta.modified)
+            .unwrap_or(0);
+        candidates.push((modified, key));
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, key) in candidates {
+        let Ok(body) = state.storage.get(&key).await else {
+            continue;
+        };
+        let gzip = key.ends_with(".gz");
+        let checksums = parse_packages_checksums(&body, gzip);
+        if let Some(listed) = checksums.get(path) {
+            return listed.clone();
+        }
+    }
+    None
+}
+
+async fn deb_inrelease_expected_sha256(
+    state: &AppState,
+    repo: &str,
+    index_dir: &str,
+    path: &str,
+) -> Option<Sha256Hex> {
+    let relative = if index_dir.is_empty() {
+        path.to_string()
+    } else {
+        path.strip_prefix(&format!("{index_dir}/"))?.to_string()
+    };
+    let mut bodies: Vec<Vec<u8>> = Vec::new();
+    let names = ["InRelease", "Release"];
+    for name in names {
+        let key = if index_dir.is_empty() {
+            format!("deb/{repo}/{name}")
+        } else {
+            format!("deb/{repo}/{index_dir}/{name}")
+        };
+        if let Ok(body) = state.storage.get(&key).await {
+            bodies.push(body.to_vec());
+        }
+    }
+    if bodies.is_empty() {
+        let prefix = format!("deb/{repo}/.nora-meta/inrelease/");
+        let expected_path = if index_dir.is_empty() {
+            "InRelease".to_string()
+        } else {
+            format!("{index_dir}/InRelease")
+        };
+        if let Ok(keys) = state.storage.list(&prefix).await {
+            let mut best: Option<(u64, String)> = None;
+            for key in keys {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let Some((_, original)) = rest.split_once('/') else {
+                    continue;
+                };
+                if original != expected_path {
+                    continue;
+                }
+                let modified = state
+                    .storage
+                    .stat(&key)
+                    .await
+                    .map(|meta| meta.modified)
+                    .unwrap_or(0);
+                if best.as_ref().is_none_or(|(m, _)| modified >= *m) {
+                    best = Some((modified, key));
+                }
+            }
+            if let Some((_, key)) = best {
+                if let Ok(body) = state.storage.get(&key).await {
+                    bodies.push(body.to_vec());
+                }
+            }
+        }
+    }
+    for body in bodies {
+        if let Some(release) = Release::parse(&body) {
+            if let Some(Some(digest)) = release.sha256.get(&relative) {
+                return Some(digest.clone());
+            }
+        }
+    }
+    None
+}
+
+fn ranked_repo_file<'a>(
+    state: &'a AppState,
+    repo: &str,
+    path: &str,
+    upstream: &'a repo_pin::RepoUpstream,
+) -> crate::registry::RepoProxyFile<'a> {
+    crate::registry::RepoProxyFile {
+        state,
+        registry: "deb",
+        rt: RegistryType::Deb,
+        display: format!("{repo}/{path}"),
+        key: package_key(repo, path),
+        url: format!("{}/{}", upstream.url.trim_end_matches('/'), path),
+        auth: upstream.auth.as_deref().map(UpstreamAuth::Basic),
+        timeout_secs: state.config.deb.proxy_timeout,
+        content_type: content_type(path),
+        rate_limited_upstream: state
+            .config
+            .deb
+            .upstream_429_retryable
+            .then_some(upstream.url.as_str()),
+        breaker_upstream: Some(upstream.url.as_str()),
+    }
+}
+
+fn deb_order_index_dir_for_package(state_key: Option<&str>, repo: &str) -> String {
+    state_key
+        .and_then(|key| deb_index_dir_of_key(key, repo))
+        .unwrap_or_default()
+}
+
+async fn ranked_proxied_get(
+    state: &AppState,
+    repo: &str,
+    entry: &RepoProxyEntry,
+    path: &str,
+) -> Response {
+    if !proxied_path_ok(repo, path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let upstreams = repo_pin::repo_upstreams(entry);
+    match ProxiedFile::of(path) {
+        ProxiedFile::Package => ranked_deb_package(state, repo, path, &upstreams).await,
+        ProxiedFile::InRelease => {
+            let index_dir = deb_index_dir(path).unwrap_or_default();
+            ranked_deb_inrelease(state, repo, path, &index_dir, &upstreams).await
+        }
+        ProxiedFile::ByHash(by_hash) => {
+            let index_dir = deb_index_dir(path).unwrap_or_default();
+            let expected = by_hash.sha256().cloned();
+            ranked_deb_immutable_metadata(
+                state,
+                repo,
+                path,
+                &index_dir,
+                &upstreams,
+                expected.as_ref(),
+            )
+            .await
+        }
+        ProxiedFile::Metadata => {
+            let index_dir = deb_index_dir(path).unwrap_or_default();
+            let expected = deb_inrelease_expected_sha256(state, repo, &index_dir, path).await;
+            ranked_deb_mutable_metadata(
+                state,
+                repo,
+                path,
+                &index_dir,
+                &upstreams,
+                expected.as_ref(),
+            )
+            .await
+        }
+    }
+}
+
+async fn ranked_deb_inrelease(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    index_dir: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    let cached = state.storage.get(&key).await.ok();
+    if let Some(data) = &cached {
+        let modified = state.storage.stat(&key).await.map(|meta| meta.modified);
+        if crate::cache_ttl::mutable_ref_fresh(true, state.config.deb.metadata_ttl, modified) {
+            let origin = crate::registry::recorded_origin_url(&state.storage, &key).await;
+            repo_pin::record_repo_pull(state, "deb", RegistryType::Deb, &display_name, true);
+            let index = InReleaseAt { repo, path };
+            return repo_pin::keep(
+                &state.storage,
+                "deb",
+                &index,
+                crate::registry::ServedMetadata::Current(data.clone()),
+                content_type(path),
+                origin.as_deref(),
+            )
+            .await;
+        }
+    }
+    let order =
+        match deb_order_preferring_path_origin(state, repo, index_dir, path, upstreams).await {
+            Ok(order) => order,
+            Err(response) => return response,
+        };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Deb,
+        upstreams,
+        &order,
+        path,
+        None,
+        state.config.deb.upstream_429_retryable,
+        state.config.deb.proxy_timeout,
+    )
+    .await
+    {
+        Ok((data, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "deb", &key, &data, Some(origin), false).await;
+            repo_pin::record_repo_pull(state, "deb", RegistryType::Deb, &display_name, false);
+            let kept = InReleaseAt { repo, path };
+            repo_pin::keep(
+                &state.storage,
+                "deb",
+                &kept,
+                crate::registry::ServedMetadata::Current(data),
+                content_type(path),
+                Some(origin),
+            )
+            .await
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => {
+            if miss.open_key().is_some() {
+                return miss.response("deb", &display_name);
+            }
+            match cached {
+                Some(data) => {
+                    tracing::warn!(
+                        registry = "deb",
+                        path = display_name.as_str(),
+                        "all upstreams failed, serving stale cached InRelease"
+                    );
+                    let origin = crate::registry::recorded_origin_url(&state.storage, &key).await;
+                    let index = InReleaseAt { repo, path };
+                    repo_pin::keep(
+                        &state.storage,
+                        "deb",
+                        &index,
+                        crate::registry::ServedMetadata::Stale(data),
+                        content_type(path),
+                        origin.as_deref(),
+                    )
+                    .await
+                }
+                None => miss.response("deb", &display_name),
+            }
+        }
+    }
+}
+
+async fn ranked_deb_mutable_metadata(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    index_dir: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+    expected: Option<&Sha256Hex>,
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    let cached = state.storage.get(&key).await.ok();
+    if let Some(data) = &cached {
+        let modified = state.storage.stat(&key).await.map(|meta| meta.modified);
+        if crate::cache_ttl::mutable_ref_fresh(true, state.config.deb.metadata_ttl, modified) {
+            repo_pin::record_repo_pull(state, "deb", RegistryType::Deb, &display_name, true);
+            return crate::registry::ServedMetadata::Current(data.clone())
+                .response(content_type(path));
+        }
+    }
+    let order =
+        match deb_order_preferring_path_origin(state, repo, index_dir, path, upstreams).await {
+            Ok(order) => order,
+            Err(response) => return response,
+        };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Deb,
+        upstreams,
+        &order,
+        path,
+        expected,
+        state.config.deb.upstream_429_retryable,
+        state.config.deb.proxy_timeout,
+    )
+    .await
+    {
+        Ok((data, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "deb", &key, &data, Some(origin), false).await;
+            repo_pin::record_repo_pull(state, "deb", RegistryType::Deb, &display_name, false);
+            crate::registry::ServedMetadata::Current(data).response(content_type(path))
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => {
+            if miss.open_key().is_some() {
+                return miss.response("deb", &display_name);
+            }
+            match cached {
+                Some(data) => {
+                    tracing::warn!(
+                        registry = "deb",
+                        path = display_name.as_str(),
+                        "all upstreams failed, serving stale cached metadata"
+                    );
+                    crate::registry::ServedMetadata::Stale(data).response(content_type(path))
+                }
+                None => miss.response("deb", &display_name),
+            }
+        }
+    }
+}
+
+async fn ranked_deb_immutable_metadata(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    index_dir: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+    expected: Option<&Sha256Hex>,
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    if let Ok(data) = state.storage.get(&key).await {
+        repo_pin::record_repo_pull(state, "deb", RegistryType::Deb, &display_name, true);
+        return crate::registry::ServedMetadata::Current(data).response(content_type(path));
+    }
+    let order =
+        match deb_order_preferring_path_origin(state, repo, index_dir, path, upstreams).await {
+            Ok(order) => order,
+            Err(response) => return response,
+        };
+    match repo_pin::fetch_ranked_bytes(
+        state,
+        RegistryType::Deb,
+        upstreams,
+        &order,
+        path,
+        expected,
+        state.config.deb.upstream_429_retryable,
+        state.config.deb.proxy_timeout,
+    )
+    .await
+    {
+        Ok((data, index)) => {
+            let origin = upstreams[index].url.as_str();
+            repo_pin::cache_served(state, "deb", &key, &data, Some(origin), true).await;
+            repo_pin::record_repo_pull(state, "deb", RegistryType::Deb, &display_name, false);
+            crate::registry::ServedMetadata::Current(data).response(content_type(path))
+        }
+        Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
+        Err(repo_pin::RankedFetchFailure::DigestMismatch) => {
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+        Err(repo_pin::RankedFetchFailure::Miss(miss)) => miss.response("deb", &display_name),
+    }
+}
+
+async fn ranked_deb_package(
+    state: &AppState,
+    repo: &str,
+    path: &str,
+    upstreams: &[repo_pin::RepoUpstream],
+) -> Response {
+    let key = package_key(repo, path);
+    let display_name = format!("{repo}/{path}");
+    let expected = deb_packages_expected_sha256(state, repo, path).await;
+    if state.storage.get_reader(&key).await.is_ok() {
+        if let Some(expected) = expected.as_ref() {
+            let expected = expected.to_string();
+            if state.storage.pin(&key).await.as_deref() != Some(expected.as_str()) {
+                tracing::debug!(registry = "deb", key = %key, "stored upstream package does not match the index checksum");
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        }
+        if let Some(upstream) = upstreams.first() {
+            let file = ranked_repo_file(state, repo, path, upstream);
+            match file.package_outcome(state.config.deb.max_file_size).await {
+                Ok(response) => return response,
+                Err(error) => {
+                    return crate::registry::UpstreamMiss::of(&error).response("deb", &display_name)
+                }
+            }
+        }
+    }
+    let latest = repo_pin::latest_served_index(&state.storage, RegistryType::Deb, repo).await;
+    let index_dir =
+        deb_order_index_dir_for_package(latest.as_ref().map(|index| index.key.as_str()), repo);
+    let order = match deb_order_preferring_origin(
+        state,
+        repo,
+        &index_dir,
+        upstreams,
+        latest.as_ref().map(|index| index.origin.as_str()),
+    )
+    .await
+    {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let mut miss = crate::registry::UpstreamMiss::default();
+    for index in order {
+        let Some(upstream) = upstreams.get(index) else {
+            continue;
+        };
+        let file = ranked_repo_file(state, repo, path, upstream);
+        match file.package_outcome(state.config.deb.max_file_size).await {
+            Ok(response) => {
+                if response.status() == StatusCode::NOT_FOUND {
+                    miss.record(&crate::registry::ProxyError::Network(
+                        "upstream package download broke off".to_string(),
+                    ));
+                    continue;
+                }
+                if response.status().is_success() {
+                    if let Some(expected) = expected.as_ref() {
+                        let expected = expected.to_string();
+                        if state.storage.pin(&key).await.as_deref() != Some(expected.as_str()) {
+                            tracing::debug!(registry = "deb", key = %key, "stored upstream package does not match the index checksum");
+                            let _ = state.storage.delete(&key).await;
+                            let _ = state
+                                .storage
+                                .delete(&crate::registry::origin_key(&key))
+                                .await;
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                    }
+                }
+                return response;
+            }
+            Err(crate::registry::ProxyError::Refused) => {
+                return crate::upstream_client::refused_response()
+            }
+            Err(error) => miss.record(&error),
+        }
+    }
+    miss.response("deb", &display_name)
 }
 
 async fn download(
@@ -1083,8 +1894,15 @@ async fn download(
     // which are server-generated only for hosted repos) proxies to the
     // configured upstream. Packages are immutable; metadata is TTL-bounded.
     if let Some(entry) = state.config.deb.proxies.get(&repo) {
+        let highest = deb_selects_highest(&state);
         return match RepoPath::parse(&path) {
-            Some(RepoPath::Live(path)) => proxied_get(&state, &repo, entry, path).await,
+            Some(RepoPath::Live(path)) => {
+                if highest {
+                    ranked_proxied_get(&state, &repo, entry, path).await
+                } else {
+                    proxied_get(&state, &repo, entry, path).await
+                }
+            }
             Some(RepoPath::Pinned(digest, rest)) => {
                 pinned_get(&state, &repo, entry, &digest, strip_flat_prefix(rest)).await
             }
@@ -2662,10 +3480,11 @@ mod structured_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
-    use crate::config::registry::RepoProxyEntry;
+    use crate::config::registry::{RepoProxy, RepoProxyEntry};
+    use crate::config::UpstreamSelection;
     use crate::test_helpers::{
-        body_bytes, create_test_context_with_config, create_test_context_with_storage_and_config,
-        op_counting_storage, send,
+        body_bytes, create_test_context_in_memory, create_test_context_with_config,
+        create_test_context_with_storage_and_config, op_counting_storage, send,
     };
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
@@ -2804,6 +3623,409 @@ mod proxy_tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let resp = send(&ctx.app, Method::POST, "/deb/debian/-/reindex", "").await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    fn upstream_entry(url: &str, auth: Option<&str>) -> RepoProxyEntry {
+        match auth {
+            Some(auth) => RepoProxyEntry::Full(RepoProxy {
+                url: url.to_string(),
+                auth: Some(auth.into()),
+            }),
+            None => RepoProxyEntry::Simple(url.to_string()),
+        }
+    }
+
+    fn ranked_context(
+        upstreams: Vec<RepoProxyEntry>,
+        selection: UpstreamSelection,
+        metadata_ttl: i64,
+    ) -> crate::test_helpers::TestContext {
+        create_test_context_in_memory(move |cfg| {
+            cfg.deb.enabled = true;
+            cfg.deb.metadata_ttl = metadata_ttl;
+            cfg.deb.upstream_selection = selection;
+            cfg.deb
+                .proxies
+                .insert("debian".to_string(), RepoProxyEntry::Multiple(upstreams));
+        })
+    }
+
+    async fn serve(up: &MockServer, file: &str, body: impl Into<Vec<u8>>) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.into()))
+            .mount(up)
+            .await;
+    }
+
+    async fn serve_status(up: &MockServer, file: &str, status: u16) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(up)
+            .await;
+    }
+
+    async fn asked(up: &MockServer, file: &str) -> usize {
+        let path = format!("/{file}");
+        up.received_requests().await.map_or(0, |requests| {
+            requests
+                .into_iter()
+                .filter(|request| request.url.path() == path)
+                .count()
+        })
+    }
+
+    async fn total_asked(up: &MockServer) -> usize {
+        up.received_requests()
+            .await
+            .map_or(0, |requests| requests.len())
+    }
+
+    async fn get(ctx: &crate::test_helpers::TestContext, path: &str) -> (StatusCode, Vec<u8>) {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        (resp.status(), body_bytes(resp).await.to_vec())
+    }
+
+    fn inrelease(date: &str, suite: &str) -> Vec<u8> {
+        format!("Date: {date}\nSuite: {suite}\n").into_bytes()
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data))
+    }
+
+    #[tokio::test]
+    async fn highest_index_date_wins_metadata_and_packages() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(
+            &a,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-10T12:00:00Z", "older"),
+        )
+        .await;
+        serve(
+            &a,
+            "dists/bookworm/main/binary-amd64/Packages.gz",
+            b"from-a".to_vec(),
+        )
+        .await;
+        serve(&a, "pool/main/f/foo/foo_1.0-1_amd64.deb", b"pkg-a".to_vec()).await;
+        let winner = inrelease("Sat, 11 Jul 2026 12:00:00 UTC", "newer");
+        serve(&b, "dists/bookworm/InRelease", winner.clone()).await;
+        serve(
+            &b,
+            "dists/bookworm/main/binary-amd64/Packages.gz",
+            b"from-b".to_vec(),
+        )
+        .await;
+        serve(&b, "pool/main/f/foo/foo_1.0-1_amd64.deb", b"pkg-b".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+
+        let (status, body) = get(&ctx, "/deb/debian/dists/bookworm/InRelease").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, winner);
+        let (status, body) = get(
+            &ctx,
+            "/deb/debian/dists/bookworm/main/binary-amd64/Packages.gz",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"from-b");
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains(&a.uri()) && !text.contains(&b.uri()));
+        let (status, body) = get(&ctx, "/deb/debian/pool/main/f/foo/foo_1.0-1_amd64.deb").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"pkg-b");
+        assert_eq!(asked(&a, "pool/main/f/foo/foo_1.0-1_amd64.deb").await, 0);
+    }
+
+    #[tokio::test]
+    async fn equal_index_date_uses_written_order() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let body_a = inrelease("2026-07-10T12:00:00Z", "a");
+        let body_b = inrelease("2026-07-10T12:00:00Z", "b");
+        serve(&a, "dists/bookworm/InRelease", body_a.clone()).await;
+        serve(&b, "dists/bookworm/InRelease", body_b).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/dists/bookworm/InRelease").await,
+            (StatusCode::OK, body_a)
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_index_date_uses_written_order() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let body_a = b"Suite: a\n".to_vec();
+        let body_b = b"Suite: b\n".to_vec();
+        serve(&a, "dists/bookworm/InRelease", body_a.clone()).await;
+        serve(&b, "dists/bookworm/InRelease", body_b).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/dists/bookworm/InRelease").await,
+            (StatusCode::OK, body_a)
+        );
+    }
+
+    #[tokio::test]
+    async fn winner_missing_package_falls_back_to_next_upstream() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(
+            &a,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-11T00:00:00Z", "newer"),
+        )
+        .await;
+        serve(
+            &b,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-10T00:00:00Z", "older"),
+        )
+        .await;
+        serve(
+            &b,
+            "pool/main/f/foo/foo_1.0-1_amd64.deb",
+            b"from-b".to_vec(),
+        )
+        .await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/pool/main/f/foo/foo_1.0-1_amd64.deb").await,
+            (StatusCode::OK, b"from-b".to_vec())
+        );
+        assert!(asked(&a, "pool/main/f/foo/foo_1.0-1_amd64.deb").await >= 1);
+        assert_eq!(asked(&b, "pool/main/f/foo/foo_1.0-1_amd64.deb").await, 1);
+    }
+
+    #[tokio::test]
+    async fn winner_failing_package_falls_back_to_next_upstream() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(
+            &a,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-11T00:00:00Z", "newer"),
+        )
+        .await;
+        serve_status(&a, "pool/main/f/foo/foo_1.0-1_amd64.deb", 500).await;
+        serve(
+            &b,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-10T00:00:00Z", "older"),
+        )
+        .await;
+        serve(
+            &b,
+            "pool/main/f/foo/foo_1.0-1_amd64.deb",
+            b"from-b".to_vec(),
+        )
+        .await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/pool/main/f/foo/foo_1.0-1_amd64.deb").await,
+            (StatusCode::OK, b"from-b".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_go_only_to_their_own_upstream() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let older = inrelease("2026-07-10T00:00:00Z", "older");
+        let newer = inrelease("2026-07-11T00:00:00Z", "newer");
+        serve(&a, "dists/bookworm/InRelease", older).await;
+        serve(&b, "dists/bookworm/InRelease", newer.clone()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), Some("user:pass")),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/dists/bookworm/InRelease").await,
+            (StatusCode::OK, newer)
+        );
+        let a_requests = a.received_requests().await.unwrap();
+        assert!(!a_requests.is_empty());
+        for request in &a_requests {
+            let auth = request.headers.get("authorization").unwrap();
+            assert!(auth.to_str().unwrap().starts_with("Basic "), "{auth:?}");
+        }
+        for request in b.received_requests().await.unwrap() {
+            assert!(request.headers.get("authorization").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ranking_probes_once_within_the_ttl() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "InRelease", inrelease("2026-07-11T00:00:00Z", "newer")).await;
+        serve(&a, "pool/main/o/one_1.0-1_amd64.deb", b"one".to_vec()).await;
+        serve(&a, "pool/main/t/two_1.0-1_amd64.deb", b"two".to_vec()).await;
+        serve(&b, "InRelease", inrelease("2026-07-10T00:00:00Z", "older")).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/pool/main/o/one_1.0-1_amd64.deb")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let a_probes = asked(&a, "InRelease").await;
+        let b_probes = asked(&b, "InRelease").await;
+        assert_eq!(a_probes, 1);
+        assert_eq!(b_probes, 1);
+        assert_eq!(
+            get(&ctx, "/deb/debian/pool/main/t/two_1.0-1_amd64.deb")
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(asked(&a, "InRelease").await, a_probes);
+        assert_eq!(asked(&b, "InRelease").await, b_probes);
+    }
+
+    #[tokio::test]
+    async fn order_mode_never_probes_or_falls_back() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "pool/main/f/foo/foo_1.0-1_amd64.deb", b"pkg-a".to_vec()).await;
+        serve(&b, "pool/main/f/foo/foo_1.0-1_amd64.deb", b"pkg-b".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::Order,
+            300,
+        );
+        assert_eq!(
+            get(&ctx, "/deb/debian/pool/main/f/foo/foo_1.0-1_amd64.deb").await,
+            (StatusCode::OK, b"pkg-a".to_vec())
+        );
+        assert_eq!(total_asked(&b).await, 0);
+        assert_eq!(asked(&a, "dists/bookworm/InRelease").await, 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_bytes_that_mismatch_the_index_digest_fail_closed() {
+        // A by-hash path carries its own sha256: a fallback body that does not match is 502.
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let newer = inrelease("2026-07-11T00:00:00Z", "newer");
+        let older = inrelease("2026-07-10T00:00:00Z", "older");
+        serve(&a, "dists/bookworm/InRelease", newer).await;
+        serve(&b, "dists/bookworm/InRelease", older).await;
+        let expected = sha256_hex(b"right-bytes");
+        let by_hash = format!("dists/bookworm/main/binary-amd64/by-hash/SHA256/{expected}");
+        serve(&b, &by_hash, b"wrong-bytes".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                upstream_entry(&a.uri(), None),
+                upstream_entry(&b.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        assert_eq!(
+            get(&ctx, &format!("/deb/debian/{by_hash}")).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(ctx
+            .state
+            .storage
+            .stat(&format!("deb/debian/{by_hash}"))
+            .await
+            .is_none());
+
+        // A package whose cached Packages index lists its sha256: fallback bytes that mismatch
+        // are 502 and are not left stored.
+        let (c, d) = (MockServer::start().await, MockServer::start().await);
+        serve(
+            &c,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-11T00:00:00Z", "newer"),
+        )
+        .await;
+        serve(
+            &d,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-10T00:00:00Z", "older"),
+        )
+        .await;
+        let package = "pool/main/f/foo/foo_1.0-1_amd64.deb";
+        let expected_pkg = sha256_hex(b"right-package");
+        serve(&d, package, b"wrong-package".to_vec()).await;
+        let packages = format!(
+            "Package: foo\nVersion: 1.0-1\nArchitecture: amd64\nFilename: {package}\nSHA256: {expected_pkg}\n\n"
+        );
+        let pkg_ctx = ranked_context(
+            vec![
+                upstream_entry(&c.uri(), None),
+                upstream_entry(&d.uri(), None),
+            ],
+            UpstreamSelection::HighestVersion,
+            0,
+        );
+        pkg_ctx
+            .state
+            .storage
+            .put(
+                "deb/debian/dists/bookworm/main/binary-amd64/Packages",
+                packages.as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&pkg_ctx, &format!("/deb/debian/{package}")).await.0,
+            StatusCode::BAD_GATEWAY
+        );
+        assert!(pkg_ctx
+            .state
+            .storage
+            .stat(&format!("deb/debian/{package}"))
+            .await
+            .is_none());
     }
 }
 

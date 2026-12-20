@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-use super::RepoProxyEntry;
+use super::{apply_upstream_selection_env, RepoProxyEntry, RepoProxyRef, UpstreamSelection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -19,6 +19,8 @@ pub struct DebConfig {
     /// is served verbatim under `metadata_ttl`, packages are cached forever.
     #[serde(default)]
     pub proxies: BTreeMap<String, RepoProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// Staleness window (seconds) for upstream metadata (everything that is
@@ -43,6 +45,7 @@ impl Default for DebConfig {
             enabled: false,
             max_file_size: default_deb_max_file_size(),
             proxies: BTreeMap::new(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             metadata_ttl: 300,
             upstream_429_retryable: true,
@@ -51,6 +54,41 @@ impl Default for DebConfig {
 }
 
 impl DebConfig {
+    /// Every configured upstream of every proxied repo, in priority order.
+    pub fn upstreams(&self) -> Vec<RepoProxyRef<'_>> {
+        self.proxies
+            .values()
+            .flat_map(RepoProxyEntry::entries)
+            .collect()
+    }
+
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut errors = Vec::new();
+        for (repo, entry) in &self.proxies {
+            let is_new = matches!(entry, RepoProxyEntry::Multiple(_));
+            if repo.trim().is_empty() {
+                warnings.push("deb.proxies: repository name must not be empty".to_string());
+            }
+            let refs = entry.entries();
+            if refs.is_empty() {
+                let message = format!("deb.proxies.{repo}: must name at least one upstream url");
+                if is_new {
+                    errors.push(message);
+                } else {
+                    warnings.push(message);
+                }
+            }
+            let entries: Vec<(&str, Option<&str>)> =
+                refs.iter().map(|entry| (entry.url, entry.auth)).collect();
+            let (w, e) =
+                super::upstream_list_problems(&format!("deb.proxies.{repo}"), &entries, is_new);
+            warnings.extend(w);
+            errors.extend(e);
+        }
+        (warnings, errors)
+    }
+
     pub(in crate::config) fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("NORA_DEB_ENABLED") {
             self.enabled = val.to_lowercase() == "true" || val == "1";
@@ -61,6 +99,7 @@ impl DebConfig {
         if let Ok(val) = env::var("NORA_DEB_PROXIES") {
             self.proxies = super::parse_repo_proxies_env(&val);
         }
+        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_DEB_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_DEB_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_DEB_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

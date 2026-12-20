@@ -28,13 +28,16 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
-use crate::config::UpstreamAuth;
+use crate::circuit_breaker::BreakerScope;
+use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
 use crate::registry::{
-    circuit_open_response, proxy_fetch, proxy_fetch_conditional, proxy_fetch_text, read_validators,
-    write_validators, ProxyError, Revalidation, Validators,
+    origin_identity, proxy_fetch, proxy_fetch_conditional, proxy_fetch_text, read_validators,
+    record_origin, recorded_origin, write_validators, ProxyError, Revalidation, UpstreamMiss,
+    Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -134,62 +137,60 @@ async fn search(
     }
 
     // No upstream when the operator switched it off: nothing beyond what is stored is searched.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return with_json(br#"{"results":[]}"#.to_vec());
-    };
-    // Percent-encode query for upstream
-    let encoded_query: String = query
-        .bytes()
-        .flat_map(|b| {
-            if b.is_ascii_alphanumeric()
-                || b == b'-'
-                || b == b'_'
-                || b == b'.'
-                || b == b'*'
-                || b == b'/'
-            {
-                vec![b as char]
-            } else if b == b' ' {
-                vec!['+']
-            } else {
-                format!("%{:02X}", b).chars().collect()
+    }
+    let encoded_query = encode_search_query(&query);
+    let highest = state.config.upstream_selection_of(RegistryType::Conan)
+        == UpstreamSelection::HighestVersion;
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for up in &ups {
+        let url = format!(
+            "{}/v2/conans/search?q={}",
+            up.url().trim_end_matches('/'),
+            encoded_query
+        );
+        match proxy_fetch_text(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.conan.proxy_timeout),
+            up.auth().map(UpstreamAuth::Basic),
+            None,
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Conan, up),
+        )
+        .await
+        {
+            Ok(text) => {
+                state.metrics.record_download("conan");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    format!("search:{}", query),
+                    crate::registry_type::RegistryType::Conan,
+                    "PROXY",
+                ));
+                return with_json(text.into_bytes());
             }
-        })
-        .collect();
-    let url = format!(
-        "{}/v2/conans/search?q={}",
-        proxy_url.trim_end_matches('/'),
-        encoded_query
-    );
-
-    match proxy_fetch_text(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.conan.proxy_timeout),
-        expose_opt(&state.config.conan.proxy_auth).map(UpstreamAuth::Basic),
-        None,
-        &state.circuit_breaker,
-        RegistryType::Conan,
-    )
-    .await
-    {
-        Ok(text) => {
-            state.metrics.record_download("conan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                format!("search:{}", query),
-                crate::registry_type::RegistryType::Conan,
-                "PROXY",
-            ));
-            with_json(text.into_bytes())
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Conan search error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("conan", &format!("search:{query}"));
+                }
+                tracing::debug!(error = ?e, "Conan search error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
         }
     }
+    if failed {
+        return miss
+            .for_listing()
+            .response("conan", &format!("search:{query}"));
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Recipe latest revision (TTL cached) ───────────────────────────────
@@ -243,14 +244,19 @@ async fn recipe_latest(
     }
 
     // The fetch helpers answer from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}/v2/conans/{}/latest",
-        proxy_url.trim_end_matches('/'),
-        ref_str
-    );
+    let ups = configured_upstreams(&state);
+    let path = format!("/v2/conans/{}/latest", ref_str);
 
-    fetch_and_cache_json(&state, &url, &storage_key, &ref_str, cached_data).await
+    fetch_and_cache_json(
+        &state,
+        &path,
+        &storage_key,
+        &ref_str,
+        cached_data,
+        &name,
+        &ups,
+    )
+    .await
 }
 
 // ── Recipe revisions (TTL cached) ─────────────────────────────────────
@@ -303,14 +309,19 @@ async fn recipe_revisions(
     }
 
     // The fetch helpers answer from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}/v2/conans/{}/revisions",
-        proxy_url.trim_end_matches('/'),
-        ref_str
-    );
+    let ups = configured_upstreams(&state);
+    let path = format!("/v2/conans/{}/revisions", ref_str);
 
-    fetch_and_cache_json(&state, &url, &storage_key, &ref_str, cached_data).await
+    fetch_and_cache_json(
+        &state,
+        &path,
+        &storage_key,
+        &ref_str,
+        cached_data,
+        &name,
+        &ups,
+    )
+    .await
 }
 
 // ── Recipe file listing (immutable — scoped to revision) ──────────────
@@ -361,15 +372,10 @@ async fn recipe_file_list(
     }
 
     // The fetch helpers answer from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}/v2/conans/{}/revisions/{}/files",
-        proxy_url.trim_end_matches('/'),
-        ref_str,
-        rrev
-    );
+    let ups = configured_upstreams(&state);
+    let path = format!("/v2/conans/{}/revisions/{}/files", ref_str, rrev);
 
-    fetch_and_cache_immutable_json(&state, &url, &storage_key, &ref_str).await
+    fetch_and_cache_immutable_json(&state, &path, &storage_key, &ref_str, &name, &ups).await
 }
 
 // ── Recipe file download (immutable) ──────────────────────────────────
@@ -528,90 +534,22 @@ async fn recipe_file_download(
     }
 
     // Fetch from upstream — none when the operator switched it off.
-    let Some(proxy_url) = upstream_url(&state) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let url = format!(
-        "{}/v2/conans/{}/revisions/{}/files/{}",
-        proxy_url.trim_end_matches('/'),
-        ref_str,
-        rrev,
-        filename
+    let path = format!(
+        "/v2/conans/{}/revisions/{}/files/{}",
+        ref_str, rrev, filename
     );
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.conan.proxy_timeout),
-        expose_opt(&state.config.conan.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Conan,
+    fetch_binary_ranked(
+        &state,
+        &path,
+        &storage_key,
+        &artifact,
+        &name,
+        &ver,
+        state.config.conan.proxy_timeout,
+        publish_date,
+        "Conan recipe file download error",
     )
     .await
-    {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Conan,
-                &name,
-                Some(&ver),
-                &bytes,
-            ) {
-                return response;
-            }
-            state.metrics.record_download("conan");
-            state.metrics.record_cache_miss("conan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact,
-                crate::registry_type::RegistryType::Conan,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
-
-            // Immutable cache: put_if_absent
-            state.spawn_cache_immutable("conan", storage_key, Bytes::from(bytes.clone()));
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.conan.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
-                state
-                    .config
-                    .curation
-                    .conan
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "conan",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                crate::digest_quarantine::first_seen_seed(
-                    state.config.server.trust_upstream_dates,
-                    publish_date,
-                ),
-            ) {
-                return resp;
-            }
-            with_binary(bytes)
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Conan recipe file download error");
-            StatusCode::BAD_GATEWAY.into_response()
-        }
-    }
 }
 
 // ── Package latest revision (TTL cached) ──────────────────────────────
@@ -680,16 +618,22 @@ async fn package_latest(
     }
 
     // The fetch helpers answer from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}/v2/conans/{}/revisions/{}/packages/{}/latest",
-        proxy_url.trim_end_matches('/'),
-        ref_str,
-        rrev,
-        pkg_id
+    let ups = configured_upstreams(&state);
+    let path = format!(
+        "/v2/conans/{}/revisions/{}/packages/{}/latest",
+        ref_str, rrev, pkg_id
     );
 
-    fetch_and_cache_json(&state, &url, &storage_key, &ref_str, cached_data).await
+    fetch_and_cache_json(
+        &state,
+        &path,
+        &storage_key,
+        &ref_str,
+        cached_data,
+        &name,
+        &ups,
+    )
+    .await
 }
 
 // ── Package revisions (TTL cached) ────────────────────────────────────
@@ -758,16 +702,22 @@ async fn package_revisions(
     }
 
     // The fetch helpers answer from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}/v2/conans/{}/revisions/{}/packages/{}/revisions",
-        proxy_url.trim_end_matches('/'),
-        ref_str,
-        rrev,
-        pkg_id
+    let ups = configured_upstreams(&state);
+    let path = format!(
+        "/v2/conans/{}/revisions/{}/packages/{}/revisions",
+        ref_str, rrev, pkg_id
     );
 
-    fetch_and_cache_json(&state, &url, &storage_key, &ref_str, cached_data).await
+    fetch_and_cache_json(
+        &state,
+        &path,
+        &storage_key,
+        &ref_str,
+        cached_data,
+        &name,
+        &ups,
+    )
+    .await
 }
 
 // ── Package file listing (immutable — scoped to PREV) ─────────────────
@@ -831,17 +781,13 @@ async fn package_file_list(
     }
 
     // The fetch helpers answer from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}/v2/conans/{}/revisions/{}/packages/{}/revisions/{}/files",
-        proxy_url.trim_end_matches('/'),
-        ref_str,
-        rrev,
-        pkg_id,
-        prev
+    let ups = configured_upstreams(&state);
+    let path = format!(
+        "/v2/conans/{}/revisions/{}/packages/{}/revisions/{}/files",
+        ref_str, rrev, pkg_id, prev
     );
 
-    fetch_and_cache_immutable_json(&state, &url, &storage_key, &ref_str).await
+    fetch_and_cache_immutable_json(&state, &path, &storage_key, &ref_str, &name, &ups).await
 }
 
 // ── Package file download (immutable) ─────────────────────────────────
@@ -1007,281 +953,426 @@ async fn package_file_download(
     }
 
     // Fetch from upstream — none when the operator switched it off.
-    let Some(proxy_url) = upstream_url(&state) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let url = format!(
-        "{}/v2/conans/{}/revisions/{}/packages/{}/revisions/{}/files/{}",
-        proxy_url.trim_end_matches('/'),
-        ref_str,
-        rrev,
-        pkg_id,
-        prev,
-        filename
+    let path = format!(
+        "/v2/conans/{}/revisions/{}/packages/{}/revisions/{}/files/{}",
+        ref_str, rrev, pkg_id, prev, filename
     );
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.conan.proxy_timeout_dl),
-        expose_opt(&state.config.conan.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Conan,
+    fetch_binary_ranked(
+        &state,
+        &path,
+        &storage_key,
+        &artifact,
+        &name,
+        &ver,
+        state.config.conan.proxy_timeout_dl,
+        publish_date,
+        "Conan package file download error",
     )
     .await
-    {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Conan,
-                &name,
-                Some(&ver),
-                &bytes,
-            ) {
-                return response;
-            }
-            state.metrics.record_download("conan");
-            state.metrics.record_cache_miss("conan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact,
-                crate::registry_type::RegistryType::Conan,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
-
-            // Immutable cache
-            state.spawn_cache_immutable("conan", storage_key, Bytes::from(bytes.clone()));
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.conan.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
-                state
-                    .config
-                    .curation
-                    .conan
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "conan",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                crate::digest_quarantine::first_seen_seed(
-                    state.config.server.trust_upstream_dates,
-                    publish_date,
-                ),
-            ) {
-                return resp;
-            }
-            with_binary(bytes)
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Conan package file download error");
-            StatusCode::BAD_GATEWAY.into_response()
-        }
-    }
 }
 
 // ── Shared fetch helpers ──────────────────────────────────────────────
 
-/// Fetch JSON from upstream, cache with TTL (mutable content).
+/// Fetch an immutable recipe or package file, walking the ranked upstreams, caching it and
+/// recording its source in `highest_version` mode.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_binary_ranked(
+    state: &AppState,
+    path: &str,
+    storage_key: &str,
+    artifact: &str,
+    package_name: &str,
+    ver: &str,
+    timeout_secs: u64,
+    publish_date: Option<i64>,
+    error_label: &'static str,
+) -> Response {
+    // Fetch from upstream — none when the operator switched it off.
+    let ups = configured_upstreams(state);
+    if ups.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Conan)
+        == UpstreamSelection::HighestVersion;
+    let order = match ordered_candidates(state, &ups, package_name, storage_key).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for index in order {
+        let up = &ups[index];
+        let url = format!("{}{}", up.url().trim_end_matches('/'), path);
+        match proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(timeout_secs),
+            up.auth().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Conan, up),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                // The allowlist's pinned integrity holds on the first download too, before anything is cached:
+                // the cache-hit branch checks the same rule.
+                if let Some(response) = crate::curation::verify_integrity(
+                    &state.curation().curation_engine,
+                    crate::curation::RegistryType::Conan,
+                    package_name,
+                    Some(ver),
+                    &bytes,
+                ) {
+                    return response;
+                }
+                state.metrics.record_download("conan");
+                state.metrics.record_cache_miss("conan");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    artifact.to_string(),
+                    crate::registry_type::RegistryType::Conan,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
+
+                if highest {
+                    if let Err(e) = state.storage.put(storage_key, &bytes).await {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan: failed to cache file");
+                    } else if let Err(e) =
+                        record_origin(&state.storage, storage_key, up.url()).await
+                    {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan: failed to record file origin");
+                    }
+                } else {
+                    state.spawn_cache_immutable(
+                        "conan",
+                        storage_key.to_string(),
+                        Bytes::from(bytes.clone()),
+                    );
+                }
+                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                    state.config.curation.conan.quarantine.as_ref().or(state
+                        .config
+                        .curation
+                        .quarantine
+                        .as_ref()),
+                    state
+                        .config
+                        .curation
+                        .conan
+                        .quarantine_ttl
+                        .as_deref()
+                        .or(state.config.curation.quarantine_ttl.as_deref()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "conan",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    crate::digest_quarantine::first_seen_seed(
+                        state.config.server.trust_upstream_dates,
+                        publish_date,
+                    ),
+                ) {
+                    return resp;
+                }
+                return with_binary(bytes);
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("conan", storage_key);
+                }
+                tracing::debug!(error = ?e, "{}", error_label);
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
+        }
+    }
+    if failed {
+        return miss.for_listing().response("conan", storage_key);
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Fetch JSON from upstream metadata, cache with TTL (mutable content), ranking upstreams and
+/// recording the source in `highest_version` mode.
 async fn fetch_and_cache_json(
     state: &AppState,
-    url: &str,
+    path: &str,
     storage_key: &str,
     artifact: &str,
     cached: Option<Bytes>,
+    package_name: &str,
+    ups: &[ProxyEntry],
 ) -> Response {
     // No upstream when the operator switched it off: what is stored is all there is.
-    if upstream_url(state).is_none() {
+    if ups.is_empty() {
         return match cached {
             Some(data) => with_json(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    // Revalidate stale metadata with a conditional request when enabled and fall
-    // back to a full fetch otherwise. Empty validators ⇒ no conditional headers ⇒
-    // always a 200, which is also how the first fetch captures validators.
-    let validators = if state.config.conan.revalidate {
+    let highest = state.config.upstream_selection_of(RegistryType::Conan)
+        == UpstreamSelection::HighestVersion;
+    let order = match ordered_candidates(state, ups, package_name, storage_key).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let recorded = if highest {
+        recorded_origin(&state.storage, storage_key).await
+    } else {
+        None
+    };
+    let cached_validators = if state.config.conan.revalidate {
         read_validators(&state.storage, storage_key)
             .await
             .unwrap_or_default()
     } else {
         Validators::default()
     };
-    let had_validators = validators.is_some();
-
-    match proxy_fetch_conditional(
-        &state.http_client,
-        url,
-        Duration::from_secs(state.config.conan.proxy_timeout),
-        expose_opt(&state.config.conan.proxy_auth).map(UpstreamAuth::Basic),
-        &validators,
-        &state.circuit_breaker,
-        RegistryType::Conan,
-    )
-    .await
-    {
-        // Upstream unchanged — serve the cached body and bump its freshness so we
-        // do not revalidate again until the next TTL window. No body downloaded.
-        Ok(Revalidation::NotModified) => {
-            let body = match state.storage.get(storage_key).await {
-                Ok(b) => b,
-                // Body vanished under us — use the eagerly-read copy, or 502.
-                Err(_) => match cached {
-                    Some(b) => b,
-                    None => return StatusCode::BAD_GATEWAY.into_response(),
-                },
-            };
-            crate::metrics::PROXY_UPSTREAM_304_TOTAL
-                .with_label_values(&["conan"])
-                .inc();
-            crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
-                .with_label_values(&["conan"])
-                .inc_by(body.len() as u64);
-            state.metrics.record_download("conan");
-            state.metrics.record_cache_hit("conan");
-            // Re-put bumps the file mtime (the freshness source) without download.
-            let storage = state.storage.clone();
-            let key_clone = storage_key.to_string();
-            let bump = body.clone();
-            state.cache_writes.spawn("conan", async move {
-                let _ = storage.put(&key_clone, &bump).await;
-            });
-            with_json(body.to_vec())
-        }
-        // New body — cache the raw bytes first, then persist the fresh validators.
-        Ok(Revalidation::Modified { body, validators }) => {
-            state.metrics.record_download("conan");
-            state.metrics.record_cache_miss("conan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact.to_string(),
-                crate::registry_type::RegistryType::Conan,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
-
-            let raw = Bytes::from(body);
-            let storage = state.storage.clone();
-            let key_clone = storage_key.to_string();
-            let raw_for_cache = raw.clone();
-            state.cache_writes.spawn("conan", async move {
-                if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
-                    tracing::warn!(key = %key_clone, error = ?e, "conan proxy: failed to cache metadata");
-                    return;
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for &index in &order {
+        let up = &ups[index];
+        let send_validators = !highest
+            || recorded.as_deref() == Some(origin_identity(RegistryType::Conan, up.url()).as_str());
+        let validators = if send_validators {
+            cached_validators.clone()
+        } else {
+            Validators::default()
+        };
+        let had_validators = validators.is_some();
+        let url = format!("{}{}", up.url().trim_end_matches('/'), path);
+        match proxy_fetch_conditional(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.conan.proxy_timeout),
+            up.auth().map(UpstreamAuth::Basic),
+            &validators,
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Conan, up),
+        )
+        .await
+        {
+            Ok(Revalidation::NotModified) => {
+                if !validators.is_some() {
+                    failed = true;
+                    miss.record(&ProxyError::Upstream(304));
+                    continue;
                 }
-                write_validators(&storage, &key_clone, &validators).await;
-            });
-            with_json(raw.to_vec())
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            if had_validators {
-                crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+                let body = match state.storage.get(storage_key).await {
+                    Ok(body) => body,
+                    Err(_) => match cached.clone() {
+                        Some(body) => body,
+                        None => {
+                            failed = true;
+                            miss.record(&ProxyError::Network("cached metadata vanished".into()));
+                            continue;
+                        }
+                    },
+                };
+                crate::metrics::PROXY_UPSTREAM_304_TOTAL
                     .with_label_values(&["conan"])
                     .inc();
-            }
-            if let Some(ref data) = cached {
-                if state.config.conan.serve_stale {
-                    tracing::warn!(
-                        registry = "conan",
-                        artifact,
-                        error = ?e,
-                        "Conan upstream error, serving stale metadata"
-                    );
-                    return (
-                        StatusCode::OK,
-                        [
-                            (
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/json"),
-                            ),
-                            (
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                            ),
-                            (
-                                axum::http::header::HeaderName::from_static("x-nora-stale"),
-                                HeaderValue::from_static("true"),
-                            ),
-                        ],
-                        data.to_vec(),
-                    )
-                        .into_response();
+                crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
+                    .with_label_values(&["conan"])
+                    .inc_by(body.len() as u64);
+                state.metrics.record_download("conan");
+                state.metrics.record_cache_hit("conan");
+                if highest {
+                    if let Err(e) = state.storage.put(storage_key, &body).await {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to refresh metadata");
+                    } else if let Err(e) =
+                        record_origin(&state.storage, storage_key, up.url()).await
+                    {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
+                    }
+                } else {
+                    let storage = state.storage.clone();
+                    let key_clone = storage_key.to_string();
+                    let bump = body.clone();
+                    state.cache_writes.spawn("conan", async move {
+                        let _ = storage.put(&key_clone, &bump).await;
+                    });
                 }
+                return with_json(body.to_vec());
             }
-            tracing::debug!(url, error = ?e, "Conan upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Ok(Revalidation::Modified { body, validators }) => {
+                state.metrics.record_download("conan");
+                state.metrics.record_cache_miss("conan");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    artifact.to_string(),
+                    crate::registry_type::RegistryType::Conan,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
+
+                let raw = Bytes::from(body);
+                if highest {
+                    if let Err(e) = state.storage.put(storage_key, &raw).await {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to cache metadata");
+                    } else {
+                        if let Err(e) = record_origin(&state.storage, storage_key, up.url()).await {
+                            tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
+                        }
+                        write_validators(&state.storage, storage_key, &validators).await;
+                    }
+                } else {
+                    let storage = state.storage.clone();
+                    let key_clone = storage_key.to_string();
+                    let raw_for_cache = raw.clone();
+                    state.cache_writes.spawn("conan", async move {
+                        if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
+                            tracing::warn!(key = %key_clone, error = ?e, "conan proxy: failed to cache metadata");
+                            return;
+                        }
+                        write_validators(&storage, &key_clone, &validators).await;
+                    });
+                }
+                return with_json(raw.to_vec());
+            }
+            Err(e) => {
+                if had_validators {
+                    crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+                        .with_label_values(&["conan"])
+                        .inc();
+                }
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("conan", storage_key);
+                }
+                tracing::debug!(url, error = ?e, "Conan upstream error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
         }
     }
+    if failed {
+        if let Some(ref data) = cached {
+            if state.config.conan.serve_stale {
+                tracing::warn!(
+                    registry = "conan",
+                    artifact,
+                    "Conan upstream error, serving stale metadata"
+                );
+                return (
+                    StatusCode::OK,
+                    [
+                        (
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        ),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=0, must-revalidate"),
+                        ),
+                        (
+                            axum::http::header::HeaderName::from_static("x-nora-stale"),
+                            axum::http::header::HeaderValue::from_static("true"),
+                        ),
+                    ],
+                    data.to_vec(),
+                )
+                    .into_response();
+            }
+        }
+        return miss.for_listing().response("conan", storage_key);
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
-/// Fetch JSON from upstream, cache immutably (content scoped to revision, never changes).
+/// Fetch JSON from upstream, cache immutably (content scoped to revision, never changes),
+/// selecting the ranked upstream and recording the source in `highest_version` mode.
 async fn fetch_and_cache_immutable_json(
     state: &AppState,
-    url: &str,
+    path: &str,
     storage_key: &str,
     artifact: &str,
+    package_name: &str,
+    ups: &[ProxyEntry],
 ) -> Response {
     // No upstream when the operator switched it off.
-    if upstream_url(state).is_none() {
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match proxy_fetch_text(
-        &state.http_client,
-        url,
-        Duration::from_secs(state.config.conan.proxy_timeout),
-        expose_opt(&state.config.conan.proxy_auth).map(UpstreamAuth::Basic),
-        None,
-        &state.circuit_breaker,
-        RegistryType::Conan,
-    )
-    .await
-    {
-        Ok(text) => {
-            state.metrics.record_download("conan");
-            state.metrics.record_cache_miss("conan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact.to_string(),
-                crate::registry_type::RegistryType::Conan,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
+    let highest = state.config.upstream_selection_of(RegistryType::Conan)
+        == UpstreamSelection::HighestVersion;
+    let order = match immutable_candidates(state, ups, package_name, storage_key).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for index in order {
+        let up = &ups[index];
+        let url = format!("{}{}", up.url().trim_end_matches('/'), path);
+        match proxy_fetch_text(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.conan.proxy_timeout),
+            up.auth().map(UpstreamAuth::Basic),
+            None,
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Conan, up),
+        )
+        .await
+        {
+            Ok(text) => {
+                state.metrics.record_download("conan");
+                state.metrics.record_cache_miss("conan");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    artifact.to_string(),
+                    crate::registry_type::RegistryType::Conan,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
 
-            state.spawn_cache_immutable(
-                "conan",
-                storage_key.to_string(),
-                Bytes::from(text.clone()),
-            );
-            with_json(text.into_bytes())
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(url, error = ?e, "Conan upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+                if highest {
+                    if let Err(e) = state.storage.put(storage_key, text.as_bytes()).await {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to cache metadata");
+                    } else if let Err(e) =
+                        record_origin(&state.storage, storage_key, up.url()).await
+                    {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
+                    }
+                } else {
+                    state.spawn_cache_immutable(
+                        "conan",
+                        storage_key.to_string(),
+                        Bytes::from(text.clone()),
+                    );
+                }
+                return with_json(text.into_bytes());
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("conan", storage_key);
+                }
+                tracing::debug!(url, error = ?e, "Conan upstream error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
         }
     }
+    if failed {
+        return miss.for_listing().response("conan", storage_key);
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -1312,10 +1403,221 @@ async fn extract_conan_publish_date(
     crate::curation::parse_iso8601_to_unix(date_str)
 }
 
-/// The configured upstream, or None when the operator switched it off with an empty
-/// NORA_CONAN_PROXY: then nothing is asked of any upstream.
-fn upstream_url(state: &AppState) -> Option<String> {
-    crate::config::configured_upstream(&state.config.conan.proxy).map(str::to_string)
+/// The configured upstreams in written order, empty when the operator switched proxying off.
+fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
+    state
+        .config
+        .conan
+        .upstreams()
+        .into_iter()
+        .filter(|up| !up.url().trim().is_empty())
+        .collect()
+}
+
+/// The breaker scope: in `highest_version` mode an upstream's own breaker, in `order` mode the
+/// format's shared breaker as before.
+fn breaker_scope<'a>(
+    highest: bool,
+    registry: RegistryType,
+    up: &'a ProxyEntry,
+) -> BreakerScope<'a> {
+    if highest {
+        BreakerScope::upstream(registry, up.url())
+    } else {
+        BreakerScope::from(registry)
+    }
+}
+
+/// Rank cache TTLs from `metadata_ttl`: zero when it is not positive (every request probes),
+/// otherwise the metadata TTL with at most 30 s for an empty ranking.
+fn rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let secs = state.config.conan.metadata_ttl;
+    if secs <= 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let ttl = Duration::from_secs(secs as u64);
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+/// Percent-encode a Conan search query as the upstream API takes it.
+fn encode_search_query(query: &str) -> String {
+    query
+        .bytes()
+        .flat_map(|b| {
+            if b.is_ascii_alphanumeric()
+                || b == b'-'
+                || b == b'_'
+                || b == b'.'
+                || b == b'*'
+                || b == b'/'
+            {
+                vec![b as char]
+            } else if b == b' ' {
+                vec!['+']
+            } else {
+                format!("%{:02X}", b).chars().collect()
+            }
+        })
+        .collect()
+}
+
+/// The versions of `name` one search response names.
+fn search_versions(body: &str, name: &str) -> Option<Vec<String>> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let results = json.get("results")?.as_array()?;
+    let mut versions = Vec::new();
+    for item in results {
+        let Some(reference) = item.as_str() else {
+            continue;
+        };
+        let name_version = reference.split('@').next().unwrap_or(reference);
+        if let Some((pkg, version)) = name_version.split_once('/') {
+            if pkg == name && !version.is_empty() {
+                versions.push(version.to_string());
+            }
+        }
+    }
+    Some(versions)
+}
+
+/// One upstream's answer to the search probe of package `name`: the versions its search
+/// results list for the package.
+async fn probe_package(
+    state: &AppState,
+    up: &ProxyEntry,
+    name: &str,
+) -> Result<ProbeOutcome, UpstreamError> {
+    let encoded = encode_search_query(name);
+    let base = up.url().trim_end_matches('/');
+    let mut urls = vec![
+        format!("{base}/v2/conans/search?q={encoded}"),
+        format!("{base}/v2/conans/search?name={encoded}"),
+    ];
+    let mut last = Ok(ProbeOutcome::Missing);
+    for url in urls.drain(..) {
+        match proxy_fetch_text(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.conan.proxy_timeout),
+            up.auth().map(UpstreamAuth::Basic),
+            None,
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::Conan, up.url()),
+        )
+        .await
+        {
+            Ok(text) => match search_versions(&text, name) {
+                Some(versions) if versions.is_empty() => {
+                    last = Ok(ProbeOutcome::Missing);
+                    return last;
+                }
+                Some(versions) => return Ok(ProbeOutcome::Versions(versions)),
+                None => {
+                    // Valid JSON without a results list, or not JSON at all: cannot tell.
+                    return Ok(
+                        if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+                            ProbeOutcome::Unknown
+                        } else {
+                            ProbeOutcome::Failed
+                        },
+                    );
+                }
+            },
+            Err(ProxyError::NotFound) | Err(ProxyError::Upstream(400..=499)) => {
+                last = probe_from_proxy_error(&ProxyError::NotFound, up.url());
+            }
+            Err(e) => return probe_from_proxy_error(&e, up.url()),
+        }
+    }
+    last
+}
+
+/// The configured upstream indices ranked for package `name`; in `order` mode this is the
+/// configured order and asks no upstream.
+async fn ranked_order(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    name: &str,
+) -> Result<Vec<usize>, Response> {
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let (ttl, negative_ttl) = rank_ttls(state);
+    match rank_upstreams(
+        state,
+        RegistryType::Conan,
+        name,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let state = state.clone();
+            let up = ups[index].clone();
+            let name = name.to_string();
+            async move { probe_package(&state, &up, &name).await }
+        },
+    )
+    .await
+    {
+        Ok(ranked) => Ok(ranked),
+        Err(UpstreamError::Refused(_)) => {
+            Err(UpstreamMiss::of(&ProxyError::Refused).response("conan", name))
+        }
+        Err(e) => {
+            tracing::debug!(error = ?e, name, "Conan upstream ranking failed");
+            Err(StatusCode::BAD_GATEWAY.into_response())
+        }
+    }
+}
+
+/// Candidates to walk: the ranking, or every upstream in configured order when none ranked.
+fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
+    if ranked.is_empty() {
+        (0..count).collect()
+    } else {
+        ranked
+    }
+}
+
+/// Indices to ask for a request whose object is recorded at `key`: the recorded upstream first
+/// while it answers in `highest_version` mode, then the ranking.
+async fn ordered_candidates(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    name: &str,
+    key: &str,
+) -> Result<Vec<usize>, Response> {
+    let highest = state.config.upstream_selection_of(RegistryType::Conan)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        ranked_order(state, ups, name).await?
+    } else {
+        Vec::new()
+    };
+    let mut order = candidate_order(ranked, ups.len());
+    if highest {
+        if let Some(recorded) = recorded_origin(&state.storage, key).await {
+            if let Some(pos) = order.iter().position(|&index| {
+                origin_identity(RegistryType::Conan, ups[index].url()) == recorded
+            }) {
+                let chosen = order[pos];
+                let mut reordered = Vec::with_capacity(order.len());
+                reordered.push(chosen);
+                reordered.extend(order.iter().copied().filter(|&index| index != chosen));
+                order = reordered;
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// The candidates for an immutable object: the recorded upstream first when one is recorded,
+/// then the ranking; no provenance means the rank itself.
+async fn immutable_candidates(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    name: &str,
+    key: &str,
+) -> Result<Vec<usize>, Response> {
+    ordered_candidates(state, ups, name, key).await
 }
 
 use crate::cache_ttl::is_within_ttl;
@@ -1466,6 +1768,363 @@ mod tests {
             .unwrap()
             .as_secs();
         assert!(!is_within_ttl(now - 7200, 3600));
+    }
+
+    // ── multi-upstream selection ──────────────────────────────────────────
+
+    mod multi_upstream {
+        use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+        use crate::test_helpers::{
+            body_bytes, create_test_context_with_config, send, upstream_paths,
+        };
+        use axum::http::{Method, StatusCode};
+        use base64::Engine as _;
+        use serde_json::json;
+        use wiremock::matchers::{header as wm_header, method as wm_method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn mount_get(
+            up: &MockServer,
+            path: &str,
+            auth: Option<&str>,
+            response: ResponseTemplate,
+            priority: Option<u8>,
+        ) {
+            let builder = Mock::given(wm_method("GET")).and(wm_path(path.to_string()));
+            let builder = match auth {
+                Some(credential) => builder.and(wm_header("authorization", credential)),
+                None => builder,
+            };
+            let mock = builder.respond_with(response);
+            let mock = match priority {
+                Some(priority) => mock.with_priority(priority),
+                None => mock,
+            };
+            mock.mount(up).await;
+        }
+
+        async fn mount_conan_upstream(
+            tag: &str,
+            versions: &[&str],
+            auth: Option<&str>,
+        ) -> MockServer {
+            let up = MockServer::start().await;
+            mount_get(
+                &up,
+                "/v2/conans/search",
+                auth,
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "results": versions.iter().map(|v| format!("zlib/{v}")).collect::<Vec<_>>()
+                })),
+                None,
+            )
+            .await;
+            for ver in versions {
+                mount_get(
+                    &up,
+                    &format!("/v2/conans/zlib/{ver}/_/_/latest"),
+                    auth,
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "revision": "rrev",
+                        "x-tag": tag,
+                        "source": up.uri(),
+                        "time": "2020-01-01T00:00:00.000+0000"
+                    })),
+                    None,
+                )
+                .await;
+                mount_get(
+                    &up,
+                    &format!("/v2/conans/zlib/{ver}/_/_/revisions"),
+                    auth,
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "revisions": ["rrev"],
+                        "x-tag": tag,
+                        "source": up.uri()
+                    })),
+                    None,
+                )
+                .await;
+                mount_get(
+                    &up,
+                    &format!("/v2/conans/zlib/{ver}/_/_/revisions/rrev/files"),
+                    auth,
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "files": {"conanfile.py": {}},
+                        "x-tag": tag
+                    })),
+                    None,
+                )
+                .await;
+                mount_get(
+                    &up,
+                    &format!("/v2/conans/zlib/{ver}/_/_/revisions/rrev/files/conanfile.py"),
+                    auth,
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(format!("recipe-{tag}-{ver}").into_bytes()),
+                    None,
+                )
+                .await;
+                mount_get(
+                    &up,
+                    &format!(
+                        "/v2/conans/zlib/{ver}/_/_/revisions/rrev/packages/pkg/revisions/prev/files/pkg.tgz"
+                    ),
+                    auth,
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(format!("pkg-{tag}-{ver}").into_bytes()),
+                    None,
+                )
+                .await;
+            }
+            up
+        }
+
+        fn ctx(
+            a: &MockServer,
+            b: &MockServer,
+            auth_b: Option<&str>,
+            selection: UpstreamSelection,
+        ) -> crate::test_helpers::TestContext {
+            let entry_b = match auth_b {
+                Some(credential) => ProxyEntry::Full(Proxy {
+                    url: b.uri(),
+                    auth: Some(crate::secrets::ProtectedString::new(credential.into())),
+                }),
+                None => ProxyEntry::Simple(b.uri()),
+            };
+            let entries = vec![ProxyEntry::Simple(a.uri()), entry_b];
+            create_test_context_with_config(move |cfg| {
+                cfg.conan.enabled = true;
+                cfg.conan.proxies = entries;
+                cfg.conan.upstream_selection = selection;
+            })
+        }
+
+        #[tokio::test]
+        async fn conan_highest_version_upstream_wins() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "b");
+        }
+
+        #[tokio::test]
+        async fn conan_equal_versions_keep_written_order() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+        }
+
+        #[tokio::test]
+        async fn conan_unparseable_versions_keep_written_order() {
+            let a = mount_conan_upstream("a", &["dev-main"], None).await;
+            let b = mount_conan_upstream("b", &["dev-main"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/dev-main/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+        }
+
+        #[tokio::test]
+        async fn conan_missing_version_falls_back_to_next_upstream() {
+            let a = mount_conan_upstream("a", &["3.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/revisions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "b");
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/revisions/rrev/files/conanfile.py",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"recipe-b-1.0.0");
+        }
+
+        #[tokio::test]
+        async fn conan_failed_winner_falls_back() {
+            let a = mount_conan_upstream("a", &["1.0.0", "2.0.0"], None).await;
+            mount_get(
+                &a,
+                "/v2/conans/zlib/1.0.0/_/_/latest",
+                None,
+                ResponseTemplate::new(503),
+                Some(1),
+            )
+            .await;
+            let b = mount_conan_upstream("b", &["1.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "b");
+        }
+
+        #[tokio::test]
+        async fn conan_metadata_is_single_source_and_hides_other_host() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
+            let a_uri = a.uri();
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["x-tag"], "b");
+            assert!(!body.contains(&a_uri), "unselected host leaked: {body}");
+        }
+
+        #[tokio::test]
+        async fn conan_credentials_go_only_to_their_own_upstream() {
+            let credential = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("bot:s3cret")
+            );
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], Some(&credential)).await;
+            let ctx = ctx(
+                &a,
+                &b,
+                Some("bot:s3cret"),
+                UpstreamSelection::HighestVersion,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/revisions/rrev/files/conanfile.py",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"recipe-b-1.0.0");
+            let asked_a = a.received_requests().await.unwrap_or_default();
+            assert!(!asked_a.is_empty(), "the probe asked upstream a");
+            for request in asked_a {
+                assert!(
+                    request.headers.get("authorization").is_none(),
+                    "upstream a received another upstream's credential"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn conan_rank_is_probed_once_within_ttl() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let before_a = upstream_paths(&a).await;
+            let before_b = upstream_paths(&b).await;
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/revisions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let after_a = upstream_paths(&a).await;
+            let after_b = upstream_paths(&b).await;
+            assert_eq!(after_a, before_a, "ranking probed upstream a again");
+            assert_eq!(
+                after_b
+                    .iter()
+                    .filter(|p| p.as_str() == "/v2/conans/search")
+                    .count(),
+                before_b
+                    .iter()
+                    .filter(|p| p.as_str() == "/v2/conans/search")
+                    .count()
+            );
+            assert!(after_b
+                .iter()
+                .any(|p| p == "/v2/conans/zlib/1.0.0/_/_/revisions"));
+        }
+
+        #[tokio::test]
+        async fn conan_order_mode_asks_no_extra_upstream() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["2.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::Order);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+            assert!(
+                b.received_requests().await.unwrap_or_default().is_empty(),
+                "order mode asked a later upstream"
+            );
+        }
     }
 }
 

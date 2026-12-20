@@ -195,6 +195,17 @@ pub static PROXY_COALESCED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("failed to create PROXY_COALESCED_TOTAL metric at startup")
 });
 
+/// Multi-upstream ranking outcomes: `winner` (the first configured candidate won),
+/// `fallback` (a later candidate ranked first) or `none` (no candidate selected).
+pub static UPSTREAM_SELECTION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "nora_upstream_selection_total",
+        "Upstream selection outcomes by registry, mode and outcome",
+        &["registry", "mode", "outcome"]
+    )
+    .expect("failed to create UPSTREAM_SELECTION_TOTAL metric at startup")
+});
+
 /// Current number of in-flight single-flight leaders (distinct keys being
 /// fetched right now). A flat zero under load means coalescing is not engaging;
 /// a monotonic climb signals a guard leak (#595).

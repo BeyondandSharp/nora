@@ -14,10 +14,12 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
-use crate::config::UpstreamAuth;
-use crate::registry::{circuit_open_response, proxy_fetch, ProxyError};
+use crate::circuit_breaker::BreakerScope;
+use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
+use crate::registry::{circuit_open_response, proxy_fetch, proxy_fetch_on_429, On429, ProxyError};
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{rank_upstreams, ProbeOutcome};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -84,75 +86,90 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let Some(proxy_url) = upstream_url(state) else {
+    let ups = configured_upstreams(state);
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => with_index_response(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
-    };
-    let url = format!("{}/{}", proxy_url.trim_end_matches('/'), filename);
+    }
 
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.cpan.proxy_timeout),
-        expose_opt(&state.config.cpan.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Cpan,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            state.metrics.record_download("cpan");
-            state.metrics.record_cache_miss("cpan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                filename.to_string(),
-                RegistryType::Cpan,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "cpan", ""));
-            state.spawn_cache("cpan", storage_key, Bytes::from(bytes.clone()));
-            with_index_response(bytes)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if let Some(ref data) = cached_data {
-                if state.config.cpan.serve_stale {
-                    tracing::warn!(
-                        registry = "cpan",
-                        filename,
-                        error = ?e,
-                        "CPAN upstream error, serving stale index"
-                    );
-                    return (
-                        StatusCode::OK,
-                        [
-                            (
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/gzip"),
-                            ),
-                            (
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                            ),
-                            (
-                                axum::http::header::HeaderName::from_static("x-nora-stale"),
-                                HeaderValue::from_static("true"),
-                            ),
-                        ],
-                        data.to_vec(),
-                    )
-                        .into_response();
-                }
+    let highest = selects_highest(state);
+    let order = match attempt_order(state, &ups, &storage_key, filename).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    let mut attempts = CpanAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let url = format!("{}/{}", up.url().trim_end_matches('/'), filename);
+        match fetch_bytes(state, up, &url, highest).await {
+            Ok(bytes) => {
+                state.metrics.record_download("cpan");
+                state.metrics.record_cache_miss("cpan");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    filename.to_string(),
+                    RegistryType::Cpan,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "cpan", ""));
+                store_index(
+                    state,
+                    storage_key,
+                    Bytes::from(bytes.clone()),
+                    highest.then_some(up.url()),
+                )
+                .await;
+                return with_index_response(bytes);
             }
-            tracing::debug!(filename, error = ?e, "CPAN upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
+            Err(e) => {
+                tracing::debug!(filename, upstream = %up.url(), error = ?e, "CPAN upstream error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = &attempts.circuit_open {
+        return circuit_open_response(reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.cpan.serve_stale {
+            tracing::warn!(
+                registry = "cpan",
+                filename,
+                error = ?attempts.last_error,
+                "CPAN upstream error, serving stale index"
+            );
+            return (
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/gzip"),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=0, must-revalidate"),
+                    ),
+                    (
+                        axum::http::header::HeaderName::from_static("x-nora-stale"),
+                        HeaderValue::from_static("true"),
+                    ),
+                ],
+                data.to_vec(),
+            )
+                .into_response();
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 // ── Distribution download (immutable) ───────────────────────────────────
@@ -292,139 +309,441 @@ async fn distribution_proxy(
     }
 
     // Fetch from upstream — none when the operator switched it off.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let highest = selects_highest(&state);
+    let object_path = format!("authors/id/{}", dist_path);
+    let order = match attempt_order(&state, &ups, &storage_key, &object_path).await {
+        Ok(order) => order,
+        Err(response) => return response,
     };
-    let url = format!(
-        "{}/authors/id/{}",
-        proxy_url.trim_end_matches('/'),
-        dist_path
-    );
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.cpan.proxy_timeout),
-        expose_opt(&state.config.cpan.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Cpan,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Cpan,
-                dist_name,
-                dist_version.as_deref(),
-                &bytes,
-            ) {
-                return response;
-            }
-            state.metrics.record_download("cpan");
-            state.metrics.record_cache_miss("cpan");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                dist_path.to_string(),
-                RegistryType::Cpan,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "cpan", ""));
-            state.spawn_cache_immutable("cpan", storage_key, Bytes::from(bytes.clone()));
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "cpan",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                None,
-            ) {
-                return resp;
-            }
-            with_binary(bytes, "application/octet-stream")
-        }
-        Err(ProxyError::NotFound) => {
-            // Upstream returned 404 — serve cached copy if we have one
-            if let Some(ref data) = cached_data {
-                // A fallback serves stored bytes the verified read above did not: the pin holds.
+    let mut attempts = CpanAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let url = format!("{}/{}", up.url().trim_end_matches('/'), object_path);
+        match fetch_bytes(&state, up, &url, highest).await {
+            Ok(bytes) => {
+                // The allowlist's pinned integrity holds on the first download too, before anything is cached:
+                // the cache-hit branch checks the same rule.
                 if let Some(response) = crate::curation::verify_integrity(
                     &state.curation().curation_engine,
                     crate::curation::RegistryType::Cpan,
                     dist_name,
                     dist_version.as_deref(),
-                    data,
+                    &bytes,
                 ) {
                     return response;
                 }
                 state.metrics.record_download("cpan");
-                state.metrics.record_cache_hit("cpan");
+                state.metrics.record_cache_miss("cpan");
                 state.activity.push(ActivityEntry::new(
-                    ActionType::CacheHit,
+                    ActionType::ProxyFetch,
                     dist_path.to_string(),
                     RegistryType::Cpan,
-                    "CACHE",
+                    "PROXY",
                 ));
-                return with_binary(data.to_vec(), "application/octet-stream");
-            }
-            StatusCode::NOT_FOUND.into_response()
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if let Some(ref data) = cached_data {
-                if state.config.cpan.serve_stale {
-                    if let Some(response) = crate::curation::verify_integrity(
-                        &state.curation().curation_engine,
-                        crate::curation::RegistryType::Cpan,
-                        dist_name,
-                        dist_version.as_deref(),
-                        data,
-                    ) {
-                        return response;
-                    }
-                    tracing::warn!(
-                        registry = "cpan",
-                        dist_path,
-                        error = ?e,
-                        "CPAN upstream error, serving stale distribution"
-                    );
-                    return (
-                        StatusCode::OK,
-                        [
-                            (
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/octet-stream"),
-                            ),
-                            (
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                            ),
-                            (
-                                axum::http::header::HeaderName::from_static("x-nora-stale"),
-                                HeaderValue::from_static("true"),
-                            ),
-                        ],
-                        data.to_vec(),
-                    )
-                        .into_response();
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "cpan", ""));
+                store_distribution(
+                    &state,
+                    storage_key,
+                    Bytes::from(bytes.clone()),
+                    highest.then_some(up.url()),
+                )
+                .await;
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "cpan",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    None,
+                ) {
+                    return resp;
                 }
+                return with_binary(bytes, "application/octet-stream");
             }
-            tracing::debug!(error = ?e, "CPAN download error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
+            Err(e) => {
+                tracing::debug!(
+                    dist_path,
+                    upstream = %up.url(),
+                    error = ?e,
+                    "CPAN upstream error, trying next ranked upstream"
+                );
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        // Upstream returned 404 — serve cached copy if we have one
+        if let Some(ref data) = cached_data {
+            // A fallback serves stored bytes the verified read above did not: the pin holds.
+            if let Some(response) = crate::curation::verify_integrity(
+                &state.curation().curation_engine,
+                crate::curation::RegistryType::Cpan,
+                dist_name,
+                dist_version.as_deref(),
+                data,
+            ) {
+                return response;
+            }
+            state.metrics.record_download("cpan");
+            state.metrics.record_cache_hit("cpan");
+            state.activity.push(ActivityEntry::new(
+                ActionType::CacheHit,
+                dist_path.to_string(),
+                RegistryType::Cpan,
+                "CACHE",
+            ));
+            return with_binary(data.to_vec(), "application/octet-stream");
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = &attempts.circuit_open {
+        return circuit_open_response(reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.cpan.serve_stale {
+            if let Some(response) = crate::curation::verify_integrity(
+                &state.curation().curation_engine,
+                crate::curation::RegistryType::Cpan,
+                dist_name,
+                dist_version.as_deref(),
+                data,
+            ) {
+                return response;
+            }
+            tracing::warn!(
+                registry = "cpan",
+                dist_path,
+                error = ?attempts.last_error,
+                "CPAN upstream error, serving stale distribution"
+            );
+            return (
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=0, must-revalidate"),
+                    ),
+                    (
+                        axum::http::header::HeaderName::from_static("x-nora-stale"),
+                        HeaderValue::from_static("true"),
+                    ),
+                ],
+                data.to_vec(),
+            )
+                .into_response();
+        }
+    }
+    if let Some(e) = &attempts.last_error {
+        tracing::debug!(error = ?e, "CPAN download error");
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// The configured upstream, or None when the operator switched it off with an empty
-/// NORA_CPAN_PROXY: then nothing is asked of any upstream.
-fn upstream_url(state: &AppState) -> Option<String> {
-    crate::config::configured_upstream(&state.config.cpan.proxy).map(str::to_string)
+/// The effective upstream list in written order: `proxies` when set, else the legacy single
+/// `proxy`. A blank entry — an empty `NORA_CPAN_PROXY`, or a blank URL in the list — switches
+/// proxying off for that entry: nothing is asked of it.
+fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
+    state
+        .config
+        .cpan
+        .upstreams()
+        .into_iter()
+        .filter(|entry| !entry.url().trim().is_empty())
+        .collect()
+}
+
+fn selects_highest(state: &AppState) -> bool {
+    state.config.upstream_selection_of(RegistryType::Cpan) == UpstreamSelection::HighestVersion
+}
+
+/// Rank cache TTLs from `metadata_ttl`: no cache when it is not positive, otherwise the
+/// metadata TTL and at most 30 s for an empty ranking.
+fn rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let secs = state.config.cpan.metadata_ttl;
+    if secs <= 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let ttl = Duration::from_secs(secs as u64);
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+/// The breaker scope of an upstream call: the format breaker in `order` mode (unchanged from the
+/// single-upstream behavior), the upstream's own breaker in `highest_version` mode.
+fn cpan_scope<'a>(highest: bool, upstream_url: &'a str) -> BreakerScope<'a> {
+    if highest {
+        BreakerScope::upstream(RegistryType::Cpan, upstream_url)
+    } else {
+        BreakerScope::from(RegistryType::Cpan)
+    }
+}
+
+/// The upstream URL without userinfo and trailing slash, as `recorded_origin_url` writes it.
+fn normalized_upstream_url(url: &str) -> Option<String> {
+    let shown = crate::url_userinfo::without_userinfo(url)?;
+    Some(shown.trim_end_matches('/').to_string())
+}
+
+/// Whether one upstream holds `object_path`: CPAN has no cheap version list, so the probe is a
+/// HEAD of the object itself. An existing object is `Unknown` (written order decides), a 404 is
+/// `Missing`, and a failure, timeout, open breaker or rate limit is `Failed`. A guard refusal
+/// is final.
+async fn probe_existence(
+    state: &AppState,
+    upstream: &ProxyEntry,
+    object_path: &str,
+) -> Result<ProbeOutcome, UpstreamError> {
+    let base = upstream.url();
+    let url = format!("{}/{}", base.trim_end_matches('/'), object_path);
+    let scope = BreakerScope::upstream(RegistryType::Cpan, base);
+    let key = scope.key();
+    let window_key = scope.window_key();
+    let auth = match upstream.auth() {
+        Some(credentials) => match UpstreamAuth::Basic(credentials).header_value() {
+            Ok(value) => Some(value),
+            Err(_) => return Ok(ProbeOutcome::Failed),
+        },
+        None => None,
+    };
+    if state
+        .circuit_breaker
+        .rate_limits()
+        .check(window_key.as_ref())
+        .is_err()
+    {
+        return Ok(ProbeOutcome::Failed);
+    }
+    let probe = match state.circuit_breaker.check(key.as_ref()) {
+        Ok(probe) => probe,
+        Err(_) => return Ok(ProbeOutcome::Failed),
+    };
+    let timeout = Duration::from_secs(state.config.cpan.proxy_timeout);
+    let mut request = state.http_client.head(&url).timeout(timeout);
+    if let Some(value) = auth {
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status();
+            if status.is_success() {
+                state.circuit_breaker.record_success(key.as_ref(), probe);
+                Ok(ProbeOutcome::Unknown)
+            } else if status == StatusCode::NOT_FOUND {
+                state.circuit_breaker.record_alive(key.as_ref(), probe);
+                Ok(ProbeOutcome::Missing)
+            } else if status.is_client_error() || status.is_redirection() {
+                state.circuit_breaker.record_alive(key.as_ref(), probe);
+                Ok(ProbeOutcome::Failed)
+            } else {
+                state.circuit_breaker.record_failure(key.as_ref(), probe);
+                Ok(ProbeOutcome::Failed)
+            }
+        }
+        Err(error) if error.is_refused() => {
+            state.circuit_breaker.release_probe(key.as_ref(), probe);
+            Err(crate::upstream_select::refused_error(base))
+        }
+        Err(_) => {
+            state.circuit_breaker.record_failure(key.as_ref(), probe);
+            Ok(ProbeOutcome::Failed)
+        }
+    }
+}
+
+/// Rank the configured upstreams for `coordinate` (the object's path). In `order` mode this is
+/// never called, so no upstream is asked.
+async fn rank_cpan_upstreams(
+    state: &AppState,
+    coordinate: &str,
+    ups: &[ProxyEntry],
+) -> Result<Vec<usize>, UpstreamError> {
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let (ttl, negative_ttl) = rank_ttls(state);
+    rank_upstreams(
+        state,
+        RegistryType::Cpan,
+        coordinate,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let state = state.clone();
+            let upstream = ups.get(index).cloned();
+            let object_path = coordinate.to_string();
+            async move {
+                let Some(upstream) = upstream else {
+                    return Ok(ProbeOutcome::Missing);
+                };
+                probe_existence(&state, &upstream, &object_path).await
+            }
+        },
+    )
+    .await
+}
+
+/// In `highest_version` mode, ask the recorded upstream first while it answers, falling back to
+/// the ranking when the sidecar is missing, names an upstream no longer configured, or fails.
+async fn prefer_recorded_origin(
+    state: &AppState,
+    key: &str,
+    ups: &[ProxyEntry],
+    order: Vec<usize>,
+) -> Vec<usize> {
+    let Some(recorded) = crate::registry::recorded_origin_url(&state.storage, key).await else {
+        return order;
+    };
+    let Some(chosen) = ups
+        .iter()
+        .position(|up| normalized_upstream_url(up.url()).as_deref() == Some(recorded.as_str()))
+    else {
+        return order;
+    };
+    let mut reordered = Vec::with_capacity(order.len() + 1);
+    reordered.push(chosen);
+    for index in order {
+        if index != chosen {
+            reordered.push(index);
+        }
+    }
+    reordered
+}
+
+/// Candidates to walk for one object: only the first upstream in `order` mode; in
+/// `highest_version` mode the ranking (or every configured upstream when none ranked, so the
+/// failure semantics are those of the upstreams actually asked), with the recorded origin first.
+async fn attempt_order(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    storage_key: &str,
+    object_path: &str,
+) -> Result<Vec<usize>, Response> {
+    if !selects_highest(state) {
+        return Ok(vec![0]);
+    }
+    let ranked = match rank_cpan_upstreams(state, object_path, ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return Err(crate::upstream_client::refused_response()),
+    };
+    let order = if ranked.is_empty() {
+        (0..ups.len()).collect()
+    } else {
+        ranked
+    };
+    Ok(prefer_recorded_origin(state, storage_key, ups, order).await)
+}
+
+/// Fetch one object from one upstream: `order` mode keeps the unchanged plain fetch; in
+/// `highest_version` mode a 429 is a failed candidate the next ranked upstream may replace.
+async fn fetch_bytes(
+    state: &AppState,
+    upstream: &ProxyEntry,
+    url: &str,
+    highest: bool,
+) -> Result<Vec<u8>, ProxyError> {
+    let timeout = Duration::from_secs(state.config.cpan.proxy_timeout);
+    let auth = upstream.auth().map(UpstreamAuth::Basic);
+    let scope = cpan_scope(highest, upstream.url());
+    if highest {
+        proxy_fetch_on_429(
+            &state.http_client,
+            url,
+            timeout,
+            auth,
+            &state.circuit_breaker,
+            scope,
+            On429::RateLimited,
+        )
+        .await
+    } else {
+        proxy_fetch(
+            &state.http_client,
+            url,
+            timeout,
+            auth,
+            &state.circuit_breaker,
+            scope,
+        )
+        .await
+    }
+}
+
+/// Store a mutable CPAN index. In `highest_version` mode the write is synchronous and records
+/// the upstream's configured base URL as provenance, so a revalidation prefers that source.
+async fn store_index(state: &AppState, key: String, data: Bytes, origin: Option<&str>) {
+    let Some(url) = origin else {
+        state.spawn_cache("cpan", key, data);
+        return;
+    };
+    if crate::storage::answer::unanswered_in_this_request() {
+        return;
+    }
+    if let Err(e) = state.storage.put(&key, &data).await {
+        tracing::warn!(key = %key, error = ?e, "CPAN: failed to cache index");
+        return;
+    }
+    if let Err(e) = crate::registry::record_origin(&state.storage, &key, url).await {
+        tracing::warn!(key = %key, error = ?e, "CPAN: failed to record index origin");
+    }
+    state.repo_index.invalidate("cpan");
+}
+
+/// Store an immutable CPAN distribution. In `highest_version` mode the write is synchronous,
+/// never replaces an existing copy, and records its origin only when it wrote the bytes.
+async fn store_distribution(state: &AppState, key: String, data: Bytes, origin: Option<&str>) {
+    let Some(url) = origin else {
+        state.spawn_cache_immutable("cpan", key, data);
+        return;
+    };
+    if crate::storage::answer::unanswered_in_this_request() {
+        return;
+    }
+    if state.storage.stat(&key).await.is_some() {
+        return;
+    }
+    if let Err(e) = state.storage.put(&key, &data).await {
+        tracing::warn!(key = %key, error = ?e, "CPAN: failed to cache distribution");
+        return;
+    }
+    if let Err(e) = crate::registry::record_origin(&state.storage, &key, url).await {
+        tracing::warn!(key = %key, error = ?e, "CPAN: failed to record distribution origin");
+    }
+    state.repo_index.invalidate("cpan");
+}
+
+/// What the upstreams asked for one object said, to pick the answer once all failed.
+#[derive(Default)]
+struct CpanAttempts {
+    not_found: bool,
+    circuit_open: Option<String>,
+    last_error: Option<ProxyError>,
+}
+
+impl CpanAttempts {
+    fn record(&mut self, error: ProxyError) {
+        match &error {
+            ProxyError::NotFound => self.not_found = true,
+            ProxyError::CircuitOpen(key) => {
+                self.circuit_open.get_or_insert_with(|| key.clone());
+            }
+            _ => {}
+        }
+        self.last_error = Some(error);
+    }
 }
 
 fn with_binary(data: Vec<u8>, content_type: &'static str) -> Response {
@@ -1673,5 +1992,575 @@ mod url_fold {
             cpan_proxy,
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod multi_upstream {
+    use super::*;
+    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::secrets::ProtectedString;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::Method;
+    use wiremock::matchers::{any, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const DIST_PATH: &str = "/authors/id/F/FO/FOO/Foo-1.0.tar.gz";
+    const DIST_URI: &str = "/cpan/authors/id/F/FO/FOO/Foo-1.0.tar.gz";
+    const INDEX_PATH: &str = "/modules/02packages.details.txt.gz";
+    const INDEX_URI: &str = "/cpan/modules/02packages.details.txt.gz";
+
+    fn simple(up: &MockServer) -> ProxyEntry {
+        ProxyEntry::Simple(up.uri())
+    }
+
+    fn authenticated(up: &MockServer, credentials: &str) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url: up.uri(),
+            auth: Some(ProtectedString::new(credentials.to_string())),
+        })
+    }
+
+    fn context(
+        proxies: Vec<ProxyEntry>,
+        selection: UpstreamSelection,
+        metadata_ttl: i64,
+        breaker: bool,
+    ) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.cpan.enabled = true;
+            cfg.cpan.proxies = proxies;
+            cfg.cpan.proxy = None;
+            cfg.cpan.upstream_selection = selection;
+            cfg.cpan.metadata_ttl = metadata_ttl;
+            if breaker {
+                cfg.circuit_breaker.enabled = true;
+                cfg.circuit_breaker.failure_threshold = 1;
+                cfg.circuit_breaker.reset_timeout = 300;
+            }
+        })
+    }
+
+    async fn mount_head(up: &MockServer, at: &str, status: u16) {
+        Mock::given(method("HEAD"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(up)
+            .await;
+    }
+
+    async fn mount_get(up: &MockServer, at: &str, status: u16, body: Vec<u8>) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(body))
+            .mount(up)
+            .await;
+    }
+
+    async fn count(up: &MockServer, method_name: &str, at: &str) -> usize {
+        up.received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == method_name && r.url.path() == at)
+            .count()
+    }
+
+    fn expected_origin(up: &MockServer) -> String {
+        up.uri().trim_end_matches('/').to_string()
+    }
+
+    #[tokio::test]
+    async fn highest_version_keeps_written_order_when_both_upstreams_have_the_object() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 200, b"from-a".to_vec()).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        let gzip = vec![0x1f, 0x8b, 0x08, 0x00, b'r', b'a', b'w'];
+        mount_head(&a, INDEX_PATH, 200).await;
+        mount_head(&b, INDEX_PATH, 200).await;
+        mount_get(&a, INDEX_PATH, 200, gzip.clone()).await;
+        mount_get(&b, INDEX_PATH, 200, b"other-index".to_vec()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-a");
+        assert_eq!(count(&a, "GET", DIST_PATH).await, 1);
+        assert_eq!(
+            count(&b, "GET", DIST_PATH).await,
+            0,
+            "later upstream answered instead of the first"
+        );
+        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&b, "HEAD", DIST_PATH).await, 1);
+
+        let resp = send(&ctx.app, Method::GET, INDEX_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], gzip.as_slice());
+        assert_eq!(count(&a, "GET", INDEX_PATH).await, 1);
+        assert_eq!(count(&b, "GET", INDEX_PATH).await, 0);
+    }
+
+    #[tokio::test]
+    async fn missing_object_falls_back_to_the_next_upstream() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 404).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 404, Vec::new()).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        mount_head(&a, INDEX_PATH, 404).await;
+        mount_head(&b, INDEX_PATH, 200).await;
+        mount_get(&a, INDEX_PATH, 404, Vec::new()).await;
+        mount_get(&b, INDEX_PATH, 200, b"index-b".to_vec()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b");
+        assert_eq!(count(&a, "GET", DIST_PATH).await, 0);
+        assert_eq!(count(&b, "GET", DIST_PATH).await, 1);
+
+        let resp = send(&ctx.app, Method::GET, INDEX_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"index-b");
+        assert_eq!(count(&a, "GET", INDEX_PATH).await, 0);
+        assert_eq!(count(&b, "GET", INDEX_PATH).await, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_or_open_breaker_first_falls_back_to_the_next_upstream() {
+        const SECOND_PATH: &str = "/authors/id/F/FO/FOO/Foo-1.1.tar.gz";
+        const SECOND_URI: &str = "/cpan/authors/id/F/FO/FOO/Foo-1.1.tar.gz";
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 503).await;
+        mount_get(&a, DIST_PATH, 503, Vec::new()).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        mount_head(&b, SECOND_PATH, 200).await;
+        mount_get(&b, SECOND_PATH, 200, b"from-b-1.1".to_vec()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            true,
+        );
+
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b");
+        assert_eq!(count(&a, "GET", DIST_PATH).await, 0);
+        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 1);
+
+        // The failed probe opened a's breaker; the next coordinate does not even send it a HEAD.
+        let resp = send(&ctx.app, Method::GET, SECOND_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b-1.1");
+        assert_eq!(
+            a.received_requests().await.unwrap_or_default().len(),
+            1,
+            "an open breaker was asked again"
+        );
+        assert_eq!(count(&b, "GET", SECOND_PATH).await, 1);
+    }
+
+    #[tokio::test]
+    async fn all_missing_is_404_and_all_failed_is_502() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 404).await;
+        mount_head(&b, DIST_PATH, 404).await;
+        mount_get(&a, DIST_PATH, 404, Vec::new()).await;
+        mount_get(&b, DIST_PATH, 404, Vec::new()).await;
+        let missing = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+        let resp = send(&missing.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        mount_head(&c, DIST_PATH, 503).await;
+        mount_head(&d, DIST_PATH, 503).await;
+        mount_get(&c, DIST_PATH, 503, Vec::new()).await;
+        mount_get(&d, DIST_PATH, 503, Vec::new()).await;
+        let failed = context(
+            vec![simple(&c), simple(&d)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+        let resp = send(&failed.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn all_failed_serves_the_stale_index() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, INDEX_PATH, 200).await;
+        mount_head(&b, INDEX_PATH, 200).await;
+        mount_get(&a, INDEX_PATH, 503, Vec::new()).await;
+        mount_get(&b, INDEX_PATH, 503, Vec::new()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            0,
+            false,
+        );
+        ctx.state
+            .storage
+            .put("cpan/modules/02packages.details.txt.gz", b"STALE-INDEX")
+            .await
+            .unwrap();
+        let resp = send(&ctx.app, Method::GET, INDEX_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-nora-stale")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(&body_bytes(resp).await[..], b"STALE-INDEX");
+    }
+
+    #[tokio::test]
+    async fn credentials_go_only_to_their_own_upstream() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 200, b"from-a".to_vec()).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        let proxies = vec![
+            authenticated(&a, "alice:secret"),
+            authenticated(&b, "bob:other"),
+        ];
+        let ctx = context(proxies, UpstreamSelection::HighestVersion, 300, false);
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-a");
+
+        let alice = crate::config::basic_auth_header("alice:secret");
+        let bob = crate::config::basic_auth_header("bob:other");
+        let asked_a = a.received_requests().await.unwrap_or_default();
+        assert!(asked_a.iter().any(|r| r.method.as_str() == "HEAD"));
+        assert!(asked_a.iter().any(|r| r.method.as_str() == "GET"));
+        for req in &asked_a {
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(alice.as_str())
+            );
+        }
+        let asked_b = b.received_requests().await.unwrap_or_default();
+        assert!(asked_b.iter().any(|r| r.method.as_str() == "HEAD"));
+        for req in &asked_b {
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(bob.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn response_body_does_not_name_the_unselected_upstream() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        let body_a = format!("DISTRIBUTION-FROM-A {}", a.uri()).into_bytes();
+        let body_b = format!("DISTRIBUTION-FROM-B {}", b.uri()).into_bytes();
+        mount_get(&a, DIST_PATH, 200, body_a.clone()).await;
+        mount_get(&b, DIST_PATH, 200, body_b).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        assert_eq!(&body[..], body_a.as_slice());
+        assert!(
+            !String::from_utf8_lossy(&body).contains(&b.uri()),
+            "unselected upstream host leaked: {:?}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[tokio::test]
+    async fn rank_is_probed_once_within_the_ttl() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 404, Vec::new()).await;
+        mount_get(&b, DIST_PATH, 404, Vec::new()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+        for _ in 0..2 {
+            let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&b, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&a, "GET", DIST_PATH).await, 2);
+        assert_eq!(count(&b, "GET", DIST_PATH).await, 2);
+    }
+
+    #[tokio::test]
+    async fn order_mode_asks_only_the_first_upstream_and_never_probes() {
+        const MISSING_PATH: &str = "/authors/id/F/FO/FOO/Foo-9.9.tar.gz";
+        const MISSING_URI: &str = "/cpan/authors/id/F/FO/FOO/Foo-9.9.tar.gz";
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_get(&a, DIST_PATH, 200, b"order-a".to_vec()).await;
+        mount_get(&a, MISSING_PATH, 404, Vec::new()).await;
+        mount_get(&b, DIST_PATH, 200, b"fallback-b".to_vec()).await;
+        mount_get(&b, MISSING_PATH, 200, b"fallback-b-9".to_vec()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::Order,
+            300,
+            false,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"order-a");
+        assert_eq!(a.received_requests().await.unwrap_or_default().len(), 1);
+        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 0);
+        assert!(b.received_requests().await.unwrap_or_default().is_empty());
+
+        let resp = send(&ctx.app, Method::GET, MISSING_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(count(&a, "HEAD", MISSING_PATH).await, 0);
+        assert_eq!(count(&a, "GET", MISSING_PATH).await, 1);
+        assert!(
+            b.received_requests().await.unwrap_or_default().is_empty(),
+            "order mode asked a later upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn internal_namespaces_never_reach_any_upstream() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        for up in [&a, &b] {
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM".to_vec()))
+                .mount(up)
+                .await;
+        }
+        let proxies = vec![simple(&a), simple(&b)];
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.cpan.enabled = true;
+            cfg.cpan.proxies = proxies;
+            cfg.cpan.proxy = None;
+            cfg.cpan.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.curation.internal_namespaces =
+                vec!["internal-*".to_string(), "I/IN/INTERNAL/**".to_string()];
+        });
+        let by_name = send(
+            &ctx.app,
+            Method::GET,
+            "/cpan/authors/id/P/PU/PUBLIC/internal-secret-1.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(by_name.status(), StatusCode::FORBIDDEN);
+        let by_author = send(
+            &ctx.app,
+            Method::GET,
+            "/cpan/authors/id/I/IN/INTERNAL/Corp-Lib-2.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(by_author.status(), StatusCode::FORBIDDEN);
+        assert!(a.received_requests().await.unwrap_or_default().is_empty());
+        assert!(b.received_requests().await.unwrap_or_default().is_empty());
+
+        // Control: a public distribution is fetched.
+        let public = send(
+            &ctx.app,
+            Method::GET,
+            "/cpan/authors/id/P/PU/PUBLIC/Corp-Lib-2.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(public.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn distribution_origin_is_recorded_and_a_cached_copy_is_not_replaced() {
+        const KEY: &str = "cpan/authors/id/F/FO/FOO/Foo-1.0.tar.gz";
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 404).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 404, Vec::new()).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b");
+        assert_eq!(
+            crate::registry::recorded_origin_url(&ctx.state.storage, KEY)
+                .await
+                .as_deref(),
+            Some(expected_origin(&b).as_str())
+        );
+
+        let asked_a = a.received_requests().await.unwrap_or_default().len();
+        let asked_b = b.received_requests().await.unwrap_or_default().len();
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b");
+        assert_eq!(
+            a.received_requests().await.unwrap_or_default().len(),
+            asked_a,
+            "a cached immutable distribution selected upstreams again"
+        );
+        assert_eq!(
+            b.received_requests().await.unwrap_or_default().len(),
+            asked_b
+        );
+        assert_eq!(
+            ctx.state.storage.get(KEY).await.unwrap().as_ref(),
+            b"from-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_immutable_distribution_is_served_unchanged_without_any_upstream() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        for up in [&a, &b] {
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM".to_vec()))
+                .mount(up)
+                .await;
+        }
+        const KEY: &str = "cpan/authors/id/F/FO/FOO/Foo-1.0.tar.gz";
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            300,
+            false,
+        );
+        ctx.state.storage.put(KEY, b"LOCAL-COPY").await.unwrap();
+        crate::registry::record_origin(&ctx.state.storage, KEY, &a.uri())
+            .await
+            .unwrap();
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"LOCAL-COPY");
+        assert!(a.received_requests().await.unwrap_or_default().is_empty());
+        assert!(b.received_requests().await.unwrap_or_default().is_empty());
+        assert_eq!(
+            ctx.state.storage.get(KEY).await.unwrap().as_ref(),
+            b"LOCAL-COPY"
+        );
+        assert_eq!(
+            crate::registry::recorded_origin_url(&ctx.state.storage, KEY)
+                .await
+                .as_deref(),
+            Some(expected_origin(&a).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn index_revalidation_prefers_the_recorded_origin() {
+        const KEY: &str = "cpan/modules/02packages.details.txt.gz";
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, INDEX_PATH, 200).await;
+        mount_head(&b, INDEX_PATH, 200).await;
+        mount_get(&a, INDEX_PATH, 200, b"FROM-A".to_vec()).await;
+        mount_get(&b, INDEX_PATH, 200, b"FROM-B".to_vec()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            0,
+            false,
+        );
+        ctx.state.storage.put(KEY, b"OLD").await.unwrap();
+        crate::registry::record_origin(&ctx.state.storage, KEY, &b.uri())
+            .await
+            .unwrap();
+        let resp = send(&ctx.app, Method::GET, INDEX_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"FROM-B");
+        assert_eq!(count(&a, "GET", INDEX_PATH).await, 0);
+        assert_eq!(count(&b, "GET", INDEX_PATH).await, 1);
+        assert_eq!(
+            crate::registry::recorded_origin_url(&ctx.state.storage, KEY)
+                .await
+                .as_deref(),
+            Some(expected_origin(&b).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_origin_falls_back_to_the_ranking_when_it_fails() {
+        const KEY: &str = "cpan/modules/02packages.details.txt.gz";
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, INDEX_PATH, 200).await;
+        mount_head(&b, INDEX_PATH, 200).await;
+        mount_get(&a, INDEX_PATH, 200, b"FROM-A".to_vec()).await;
+        mount_get(&b, INDEX_PATH, 404, Vec::new()).await;
+        let ctx = context(
+            vec![simple(&a), simple(&b)],
+            UpstreamSelection::HighestVersion,
+            0,
+            false,
+        );
+        ctx.state.storage.put(KEY, b"OLD").await.unwrap();
+        crate::registry::record_origin(&ctx.state.storage, KEY, &b.uri())
+            .await
+            .unwrap();
+        let resp = send(&ctx.app, Method::GET, INDEX_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"FROM-A");
+        assert_eq!(count(&b, "GET", INDEX_PATH).await, 1);
+        assert_eq!(count(&a, "GET", INDEX_PATH).await, 1);
+        assert_eq!(
+            crate::registry::recorded_origin_url(&ctx.state.storage, KEY)
+                .await
+                .as_deref(),
+            Some(expected_origin(&a).as_str())
+        );
     }
 }

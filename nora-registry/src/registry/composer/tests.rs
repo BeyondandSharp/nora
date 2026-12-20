@@ -3745,3 +3745,290 @@ async fn a_root_over_an_unreadable_hosted_directory_logs_its_path() {
         "{log}"
     );
 }
+// ── multi-upstream selection ──────────────────────────────────────────────
+
+fn composer_doc(up: &MockServer, tag: &str, versions: &[&str]) -> Value {
+    let list: Vec<Value> = versions
+        .iter()
+        .map(|version| {
+            json!({
+                "name": "acme/lib",
+                "version": version,
+                "dist": {
+                    "type": "zip",
+                    "url": format!("{}/archives/{tag}.zip", up.uri()),
+                    "reference": format!("{tag}ref")
+                }
+            })
+        })
+        .collect();
+    json!({"packages": {"acme/lib": list}})
+}
+
+async fn mount_get(up: &MockServer, path: &str, auth: Option<&str>, response: ResponseTemplate) {
+    let builder = Mock::given(wm_method("GET")).and(wm_path(path.to_string()));
+    let builder = match auth {
+        Some(credential) => builder.and(wm_header("authorization", credential)),
+        None => builder,
+    };
+    builder.respond_with(response).mount(up).await;
+}
+
+async fn mount_composer_upstream(
+    tag: &str,
+    versions: &[&str],
+    dev: &[&str],
+    auth: Option<&str>,
+) -> MockServer {
+    let up = MockServer::start().await;
+    mount_get(
+        &up,
+        "/packages.json",
+        auth,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [],
+            "metadata-url": "/p2/%package%.json"
+        })),
+    )
+    .await;
+    for (path, list) in [
+        ("/p2/acme/lib.json", versions),
+        ("/p2/acme/lib~dev.json", dev),
+    ] {
+        if list.is_empty() {
+            continue;
+        }
+        mount_get(
+            &up,
+            path,
+            auth,
+            ResponseTemplate::new(200).set_body_json(composer_doc(&up, tag, list)),
+        )
+        .await;
+    }
+    mount_get(
+        &up,
+        &format!("/archives/{tag}.zip"),
+        auth,
+        ResponseTemplate::new(200).set_body_bytes(ZIP_1.to_vec()),
+    )
+    .await;
+    up
+}
+
+fn composer_ctx(
+    ups: Vec<crate::config::ComposerProxyEntry>,
+    selection: crate::config::UpstreamSelection,
+) -> TestContext {
+    create_test_context_with_config(move |c| {
+        c.composer.enabled = true;
+        c.composer.proxies = ups;
+        c.composer.upstream_selection = selection;
+    })
+}
+
+fn composer_entries(a: &MockServer, b: &MockServer) -> Vec<crate::config::ComposerProxyEntry> {
+    use crate::config::ComposerProxyEntry;
+    vec![
+        ComposerProxyEntry::Simple(a.uri()),
+        ComposerProxyEntry::Simple(b.uri()),
+    ]
+}
+
+async fn archive_paths(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn composer_highest_version_upstream_wins() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["1.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["2.0.0"], &[], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = json_of(resp).await;
+    assert_eq!(doc["packages"]["acme/lib"][0]["version"], "2.0.0");
+}
+
+#[tokio::test]
+async fn composer_equal_versions_keep_written_order() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["1.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["1.0.0"], &[], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = json_of(resp).await;
+    let url = doc["packages"]["acme/lib"][0]["dist"]["url"]
+        .as_str()
+        .unwrap();
+    assert!(url.ends_with("/aref.zip"), "{url}");
+}
+
+#[tokio::test]
+async fn composer_unparseable_versions_keep_written_order() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["dev-main"], &[], None).await;
+    let b = mount_composer_upstream("b", &["dev-main"], &[], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = json_of(resp).await;
+    let url = doc["packages"]["acme/lib"][0]["dist"]["url"]
+        .as_str()
+        .unwrap();
+    assert!(url.ends_with("/aref.zip"), "{url}");
+}
+
+#[tokio::test]
+async fn composer_archive_falls_back_to_upstream_that_lists_the_version() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["2.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["1.0.0"], &[], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/composer/dists/acme/lib/1.0.0/bref.zip",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(resp).await[..], ZIP_1);
+    assert_eq!(
+        archive_paths(&a)
+            .await
+            .iter()
+            .filter(|p| p.as_str() == "/archives/a.zip")
+            .count(),
+        0
+    );
+    assert_eq!(
+        archive_paths(&b)
+            .await
+            .iter()
+            .filter(|p| p.as_str() == "/archives/b.zip")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn composer_failed_winner_falls_back_for_metadata() {
+    use crate::config::UpstreamSelection;
+    let a = MockServer::start().await;
+    mount_root(&a).await;
+    Mock::given(wm_method("GET"))
+        .and(wm_path("/p2/acme/lib.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(composer_doc(&a, "a", &["2.0.0"])))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&a)
+        .await;
+    Mock::given(wm_method("GET"))
+        .and(wm_path("/p2/acme/lib.json"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(2)
+        .mount(&a)
+        .await;
+    let b = mount_composer_upstream("b", &["1.0.0"], &[], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = json_of(resp).await;
+    assert_eq!(doc["packages"]["acme/lib"][0]["version"], "1.0.0");
+}
+
+#[tokio::test]
+async fn composer_metadata_is_single_source_and_hides_other_upstream_host() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["1.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["2.0.0"], &[], None).await;
+    let a_uri = a.uri();
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    let versions = doc["packages"]["acme/lib"].as_array().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0]["version"], "2.0.0");
+    assert!(
+        !body.contains(&a_uri),
+        "unselected upstream host in body: {body}"
+    );
+}
+
+#[tokio::test]
+async fn composer_credentials_go_only_to_their_own_upstream() {
+    use crate::config::UpstreamSelection;
+    let credential = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("bot:s3cret")
+    );
+    let a = mount_composer_upstream("a", &["1.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["2.0.0"], &[], Some(&credential)).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = json_of(resp).await;
+    let url = doc["packages"]["acme/lib"][0]["dist"]["url"]
+        .as_str()
+        .unwrap();
+    let path = url.strip_prefix(&base(&ctx)).unwrap().to_string();
+    let resp = send(&ctx.app, Method::GET, &path, "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let asked_a = a.received_requests().await.unwrap_or_default();
+    assert!(!asked_a.is_empty(), "the probe asked upstream a");
+    for request in asked_a {
+        assert!(
+            request.headers.get("authorization").is_none(),
+            "upstream a received another upstream's credential"
+        );
+    }
+}
+
+#[tokio::test]
+async fn composer_rank_is_probed_once_within_ttl() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["1.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["2.0.0"], &["dev-main"], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::HighestVersion);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let count_path = |paths: &[String], path: &str| paths.iter().filter(|p| *p == path).count();
+    let before_a = archive_paths(&a).await;
+    let before_b = archive_paths(&b).await;
+    let normal_a = count_path(&before_a, "/p2/acme/lib.json");
+    let normal_b = count_path(&before_b, "/p2/acme/lib.json");
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib~dev.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after_a = archive_paths(&a).await;
+    let after_b = archive_paths(&b).await;
+    assert_eq!(count_path(&after_a, "/p2/acme/lib.json"), normal_a);
+    assert_eq!(count_path(&after_b, "/p2/acme/lib.json"), normal_b);
+    assert_eq!(count_path(&after_b, "/p2/acme/lib~dev.json"), 1);
+}
+
+#[tokio::test]
+async fn composer_order_mode_asks_no_extra_upstream() {
+    use crate::config::UpstreamSelection;
+    let a = mount_composer_upstream("a", &["1.0.0"], &[], None).await;
+    let b = mount_composer_upstream("b", &["2.0.0"], &[], None).await;
+    let ctx = composer_ctx(composer_entries(&a, &b), UpstreamSelection::Order);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc = json_of(resp).await;
+    assert_eq!(doc["packages"]["acme/lib"][0]["version"], "1.0.0");
+    assert!(
+        b.received_requests().await.unwrap_or_default().is_empty(),
+        "order mode asked a later upstream"
+    );
+}

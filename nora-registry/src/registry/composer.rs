@@ -26,13 +26,15 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, AuthenticatedUser, NamespaceAuthority};
 use crate::cache_ttl::is_within_ttl;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{ComposerProxyEntry, UpstreamAuth};
+use crate::config::{ComposerProxyEntry, UpstreamAuth, UpstreamSelection};
 use crate::registry::{
     method_not_allowed, nora_base_url, proxy_fetch, proxy_fetch_conditional_refusals,
-    proxy_fetch_hop, proxy_forward_post, validators_key, Hopped, ProxyError, Revalidation,
-    UpstreamMiss, Validators,
+    proxy_fetch_hop, proxy_forward_post, record_origin, recorded_origin_url, validators_key,
+    Hopped, ProxyError, Revalidation, UpstreamMiss, Validators,
 };
 use crate::registry_type::RegistryType;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::AppState;
 use axum::{
     body::{Body, Bytes},
@@ -275,7 +277,7 @@ fn is_dev_version(version: &str) -> bool {
 }
 
 /// The order of two normal-form versions, for listing hosted versions newest first.
-fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
     fn key(v: &str) -> (Vec<u64>, u8, u64) {
         let (numbers, modifier) = v.split_once('-').unwrap_or((v, ""));
         let numbers = numbers
@@ -851,6 +853,140 @@ fn timeout(state: &AppState) -> Duration {
     Duration::from_secs(state.config.composer.proxy_timeout)
 }
 
+/// Rank cache TTLs from `metadata_ttl`: zero when `metadata_ttl <= 0` (every request probes),
+/// otherwise the metadata TTL for a non-empty ranking and at most 30 s for an empty one.
+fn rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let secs = state.config.composer.metadata_ttl;
+    if secs <= 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let ttl = Duration::from_secs(secs as u64);
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+/// One upstream's answer to the p2 probe of `name`: the versions its release document lists,
+/// whether it lacks the package, or a failure.
+async fn probe_package(
+    state: &AppState,
+    up: &ComposerProxyEntry,
+    name: &str,
+) -> Result<ProbeOutcome, UpstreamError> {
+    let (root, _known) = root_of(state, up).await;
+    let url = root.p2_url(name, false);
+    match proxy_fetch_conditional_refusals(
+        &state.http_client,
+        &url,
+        timeout(state),
+        auth_for(up, &url),
+        &Validators::default(),
+        &state.circuit_breaker,
+        BreakerScope::upstream(RegistryType::Composer, up.url()),
+    )
+    .await
+    {
+        Ok(Revalidation::Modified { body, .. }) => {
+            if !is_package_list(&body) {
+                tracing::warn!(
+                    registry = REGISTRY,
+                    url,
+                    "upstream answered with something that is not Composer metadata"
+                );
+                return Ok(ProbeOutcome::Failed);
+            }
+            if !names_package(&body, name) {
+                return Ok(ProbeOutcome::Missing);
+            }
+            Ok(ProbeOutcome::Versions(listed_versions(&body, name)))
+        }
+        Ok(Revalidation::NotModified) => Ok(ProbeOutcome::Failed),
+        Err(e) => probe_from_proxy_error(&e, &url),
+    }
+}
+
+/// The configured upstream indices in the order they are asked for `name`: the ranking, or the
+/// configured order when `order` is selected (which probes nothing).
+async fn ranked_upstream_order(state: &AppState, name: &str) -> Result<Vec<usize>, Response> {
+    let ups = state.config.composer.upstreams();
+    if ups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let (ttl, negative_ttl) = rank_ttls(state);
+    match rank_upstreams(
+        state,
+        RegistryType::Composer,
+        name,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let state = state.clone();
+            let up = ups[index].clone();
+            let name = name.to_string();
+            async move { probe_package(&state, &up, &name).await }
+        },
+    )
+    .await
+    {
+        Ok(ranked) => Ok(ranked),
+        Err(UpstreamError::Refused(_)) => {
+            let path = format!("/composer/p2/{name}.json");
+            Err(UpstreamMiss::of(&ProxyError::Refused).response(REGISTRY, &path))
+        }
+        Err(e) => {
+            tracing::debug!(registry = REGISTRY, package = name, error = ?e, "composer upstream ranking failed");
+            Err(StatusCode::BAD_GATEWAY.into_response())
+        }
+    }
+}
+
+/// Candidates to walk: the ranking, or every upstream in configured order when none ranked (so
+/// the failure semantics of an all-missing or all-failed probe stay those of the upstreams asked).
+fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
+    if ranked.is_empty() {
+        (0..count).collect()
+    } else {
+        ranked
+    }
+}
+
+/// In `highest_version` mode, ask the upstream recorded for `key` first when it is still
+/// configured: its copy is revalidated while it answers, and the ranking takes over only when
+/// it lacks the object or fails.
+async fn prefer_recorded_origin(
+    state: &AppState,
+    key: &str,
+    cached_origin: Option<&str>,
+    ups: &[ComposerProxyEntry],
+    order: Vec<usize>,
+) -> Vec<usize> {
+    if state.config.upstream_selection_of(RegistryType::Composer)
+        != UpstreamSelection::HighestVersion
+    {
+        return order;
+    }
+    let recorded = match recorded_origin_url(&state.storage, key).await {
+        Some(url) => Some(url),
+        None => cached_origin
+            .filter(|origin| is_configured(state, Some(origin)))
+            .map(str::to_string),
+    };
+    let Some(recorded) = recorded else {
+        return order;
+    };
+    let Some(pos) = order
+        .iter()
+        .position(|&index| same_upstream(ups[index].url(), &recorded))
+    else {
+        return order;
+    };
+    let chosen = order[pos];
+    let mut reordered = Vec::with_capacity(order.len());
+    reordered.push(chosen);
+    reordered.extend(order.iter().copied().filter(|&index| index != chosen));
+    reordered
+}
+
 /// What an upstream's `packages.json` says of where its documents are.
 #[derive(Debug, PartialEq)]
 struct UpstreamRoot {
@@ -1306,9 +1442,25 @@ async fn upstream_document(
     }
     let upstreams = state.config.composer.upstreams();
     let path = format!("/composer/p2/{name}{}.json", if dev { "~dev" } else { "" });
+    let highest = state.config.upstream_selection_of(RegistryType::Composer)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if upstreams.is_empty() {
+        Vec::new()
+    } else {
+        ranked_upstream_order(state, name).await?
+    };
+    let order = prefer_recorded_origin(
+        state,
+        &key,
+        cached.as_ref().and_then(|c| c.origin.as_deref()),
+        &upstreams,
+        candidate_order(ranked, upstreams.len()),
+    )
+    .await;
     let mut miss = UpstreamMiss::default();
     let mut failed = false;
-    for (i, up) in upstreams.iter().enumerate() {
+    for (pos, &index) in order.iter().enumerate() {
+        let up = &upstreams[index];
         // `known`: the address comes from the upstream's root. Without it the address is the
         // usual layout's guess, and a 4xx there says nothing about the package.
         let (root, known) = root_of(state, up).await;
@@ -1343,6 +1495,9 @@ async fn upstream_document(
                     // A 304 to a request without validators: not an answer to rely on.
                     failed = true;
                     miss.record(&ProxyError::Upstream(304));
+                    if highest && pos + 1 < order.len() {
+                        continue;
+                    }
                     break;
                 };
                 crate::metrics::PROXY_UPSTREAM_304_TOTAL
@@ -1364,6 +1519,10 @@ async fn upstream_document(
                 // Rewrite the same bytes to restart the TTL.
                 if let Err(e) = state.storage.put(&key, &c.body).await {
                     tracing::warn!(registry = REGISTRY, key, error = %e, "failed to refresh cached metadata");
+                } else if highest {
+                    if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
+                        tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata origin");
+                    }
                 }
                 return Ok(UpstreamDocument {
                     body: c.body.clone(),
@@ -1381,6 +1540,9 @@ async fn upstream_document(
                     );
                     failed = true;
                     miss.record(&ProxyError::Network("not Composer metadata".into()));
+                    if highest && pos + 1 < order.len() {
+                        continue;
+                    }
                     break;
                 }
                 // Versions first seen now; an earlier copy of this upstream's seeds a ledger
@@ -1419,6 +1581,11 @@ async fn upstream_document(
                             .await
                         {
                             tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata origin");
+                        }
+                        if highest {
+                            if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
+                                tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata provenance");
+                            }
                         }
                         if validators.is_some() {
                             write_bound_validators(state, &key, &body, &validators).await;
@@ -1467,13 +1634,19 @@ async fn upstream_document(
                 // its place. Composer stops at a repository it cannot read, too (it rejects any
                 // answer but a 404). A copy is served stale, else the failure is the answer.
                 if !matches!(e, ProxyError::NotFound) {
+                    if matches!(e, ProxyError::Refused) {
+                        break;
+                    }
+                    if highest && pos + 1 < order.len() {
+                        continue;
+                    }
                     break;
                 }
                 // An upstream without this document that has the package has it all: Composer
                 // finds a package in a repository by either document and asks no later
                 // repository for it, so no later upstream answers for this one. A copy of this
                 // very document it served says so, past its TTL too; else its other document.
-                if matches!(e, ProxyError::NotFound) && i + 1 < upstreams.len() {
+                if matches!(e, ProxyError::NotFound) && pos + 1 < order.len() {
                     if from_here.is_some_and(|c| names_package(&c.body, name)) {
                         break;
                     }
@@ -1485,6 +1658,12 @@ async fn upstream_document(
                             tracing::debug!(registry = REGISTRY, package = name, error = ?e, "upstream's other document unavailable");
                             failed = true;
                             miss.record(&e);
+                            if matches!(e, ProxyError::Refused) {
+                                break;
+                            }
+                            if highest && pos + 1 < order.len() {
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -1789,7 +1968,7 @@ fn lists_version(body: &[u8], name: &str, version: &str) -> bool {
 // ============================================================================
 
 /// A version's archive as an upstream's metadata lists it.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Listed {
     version: String,
     url: String,
@@ -1905,6 +2084,151 @@ async fn listed_dist(
     Err(miss.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()))
 }
 
+/// The listing of an archive in the metadata of one upstream, fetched from that upstream when
+/// the cached copies do not answer: the highest-ranked upstream that lists a version serves its
+/// archive, and a version it does not list falls back along the ranking in `highest_version`
+/// mode. Returns `None` when that upstream's metadata does not list it.
+async fn candidate_listing(
+    state: &AppState,
+    name: &str,
+    segment: &str,
+    token: &str,
+    ext: &str,
+    up: &ComposerProxyEntry,
+) -> Result<Option<(Listed, String)>, ProxyError> {
+    let expected = (!segment.starts_with('~')).then(|| is_dev_version(segment));
+    let documents = match expected {
+        Some(dev) => [dev, !dev],
+        None => [false, true],
+    };
+    for dev in documents {
+        let key = p2_key(name, dev);
+        let cached = cached_document(state, &key).await;
+        let from_here = cached.as_ref().filter(|c| {
+            c.origin
+                .as_deref()
+                .is_some_and(|o| same_upstream(o, up.url()))
+        });
+        if let Some(c) = from_here {
+            if let Some(listed) = find_listed(&c.body, name, segment, token, ext) {
+                return Ok(Some((listed, key)));
+            }
+            if c.fresh {
+                continue;
+            }
+        }
+        let (root, known) = root_of(state, up).await;
+        let url = root.p2_url(name, dev);
+        let validators = match from_here {
+            Some(c) if state.config.composer.revalidate => {
+                read_bound_validators(state, &key, &c.body)
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => Validators::default(),
+        };
+        match proxy_fetch_conditional_refusals(
+            &state.http_client,
+            &url,
+            timeout(state),
+            auth_for(up, &url),
+            &validators,
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::Composer, up.url()),
+        )
+        .await
+        {
+            Ok(Revalidation::NotModified) => {
+                let Some(c) = from_here else {
+                    return Err(ProxyError::Upstream(304));
+                };
+                if let Some(listed) = find_listed(&c.body, name, segment, token, ext) {
+                    return Ok(Some((listed, key)));
+                }
+            }
+            Ok(Revalidation::Modified { body, .. }) => {
+                if !is_metadata_document(&body) {
+                    return Err(ProxyError::Network("not Composer metadata".into()));
+                }
+                if let Some(listed) = find_listed(&body, name, segment, token, ext) {
+                    return Ok(Some((listed, key)));
+                }
+            }
+            Err(e) => {
+                let answered = matches!(e, ProxyError::NotFound | ProxyError::Upstream(400..=499));
+                let e = if answered && !known {
+                    ProxyError::Network(
+                        "metadata address unknown: the root could not be read".into(),
+                    )
+                } else {
+                    e
+                };
+                if !matches!(e, ProxyError::NotFound) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Every upstream listing of the archive, in the order they are asked: one entry in `order`
+/// mode (exactly the single-upstream walk), or the ranked chain in `highest_version` mode.
+async fn listed_dists(
+    state: &AppState,
+    name: &str,
+    segment: &str,
+    token: &str,
+    ext: &str,
+) -> Result<Vec<(Listed, String, String)>, Response> {
+    if state.config.upstream_selection_of(RegistryType::Composer)
+        != UpstreamSelection::HighestVersion
+    {
+        return listed_dist(state, name, segment, token, ext)
+            .await
+            .map(|found| vec![found]);
+    }
+    let ups = state.config.composer.upstreams();
+    if ups.is_empty() {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let ranked = ranked_upstream_order(state, name).await?;
+    let order = candidate_order(ranked, ups.len());
+    let path = format!("/composer/dists/{name}/{segment}/{token}.{ext}");
+    let mut found = Vec::new();
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for index in order {
+        let up = &ups[index];
+        match candidate_listing(state, name, segment, token, ext, up).await {
+            Ok(Some((listed, key))) => found.push((listed, up.url().to_string(), key)),
+            Ok(None) => miss.answered(),
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return Err(UpstreamMiss::of(&e).response(REGISTRY, &path));
+                }
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
+        }
+    }
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    tracing::info!(
+        registry = REGISTRY,
+        package = name,
+        version = segment,
+        "archive not listed by the upstream's metadata, not asked for"
+    );
+    if failed {
+        return Err(miss.for_listing().response(REGISTRY, &path));
+    }
+    Err(StatusCode::NOT_FOUND.into_response())
+}
+
 /// Where the release date a cached archive was served under is kept: beside the first-seen
 /// ledgers, under the internal prefix no listing, retention or GC walk of `composer/` reaches
 /// (a key beside the archive would be counted as one).
@@ -1999,24 +2323,27 @@ async fn download_dist(
     // metadata NORA holds; nothing of it is asked of an upstream.
     let found = if internal {
         match cached_listing(&state, &name, &segment, token, ext).await {
-            Ok(found) => Ok(found),
+            Ok(found) => Ok(vec![found]),
             // Not cached: the documents to fetch again are not fetched for an internal name.
             Err(_refetch) => Err(internal_refused(&state, &name)),
         }
     } else {
-        listed_dist(&state, &name, &segment, token, ext).await
+        listed_dists(&state, &name, &segment, token, ext).await
     };
-    let (listed, origin, metadata_key) = match found {
+    let candidates: Vec<(Listed, String, String)> = match found {
         Ok(found) => found,
         // Not listed any more (a branch moved on since a lock file named it), or the metadata
         // cannot be read now: an archive NORA holds is still served from the cache.
         Err(response) if !internal => {
             match held_archive(&state, &name, &segment, token, ext).await {
-                Some((listed, metadata_key)) => (listed, String::new(), metadata_key),
+                Some((listed, metadata_key)) => vec![(listed, String::new(), metadata_key)],
                 None => return response,
             }
         }
         Err(response) => return response,
+    };
+    let Some((mut listed, _origin, metadata_key)) = candidates.first().cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     let key = proxied_dist_key(&name, &segment, token, ext);
     // Without trusted dates a release is as old as NORA's first sight of it in a listing: the
@@ -2154,36 +2481,62 @@ async fn download_dist(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let Some(up) = state
-        .config
-        .composer
-        .upstreams()
-        .into_iter()
-        .find(|up| same_upstream(up.url(), &origin))
-    else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let data = match fetch_dist(&state, &up, &listed.url).await {
-        Ok(data) => data,
-        Err(e) => {
-            tracing::warn!(registry = REGISTRY, package = name, version = listed.version, error = ?e, "archive download failed");
-            return UpstreamMiss::of(&e).response(REGISTRY, &key);
+    let highest = state.config.upstream_selection_of(RegistryType::Composer)
+        == UpstreamSelection::HighestVersion;
+    let mut miss = UpstreamMiss::default();
+    let mut failed_fetch = false;
+    let mut fetched: Option<(Vec<u8>, ComposerProxyEntry)> = None;
+    for (candidate, candidate_origin, _) in &candidates {
+        if candidate.url.is_empty() {
+            miss.answered();
+            continue;
         }
-    };
-    if let Some(expected) = &listed.shasum {
-        let computed = hex::encode(sha1::Sha1::digest(&data));
-        if &computed != expected {
-            tracing::error!(
-                registry = REGISTRY,
-                package = name,
-                version = listed.version,
-                expected,
-                computed,
-                "archive does not match the sha1 its metadata lists"
-            );
-            return StatusCode::BAD_GATEWAY.into_response();
+        let Some(up) = state
+            .config
+            .composer
+            .upstreams()
+            .into_iter()
+            .find(|up| same_upstream(up.url(), candidate_origin))
+        else {
+            miss.answered();
+            continue;
+        };
+        match fetch_dist(&state, &up, &candidate.url).await {
+            Ok(data) => {
+                if let Some(expected) = &candidate.shasum {
+                    let computed = hex::encode(sha1::Sha1::digest(&data));
+                    if &computed != expected {
+                        tracing::error!(
+                            registry = REGISTRY,
+                            package = name,
+                            version = candidate.version,
+                            expected,
+                            computed,
+                            "archive does not match the sha1 its metadata lists"
+                        );
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                }
+                listed = candidate.clone();
+                fetched = Some((data, up));
+                break;
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response(REGISTRY, &key);
+                }
+                tracing::warn!(registry = REGISTRY, package = name, version = candidate.version, error = ?e, "archive download failed");
+                failed_fetch = true;
+                miss.record(&e);
+            }
         }
     }
+    let Some((data, up)) = fetched else {
+        if failed_fetch {
+            return miss.for_listing().response(REGISTRY, &key);
+        }
+        return miss.response(REGISTRY, &key);
+    };
     if let Some(response) = crate::curation::verify_integrity(
         &state.curation().curation_engine,
         crate::curation::RegistryType::Composer,
@@ -2198,6 +2551,11 @@ async fn download_dist(
     if let Err(e) = state.storage.put(&key, &data).await {
         tracing::warn!(registry = REGISTRY, key, error = %e, "failed to cache archive");
     } else {
+        if highest {
+            if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
+                tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record archive provenance");
+            }
+        }
         if let Err(e) = state
             .storage
             .put(&format!("{key}.sha256"), hash.as_bytes())

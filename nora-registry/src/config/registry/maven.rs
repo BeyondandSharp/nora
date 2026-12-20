@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -11,6 +12,8 @@ pub struct MavenConfig {
     pub enabled: bool,
     #[serde(default = "default_maven_proxies")]
     pub proxies: Vec<MavenProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// Verify client-uploaded checksums against server-computed values
@@ -83,6 +86,7 @@ impl Default for MavenConfig {
         Self {
             enabled: true,
             proxies: default_maven_proxies(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             checksum_verify: true,
             immutable_releases: true,
@@ -93,6 +97,15 @@ impl Default for MavenConfig {
 }
 
 impl MavenConfig {
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        let refs: Vec<(&str, Option<&str>)> = self
+            .proxies
+            .iter()
+            .map(|proxy| (proxy.url(), proxy.auth()))
+            .collect();
+        upstream_list_problems("maven.proxies", &refs, false)
+    }
+
     pub(in crate::config) fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("NORA_MAVEN_ENABLED") {
             self.enabled = val.to_lowercase() == "true" || val == "1";
@@ -114,6 +127,10 @@ impl MavenConfig {
                 })
                 .collect();
         }
+        apply_upstream_selection_env(
+            &mut self.upstream_selection,
+            "NORA_MAVEN_UPSTREAM_SELECTION",
+        );
         if let Ok(val) = env::var("NORA_MAVEN_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_MAVEN_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

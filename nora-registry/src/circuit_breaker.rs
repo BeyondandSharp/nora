@@ -53,49 +53,39 @@ pub(crate) fn initial_gauge_keys(config: &crate::config::Config) -> Vec<String> 
     let mut keys = Vec::new();
     for rt in RegistryType::all() {
         match rt {
-            RegistryType::Docker => keys.extend(
+            RegistryType::Docker
+            | RegistryType::PyPI
+            | RegistryType::Npm
+            | RegistryType::Maven
+            | RegistryType::Composer => keys.extend(
                 config
-                    .docker
-                    .upstreams
-                    .iter()
-                    .map(|up| upstream_key(rt.as_str(), &up.url)),
-            ),
-            RegistryType::PyPI => keys.extend(
-                config
-                    .pypi
-                    .upstreams()
-                    .iter()
-                    .map(|up| upstream_key(rt.as_str(), up.url())),
-            ),
-            RegistryType::Npm => keys.extend(
-                config
-                    .npm
-                    .upstream_urls()
+                    .upstream_urls_of(*rt)
                     .into_iter()
-                    .map(|url| upstream_key(rt.as_str(), url)),
-            ),
-            RegistryType::Maven => keys.extend(
-                config
-                    .maven
-                    .proxies
-                    .iter()
-                    .map(|proxy| upstream_key(rt.as_str(), proxy.url())),
-            ),
-            RegistryType::Composer => keys.extend(
-                config
-                    .composer
-                    .upstreams()
-                    .iter()
-                    .map(|up| upstream_key(rt.as_str(), up.url())),
+                    .map(|url| upstream_key(rt.as_str(), &url)),
             ),
             // The package source under the format's key, search and autocomplete under the
             // keys of their own hosts.
-            RegistryType::Nuget => keys.extend([
-                rt.as_str().to_string(),
-                upstream_key(rt.as_str(), &config.nuget.search_service),
-                upstream_key(rt.as_str(), &config.nuget.autocomplete),
-            ]),
-            _ => keys.push(rt.as_str().to_string()),
+            RegistryType::Nuget => {
+                keys.push(rt.as_str().to_string());
+                keys.extend(
+                    config
+                        .upstream_urls_of(*rt)
+                        .into_iter()
+                        .map(|url| upstream_key(rt.as_str(), &url)),
+                );
+                keys.push(upstream_key(rt.as_str(), &config.nuget.search_service));
+                keys.push(upstream_key(rt.as_str(), &config.nuget.autocomplete));
+            }
+            // Every other format: its format key and one key per configured upstream.
+            _ => {
+                keys.push(rt.as_str().to_string());
+                keys.extend(
+                    config
+                        .upstream_urls_of(*rt)
+                        .into_iter()
+                        .map(|url| upstream_key(rt.as_str(), &url)),
+                );
+            }
         }
     }
     keys

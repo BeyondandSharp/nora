@@ -1,11 +1,20 @@
+use crate::circuit_breaker::BreakerScope;
+use crate::config::registry::RepoProxyEntry;
+use crate::config::UpstreamAuth;
 use crate::registry::{head_response, ServedMetadata};
+use crate::registry_type::RegistryType;
 use crate::storage::{Storage, StorageError};
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{rank_upstreams, ProbeOutcome};
+use crate::AppState;
 use axum::body::Bytes;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sha2::Digest;
+use std::future::Future;
+use std::time::Duration;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Sha256Hex(String);
 
 impl Sha256Hex {
@@ -52,6 +61,7 @@ pub(crate) async fn keep(
     index: &impl KeptIndex,
     served: ServedMetadata,
     content_type: &'static str,
+    origin: Option<&str>,
 ) -> Response {
     let digest = Sha256Hex::of(served.bytes());
     let key = index.key(&digest);
@@ -61,6 +71,11 @@ pub(crate) async fn keep(
         Ok(body) if Sha256Hex::of(&body) == digest => Ok(()),
         _ => storage.put(&key, served.bytes()).await,
     };
+    if kept.is_ok() {
+        if let Some(origin) = origin {
+            record_origin_if_changed(storage, &key, origin).await;
+        }
+    }
     let mut response = served.response(content_type);
     match kept {
         Ok(()) => {
@@ -124,4 +139,285 @@ pub(crate) fn immutable_response(content_type: &'static str, body: Bytes) -> Res
         body,
     )
         .into_response()
+}
+
+// ============================================================================
+// Multi-upstream repo proxying (highest_version path)
+// ============================================================================
+
+/// One upstream of a proxied rpm/deb repository, owned for the ranked path.
+#[derive(Debug, Clone)]
+pub(crate) struct RepoUpstream {
+    pub(crate) url: String,
+    pub(crate) auth: Option<String>,
+}
+
+/// Every upstream of `entry`, in configured order.
+pub(crate) fn repo_upstreams(entry: &RepoProxyEntry) -> Vec<RepoUpstream> {
+    entry
+        .entries()
+        .into_iter()
+        .map(|upstream| RepoUpstream {
+            url: upstream.url().to_string(),
+            auth: upstream.auth().map(str::to_string),
+        })
+        .collect()
+}
+
+/// The ranking lifetimes of a repo format's `metadata_ttl`: a non-positive TTL rejects every
+/// ranking (no cache), and the negative window is capped at 30 seconds.
+pub(crate) fn rank_ttls(metadata_ttl: i64) -> (Duration, Duration) {
+    let ttl = if metadata_ttl > 0 {
+        Duration::from_secs(metadata_ttl as u64)
+    } else {
+        Duration::ZERO
+    };
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+/// Rank `upstreams` for `coordinate`. A guard refusal is final (502); an empty ranking (every
+/// candidate missing or failed its probe) falls back to the configured order so the request
+/// itself can report the upstream answers or serve a stale copy.
+pub(crate) async fn rank_repo_upstreams<F, Fut>(
+    state: &AppState,
+    rt: RegistryType,
+    coordinate: &str,
+    upstreams: &[RepoUpstream],
+    ttl: Duration,
+    negative_ttl: Duration,
+    probe: F,
+) -> Result<Vec<usize>, Response>
+where
+    F: Fn(usize, String) -> Fut,
+    Fut: Future<Output = Result<ProbeOutcome, UpstreamError>>,
+{
+    let urls: Vec<&str> = upstreams.iter().map(|u| u.url.as_str()).collect();
+    match rank_upstreams(state, rt, coordinate, &urls, ttl, negative_ttl, probe).await {
+        Ok(ranked) if ranked.is_empty() => Ok((0..upstreams.len()).collect()),
+        Ok(ranked) => Ok(ranked),
+        Err(_) => Err(crate::upstream_client::refused_response()),
+    }
+}
+
+/// Put the upstream named by a recorded origin identity first, keeping the rest of the ranking.
+pub(crate) fn prefer_recorded_origin(
+    order: &mut Vec<usize>,
+    upstreams: &[RepoUpstream],
+    rt: RegistryType,
+    recorded: Option<&str>,
+) {
+    let Some(recorded) = recorded else {
+        return;
+    };
+    if let Some(index) = upstreams
+        .iter()
+        .position(|u| crate::registry::origin_identity(rt, &u.url) == recorded)
+    {
+        order.retain(|&candidate| candidate != index);
+        order.insert(0, index);
+    }
+}
+
+/// Why a ranked fetch produced no body.
+pub(crate) enum RankedFetchFailure {
+    /// The egress guard refused a destination: final for the request, no fallback.
+    Refused,
+    /// The upstream answered with bytes that do not match the digest the index lists.
+    DigestMismatch,
+    /// Every candidate was asked; the aggregated miss says how to answer.
+    Miss(crate::registry::UpstreamMiss),
+}
+
+/// Fetch `path` from `upstreams` in `order`, each candidate reporting to its own breaker and
+/// 429 window. Returns the winning index and bytes, or why none was served.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_ranked_bytes(
+    state: &AppState,
+    rt: RegistryType,
+    upstreams: &[RepoUpstream],
+    order: &[usize],
+    path: &str,
+    expected: Option<&Sha256Hex>,
+    on_429_retryable: bool,
+    timeout_secs: u64,
+) -> Result<(Bytes, usize), RankedFetchFailure> {
+    let mut miss = crate::registry::UpstreamMiss::default();
+    let on_429 = if on_429_retryable {
+        crate::registry::On429::RateLimited
+    } else {
+        crate::registry::On429::NotFound
+    };
+    for &index in order {
+        let Some(upstream) = upstreams.get(index) else {
+            continue;
+        };
+        let url = format!("{}/{}", upstream.url.trim_end_matches('/'), path);
+        let scope = BreakerScope::upstream(rt, &upstream.url);
+        let result = crate::registry::proxy_fetch_on_429(
+            &state.http_client,
+            &url,
+            Duration::from_secs(timeout_secs),
+            upstream.auth.as_deref().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            scope,
+            on_429,
+        )
+        .await;
+        match result {
+            Ok(data) => {
+                let data = Bytes::from(data);
+                if expected.is_some_and(|sha256| Sha256Hex::of(&data) != *sha256) {
+                    tracing::debug!(registry = rt.as_str(), url = %url, "upstream bytes do not match the expected sha256");
+                    return Err(RankedFetchFailure::DigestMismatch);
+                }
+                return Ok((data, index));
+            }
+            Err(crate::registry::ProxyError::Refused) => return Err(RankedFetchFailure::Refused),
+            Err(error) => miss.record(&error),
+        }
+    }
+    Err(RankedFetchFailure::Miss(miss))
+}
+
+/// Store a freshly fetched object and record the upstream that supplied it. Best effort: a
+/// storage failure leaves the served answer intact, as the existing cache writes do.
+pub(crate) async fn cache_served(
+    state: &AppState,
+    registry: &'static str,
+    key: &str,
+    data: &Bytes,
+    origin: Option<&str>,
+    immutable: bool,
+) {
+    if crate::storage::answer::unanswered_in_this_request() {
+        return;
+    }
+    if immutable && state.storage.stat(key).await.is_some() {
+        return;
+    }
+    match state.storage.put(key, data).await {
+        Ok(()) => {
+            if let Some(origin) = origin {
+                record_origin_if_changed(&state.storage, key, origin).await;
+            }
+            state.repo_index.invalidate(registry);
+        }
+        Err(e) => {
+            tracing::warn!(registry, key, error = %e, "failed to store upstream file");
+        }
+    }
+}
+
+/// Record the origin sidecar for `key`, rewriting it only when it does not already name the
+/// bytes stored now as coming from `origin`.
+pub(crate) async fn record_origin_if_changed(storage: &Storage, key: &str, origin: &str) {
+    let registry = key.split('/').next().and_then(RegistryType::from_str_opt);
+    let expected = match registry {
+        Some(registry) => crate::registry::origin_identity(registry, origin),
+        None => origin.to_string(),
+    };
+    if crate::registry::recorded_origin(storage, key)
+        .await
+        .as_deref()
+        == Some(expected.as_str())
+    {
+        return;
+    }
+    if let Err(e) = crate::registry::record_origin(storage, key, origin).await {
+        tracing::debug!(key = %key, error = %e, "failed to record cache provenance");
+    }
+}
+
+/// Record a cached or freshly fetched repo file in the same metrics, activity and audit streams
+/// the single-upstream `RepoProxyFile` writes.
+pub(crate) fn record_repo_pull(
+    state: &AppState,
+    registry: &'static str,
+    rt: RegistryType,
+    display: &str,
+    cache_hit: bool,
+) {
+    use crate::activity_log::{ActionType, ActivityEntry};
+    let (action, source, audit) = if cache_hit {
+        state.metrics.record_cache_hit(registry);
+        (ActionType::CacheHit, "CACHE", "cache_hit")
+    } else {
+        state.metrics.record_cache_miss(registry);
+        (ActionType::ProxyFetch, "PROXY", "proxy_fetch")
+    };
+    state.metrics.record_download(registry);
+    state
+        .activity
+        .push(ActivityEntry::new(action, display.to_string(), rt, source));
+    state.audit.log(crate::audit::AuditEntry::new(
+        audit, "proxy", "", registry, "",
+    ));
+}
+
+/// The index cache key an origin sidecar names, when the object is a served repo index.
+pub(crate) struct ServedIndex {
+    pub(crate) key: String,
+    /// The upstream identity recorded for it (`"<registry>:<normalized url>"`).
+    pub(crate) origin: String,
+}
+
+/// The most recently recorded served index of `repo`: its cache key and recorded upstream.
+pub(crate) async fn latest_served_index(
+    storage: &Storage,
+    registry: RegistryType,
+    repo: &str,
+) -> Option<ServedIndex> {
+    let prefix = format!(
+        "{}{}/{}/",
+        crate::registry::ORIGINS_PREFIX,
+        registry.as_str(),
+        repo
+    );
+    let mut keys = storage.list_internal(&prefix).await.ok()?;
+    keys.sort_unstable();
+    let mut best: Option<(u64, String, String)> = None;
+    for sidecar_key in keys {
+        let Some(object_key) = sidecar_key.strip_prefix(crate::registry::ORIGINS_PREFIX) else {
+            continue;
+        };
+        if !is_repo_index_key(registry, repo, object_key) {
+            continue;
+        }
+        let Some(origin) = crate::registry::recorded_origin(storage, object_key).await else {
+            continue;
+        };
+        let modified = storage
+            .stat(&sidecar_key)
+            .await
+            .map(|meta| meta.modified)
+            .unwrap_or(0);
+        if best
+            .as_ref()
+            .is_none_or(|(best_modified, _, _)| modified >= *best_modified)
+        {
+            best = Some((modified, origin, object_key.to_string()));
+        }
+    }
+    best.map(|(_, origin, key)| ServedIndex { key, origin })
+}
+
+fn is_repo_index_key(registry: RegistryType, repo: &str, key: &str) -> bool {
+    let repo_prefix = format!("{}/{repo}/", registry.as_str());
+    let Some(rest) = key.strip_prefix(&repo_prefix) else {
+        return false;
+    };
+    match registry {
+        RegistryType::Rpm => {
+            rest.starts_with("repodata/") || rest.starts_with(".nora-meta/repomd/")
+        }
+        RegistryType::Deb => {
+            rest.starts_with(".nora-meta/inrelease/")
+                || matches!(rest, "InRelease" | "Release" | "Packages" | "Packages.gz")
+                || ["/InRelease", "/Release", "/Packages", "/Packages.gz"]
+                    .iter()
+                    .any(|suffix| rest.ends_with(suffix))
+                || rest.contains("/by-hash/")
+        }
+        _ => false,
+    }
 }

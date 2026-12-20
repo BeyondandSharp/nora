@@ -31,9 +31,12 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
 use crate::curation::RequestVersion;
-use crate::registry::{circuit_open_response, nora_base_url, ProxyError, TempFileGuard};
+use crate::registry::{
+    circuit_open_response, nora_base_url, record_origin, ProxyError, TempFileGuard,
+};
 use crate::registry_type::RegistryType;
 use crate::storage::Storage;
+use crate::upstream_select::{rank_upstreams, ProbeOutcome, UpstreamSelection};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::body::Bytes;
@@ -49,6 +52,7 @@ use futures::StreamExt;
 use nora_registry::verified::{stream_body, verify_while_streaming};
 use serde_json::Value;
 use sha2::Digest as _;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -114,28 +118,47 @@ const CANONICAL_MAX: usize = 4096;
 const CANONICAL_UNKNOWN: &str =
     "NORA could not learn this repository's canonical id from the Hugging Face upstream, which curation needs.";
 
-/// Canonical ids the Hub named, per id as the client spelled it (lower case), with when they
-/// were learned. Held by the application state, one per instance and so one upstream.
+/// Canonical ids the Hub named, per upstream and id as the client spelled it (lower case), with
+/// when they were learned. Held by the application state.
 #[derive(Default)]
-pub struct CanonicalIds(
-    tokio::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
-);
+pub struct CanonicalIds(tokio::sync::Mutex<HashMap<String, (String, std::time::Instant)>>);
 
 impl CanonicalIds {
+    fn key(upstream: &str, asked: &str) -> String {
+        if upstream.is_empty() {
+            asked.to_string()
+        } else {
+            format!("{upstream}\n{asked}")
+        }
+    }
+
     /// The canonical id learned for `asked`, while it is fresh.
-    async fn get(&self, asked: &str) -> Option<String> {
+    async fn get_for(&self, upstream: &str, asked: &str) -> Option<String> {
+        let key = Self::key(upstream, asked);
         let ids = self.0.lock().await;
-        ids.get(asked)
+        ids.get(&key)
             .filter(|(_, learned)| learned.elapsed() < CANONICAL_TTL)
             .map(|(id, _)| id.clone())
     }
 
-    async fn remember(&self, asked: String, id: String) {
+    async fn remember_for(&self, upstream: &str, asked: String, id: String) {
+        let key = Self::key(upstream, &asked);
         let mut ids = self.0.lock().await;
         if ids.len() >= CANONICAL_MAX {
             ids.clear();
         }
-        ids.insert(asked, (id, std::time::Instant::now()));
+        ids.insert(key, (id, std::time::Instant::now()));
+    }
+
+    /// The scoped accessors without an upstream name, for the cache's own unit tests.
+    #[cfg(test)]
+    async fn get(&self, asked: &str) -> Option<String> {
+        self.get_for("", asked).await
+    }
+
+    #[cfg(test)]
+    async fn remember(&self, asked: String, id: String) {
+        self.remember_for("", asked, id).await;
     }
 }
 
@@ -150,15 +173,17 @@ pub fn routes() -> Router<AppState> {
 
 /// `GET /hf/api/models/{...}`: forwarded as the client encoded it, answered without Xet.
 async fn models_api(State(state): State<AppState>, uri: Uri) -> Response {
-    let Some(upstream) = upstream_base(&state) else {
+    let upstreams = hf_upstreams(&state);
+    if upstreams.is_empty() {
         return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
-    };
+    }
     let rest = uri
         .path()
         .strip_prefix("/hf/api/models/")
         .unwrap_or_default();
-    let url = match models_api_upstream(upstream, rest, uri.query()) {
-        Ok(url) => url,
+    // Validate the path before any upstream is asked.
+    match models_api_upstream(&upstreams[0], rest, uri.query()) {
+        Ok(_) => {}
         Err(Refusal::XetRoute) => {
             // NORA never advertises Xet, so a token request means Xet metadata reached the
             // client some other way (a cached listing from the Hub itself, or a leak).
@@ -170,42 +195,72 @@ async fn models_api(State(state): State<AppState>, uri: Uri) -> Response {
             return error_response(StatusCode::NOT_FOUND, XET_NOT_SERVED);
         }
         Err(Refusal::BadPath) => return error_response(StatusCode::BAD_REQUEST, BAD_PATH),
+    }
+    let probe_repo = models_probe_repo(rest);
+    let coordinate = hf_coordinate(&probe_repo);
+    let ranked = match rank_hf_upstreams(&state, &coordinate, &probe_repo, &upstreams).await {
+        Ok(ranked) => ranked,
+        Err(_) => return error_response(StatusCode::BAD_GATEWAY, UPSTREAM_FAILED),
     };
-    // The same walk as a file's: redirects followed inside (a legacy id's relative 307), and a
-    // Hub refusal handed on with its status, code and rate-limit headers.
     let timeout = Duration::from_secs(state.config.hf.proxy_timeout);
-    match fetch_file(&state, &Method::GET, &url, None, |_| None, None).await {
-        FileFetch::File {
-            body: Some(response),
-            ..
-        } => {
-            let headers = response.headers().clone();
-            // CANCEL-SAFETY: a timed-out read drops its own response and nothing else.
-            match tokio::time::timeout(timeout, response.bytes()).await {
-                Ok(Ok(body)) => metadata_response(upstream, &nora_hf_base(&state), &headers, &body),
-                Ok(Err(_)) | Err(_) => {
-                    tracing::warn!(registry = "hf", "metadata body did not arrive");
-                    error_response(StatusCode::BAD_GATEWAY, UPSTREAM_FAILED)
+    let mut miss = HfMiss::default();
+    for index in ranked {
+        let Some(upstream) = upstreams.get(index) else {
+            continue;
+        };
+        let url = match models_api_upstream(upstream, rest, uri.query()) {
+            Ok(url) => url,
+            Err(_) => continue,
+        };
+        // The same walk as a file's: redirects followed inside (a legacy id's relative 307), and
+        // a Hub refusal handed on with its status, code and rate-limit headers.
+        match fetch_file(&state, &Method::GET, upstream, &url, None, |_| None, None).await {
+            FileFetch::File {
+                body: Some(response),
+                ..
+            } => {
+                let headers = response.headers().clone();
+                // CANCEL-SAFETY: a timed-out read drops its own response and nothing else.
+                match tokio::time::timeout(timeout, response.bytes()).await {
+                    Ok(Ok(body)) => {
+                        return metadata_response(upstream, &nora_hf_base(&state), &headers, &body)
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        tracing::warn!(registry = "hf", "metadata body did not arrive");
+                        miss.failed = true;
+                    }
                 }
             }
-        }
-        FileFetch::UpstreamRefused {
-            status,
-            code,
-            message,
-            limits,
-        } => upstream_refusal(status, code, message, limits),
-        FileFetch::CircuitOpen(registry) => circuit_open_response(&registry),
-        FileFetch::Refused(response) => response,
-        FileFetch::Failed(why) => {
-            tracing::warn!(registry = "hf", why, "metadata request failed upstream");
-            error_response(StatusCode::BAD_GATEWAY, UPSTREAM_FAILED)
-        }
-        // A GET answers with a body, and metadata is never looked up in the cache.
-        FileFetch::File { body: None, .. } | FileFetch::Cached { .. } => {
-            error_response(StatusCode::BAD_GATEWAY, UPSTREAM_FAILED)
+            FileFetch::UpstreamRefused {
+                status,
+                code,
+                message,
+                limits,
+            } => miss.refusals.push(HfRefusal {
+                status,
+                code,
+                message,
+                limits,
+            }),
+            FileFetch::CircuitOpen(registry) => {
+                miss.circuit_open.get_or_insert(registry);
+            }
+            FileFetch::Refused(response) => return response,
+            FileFetch::Failed(why) if why == REFUSED => {
+                tracing::warn!(registry = "hf", why, "metadata request failed upstream");
+                return error_response(StatusCode::BAD_GATEWAY, UPSTREAM_FAILED);
+            }
+            FileFetch::Failed(why) => {
+                tracing::warn!(registry = "hf", why, "metadata request failed upstream");
+                miss.failed = true;
+            }
+            // A GET answers with a body, and metadata is never looked up in the cache.
+            FileFetch::File { body: None, .. } | FileFetch::Cached { .. } => {
+                miss.failed = true;
+            }
         }
     }
+    hf_miss_response(&miss, UPSTREAM_FAILED)
 }
 
 /// Redirects one file request may take: the resolve answer, the resolve cache or the CDN,
@@ -241,9 +296,10 @@ async fn files(
             return error_response(StatusCode::NOT_FOUND, NOT_A_FILE_PATH)
         }
     };
-    let Some(upstream) = upstream_base(&state) else {
+    let upstreams = hf_upstreams(&state);
+    if upstreams.is_empty() {
         return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
-    };
+    }
     let repo = percent_encoding::percent_decode_str(file.repo)
         .decode_utf8_lossy()
         .into_owned();
@@ -259,8 +315,17 @@ async fn files(
         let engine = &state.curation().curation_engine;
         (engine.reads_names(), engine.can_refuse_names())
     };
+    let coordinate = hf_coordinate(&repo);
+    let ranked = match rank_hf_upstreams(&state, &coordinate, file.repo, &upstreams).await {
+        Ok(ranked) => ranked,
+        Err(_) => return error_response(StatusCode::BAD_GATEWAY, FILE_UPSTREAM_FAILED),
+    };
+    let ordered_bases: Vec<&String> = ranked
+        .iter()
+        .filter_map(|index| upstreams.get(*index))
+        .collect();
     if reads_names {
-        match canonical_id(&state, upstream, file.repo).await {
+        match canonical_id_ordered(&state, &ordered_bases, file.repo).await {
             Canonical::Id(id) => {
                 if !id.eq_ignore_ascii_case(&repo) {
                     if let Some(refused) =
@@ -287,10 +352,6 @@ async fn files(
             }
         }
     }
-    let url = format!(
-        "{upstream}/{}/resolve/{}/{}",
-        file.repo, file.revision, file.file
-    );
     let range = headers.get(header::RANGE).cloned();
     let curation = FileCuration {
         state: &state,
@@ -301,84 +362,113 @@ async fn files(
     // decide one twice (each decision is counted, and audit logs each).
     let mut admitted = Vec::new();
     let cache_repo = (method == Method::GET).then_some(repo.as_str());
-    let mut fetched = fetch_file(
-        &state,
-        &method,
-        &url,
-        range.clone(),
-        |commit| curation.check(commit, &mut admitted),
-        cache_repo,
-    )
-    .await;
-    if let Some(refused) = curation.admit(&fetched, &mut admitted) {
-        return refused;
-    }
-    if let FileFetch::Cached { meta, key, size } = &fetched {
-        if let Some(response) = cached_response(&state, &headers, meta, key, *size).await {
-            state.metrics.record_download("hf");
-            state.metrics.record_cache_hit("hf");
-            state.activity.push(ActivityEntry::new(
-                ActionType::CacheHit,
-                format!("{repo}/{}", file.file),
-                RegistryType::HuggingFace,
-                "CACHE",
-            ));
-            return response;
-        }
-        // The stored copy cannot be read: fetch the file again, as on a miss; its fill
-        // replaces the copy.
-        fetched = fetch_file(
+    let record_provenance = state
+        .config
+        .upstream_selection_of(RegistryType::HuggingFace)
+        == UpstreamSelection::HighestVersion;
+    let stall = Duration::from_secs(state.config.hf.proxy_timeout);
+    let mut miss = HfMiss::default();
+    for upstream in &ordered_bases {
+        let url = format!(
+            "{upstream}/{}/resolve/{}/{}",
+            file.repo, file.revision, file.file
+        );
+        let mut fetched = fetch_file(
             &state,
             &method,
+            upstream,
             &url,
             range.clone(),
             |commit| curation.check(commit, &mut admitted),
-            None,
+            cache_repo,
         )
         .await;
-        if let Some(refused) = curation.admit(&fetched, &mut admitted) {
-            return refused;
-        }
-    }
-    let stall = Duration::from_secs(state.config.hf.proxy_timeout);
-    match fetched {
-        FileFetch::File { status, meta, body } => {
-            let mut fill = None;
-            if method == Method::GET && status.is_success() {
+        if let FileFetch::Cached { meta, key, size } = &fetched {
+            if let Some(refused) = curation.admit(&fetched, &mut admitted) {
+                return refused;
+            }
+            if let Some(response) = cached_response(&state, &headers, meta, key, *size).await {
                 state.metrics.record_download("hf");
-                state.metrics.record_cache_miss("hf");
+                state.metrics.record_cache_hit("hf");
                 state.activity.push(ActivityEntry::new(
-                    ActionType::ProxyFetch,
+                    ActionType::CacheHit,
                     format!("{repo}/{}", file.file),
                     RegistryType::HuggingFace,
-                    "PROXY",
+                    "CACHE",
                 ));
-                state
-                    .audit
-                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "hf", ""));
-                // A range is part of a file: passed through, never stored.
-                if status == StatusCode::OK && range.is_none() {
-                    fill = plan_fill(&state, &repo, &meta, body.as_ref()).await;
-                }
+                return response;
             }
-            file_response(status, &meta, body, stall, fill)
+            // The stored copy cannot be read: fetch the file again, as on a miss; its fill
+            // replaces the copy.
+            fetched = fetch_file(
+                &state,
+                &method,
+                upstream,
+                &url,
+                range.clone(),
+                |commit| curation.check(commit, &mut admitted),
+                None,
+            )
+            .await;
         }
-        FileFetch::Refused(response) => response,
-        FileFetch::UpstreamRefused {
-            status,
-            code,
-            message,
-            limits,
-        } => upstream_refusal(status, code, message, limits),
-        FileFetch::CircuitOpen(registry) => circuit_open_response(&registry),
-        FileFetch::Failed(why) => {
-            tracing::warn!(registry = "hf", why, "file request failed upstream");
-            error_response(StatusCode::BAD_GATEWAY, FILE_UPSTREAM_FAILED)
+        if matches!(fetched, FileFetch::File { .. } | FileFetch::Cached { .. }) {
+            if let Some(refused) = curation.admit(&fetched, &mut admitted) {
+                return refused;
+            }
         }
-        // A fetch without a cache lookup never answers from the cache; reaching this means
-        // the stored copy went unreadable twice in one request.
-        FileFetch::Cached { .. } => error_response(StatusCode::BAD_GATEWAY, FILE_UPSTREAM_FAILED),
+        match fetched {
+            FileFetch::File { status, meta, body } => {
+                let mut fill = None;
+                if method == Method::GET && status.is_success() {
+                    state.metrics.record_download("hf");
+                    state.metrics.record_cache_miss("hf");
+                    state.activity.push(ActivityEntry::new(
+                        ActionType::ProxyFetch,
+                        format!("{repo}/{}", file.file),
+                        RegistryType::HuggingFace,
+                        "PROXY",
+                    ));
+                    state
+                        .audit
+                        .log(AuditEntry::new("proxy_fetch", "proxy", "", "hf", ""));
+                    // A range is part of a file: passed through, never stored.
+                    if status == StatusCode::OK && range.is_none() {
+                        let origin = record_provenance.then_some(upstream.as_str());
+                        fill = plan_fill_with_origin(&state, &repo, &meta, body.as_ref(), origin)
+                            .await;
+                    }
+                }
+                return file_response(status, &meta, body, stall, fill);
+            }
+            FileFetch::Refused(response) => return response,
+            FileFetch::UpstreamRefused {
+                status,
+                code,
+                message,
+                limits,
+            } => miss.refusals.push(HfRefusal {
+                status,
+                code,
+                message,
+                limits,
+            }),
+            FileFetch::CircuitOpen(registry) => {
+                miss.circuit_open.get_or_insert(registry);
+            }
+            FileFetch::Failed(why) if why == REFUSED => {
+                tracing::warn!(registry = "hf", why, "file request failed upstream");
+                return error_response(StatusCode::BAD_GATEWAY, FILE_UPSTREAM_FAILED);
+            }
+            FileFetch::Failed(why) => {
+                tracing::warn!(registry = "hf", why, "file request failed upstream");
+                miss.failed = true;
+            }
+            // A fetch without a cache lookup never answers from the cache; reaching this means
+            // the stored copy went unreadable twice in one request.
+            FileFetch::Cached { .. } => miss.failed = true,
+        }
     }
+    hf_miss_response(&miss, FILE_UPSTREAM_FAILED)
 }
 
 /// A Hub refusal handed on: its status, its error code, its message (or ours, by its status),
@@ -572,10 +662,10 @@ fn time_walk(started: std::time::Instant, ended: Result<bool, &str>) {
 /// [`CANONICAL_TTL`].
 async fn canonical_id(state: &AppState, upstream: &str, encoded: &str) -> Canonical {
     let remembered = encoded.to_ascii_lowercase();
-    if let Some(id) = state.hf_canonical_ids.get(&remembered).await {
+    if let Some(id) = state.hf_canonical_ids.get_for(upstream, &remembered).await {
         return Canonical::Id(id);
     }
-    let scope = BreakerScope::from(RegistryType::HuggingFace);
+    let scope = BreakerScope::upstream(RegistryType::HuggingFace, upstream);
     let key = scope.key();
     let probe = match state.circuit_breaker.check(&key) {
         Ok(probe) => probe,
@@ -675,10 +765,24 @@ async fn canonical_id(state: &AppState, upstream: &str, encoded: &str) -> Canoni
     if let Ok(Canonical::Id(id)) = &outcome {
         state
             .hf_canonical_ids
-            .remember(remembered, id.clone())
+            .remember_for(upstream, remembered, id.clone())
             .await;
     }
     outcome.unwrap_or_else(Canonical::Failed)
+}
+
+/// The canonical id from the first ranked upstream that can name it: an upstream missing the
+/// repository (4xx) or unavailable is skipped, a guard refusal stops the search.
+async fn canonical_id_ordered(state: &AppState, upstreams: &[&String], encoded: &str) -> Canonical {
+    let mut last = Canonical::Failed("no Hugging Face upstream");
+    for upstream in upstreams {
+        match canonical_id(state, upstream.as_str(), encoded).await {
+            Canonical::Id(id) => return Canonical::Id(id),
+            Canonical::Failed(why) if why == REFUSED => return Canonical::Failed(why),
+            other => last = other,
+        }
+    }
+    last
 }
 
 /// What the Hub said about a file across the hops of one request.
@@ -802,6 +906,7 @@ fn origin(url: &reqwest::Url) -> (String, Option<String>, Option<u16>) {
 async fn fetch_file<F>(
     state: &AppState,
     method: &Method,
+    upstream_base: &str,
     url: &str,
     range: Option<HeaderValue>,
     mut check_commit: F,
@@ -810,7 +915,7 @@ async fn fetch_file<F>(
 where
     F: FnMut(Option<&str>) -> Option<Response>,
 {
-    let scope = BreakerScope::from(RegistryType::HuggingFace);
+    let scope = BreakerScope::upstream(RegistryType::HuggingFace, upstream_base);
     let key = scope.key();
     let probe = match state.circuit_breaker.check(&key) {
         Ok(probe) => probe,
@@ -1137,6 +1242,30 @@ fn cache_key(repo: &str, digest: &HubDigest) -> Option<String> {
         .filter(|key| validate_storage_key(key).is_ok())
 }
 
+/// The upstream a fill in progress came from, keyed by the fill's unique temp path. The origin
+/// is written beside the cached object once the verified fill commits.
+fn pending_fill_origins() -> &'static parking_lot::Mutex<HashMap<PathBuf, String>> {
+    static PENDING: std::sync::OnceLock<parking_lot::Mutex<HashMap<PathBuf, String>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn remember_fill_origin(path: &std::path::Path, origin: Option<&str>) {
+    if let Some(origin) = origin {
+        pending_fill_origins()
+            .lock()
+            .insert(path.to_path_buf(), origin.to_string());
+    }
+}
+
+fn take_fill_origin(path: &std::path::Path) -> Option<String> {
+    pending_fill_origins().lock().remove(path)
+}
+
+fn forget_fill_origin(path: &std::path::Path) {
+    pending_fill_origins().lock().remove(path);
+}
+
 /// A file's bytes on their way to the client: hashed against the digest the Hub named it by
 /// and, when there is somewhere to keep them, written to a temp file that a verified end
 /// commits to the cache.
@@ -1167,11 +1296,24 @@ struct FillStore {
 /// — when the etag names no digest NORA can check, or a regular file came without its length
 /// (the git blob digest needs it up front). The cache is left out, the check kept, when the
 /// repo id makes no key or the temp file cannot be created.
+#[cfg(test)]
 async fn plan_fill(
     state: &AppState,
     repo: &str,
     meta: &FileMeta,
     body: Option<&reqwest::Response>,
+) -> Option<Fill> {
+    plan_fill_with_origin(state, repo, meta, body, None).await
+}
+
+/// [`plan_fill`] carrying the upstream that supplied the bytes, for the provenance sidecar an
+/// `highest_version` fill writes when it commits.
+async fn plan_fill_with_origin(
+    state: &AppState,
+    repo: &str,
+    meta: &FileMeta,
+    body: Option<&reqwest::Response>,
+    origin: Option<&str>,
 ) -> Option<Fill> {
     let body = body?;
     let expected = hub_digest(meta.etag.as_ref()?)?;
@@ -1191,7 +1333,13 @@ async fn plan_fill(
         }
     };
     let store = match cache_key(repo, &expected) {
-        Some(key) => fill_store(state, key).await,
+        Some(key) => {
+            let store = fill_store(state, key).await;
+            if let Some(store) = &store {
+                remember_fill_origin(&store.path, origin);
+            }
+            store
+        }
         None => None,
     };
     Some(Fill {
@@ -1237,6 +1385,8 @@ impl Fill {
             use tokio::io::AsyncWriteExt;
             if let Err(e) = store.file.write_all(chunk).await {
                 tracing::warn!(registry = "hf", key = %store.key, error = %e, "cache fill write failed; serving uncached");
+                let path = store.path.clone();
+                forget_fill_origin(&path);
                 self.store = None;
             }
         }
@@ -1257,6 +1407,9 @@ impl Fill {
                 computed = %computed,
                 "upstream file does not match the digest the Hub named it by; body aborted, not cached"
             );
+            if let Some(store) = self.store.as_ref() {
+                forget_fill_origin(&store.path);
+            }
             self.store = None;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1267,6 +1420,14 @@ impl Fill {
             commit_fill(store, sha256);
         }
         Ok(())
+    }
+}
+
+impl Drop for Fill {
+    fn drop(&mut self) {
+        if let Some(store) = &self.store {
+            forget_fill_origin(&store.path);
+        }
     }
 }
 
@@ -1421,6 +1582,7 @@ fn drop_bad_copy(
 /// commit halfway. A failure leaves the file uncached (the guard removes the temp file).
 fn commit_fill(store: FillStore, sha256: String) {
     let writes = store.writes.clone();
+    let origin = take_fill_origin(&store.path);
     writes.spawn("hf", async move {
         let FillStore {
             storage,
@@ -1435,6 +1597,11 @@ fn commit_fill(store: FillStore, sha256: String) {
             Ok(()) => {
                 guard.disarm();
                 index.invalidate("hf");
+                if let Some(origin) = origin {
+                    if let Err(e) = record_origin(&storage, &key, &origin).await {
+                        tracing::warn!(registry = "hf", key = %key, error = ?e, "failed to record hf file provenance");
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(registry = "hf", key = %key, error = %e, "cache fill not committed")
@@ -1569,16 +1736,205 @@ async fn datasets() -> Response {
     error_response(StatusCode::NOT_IMPLEMENTED, DATASETS_NOT_IMPLEMENTED)
 }
 
-/// The configured upstream without a trailing slash; `None` when the operator configured
-/// none, and then NORA contacts no one.
-fn upstream_base(state: &AppState) -> Option<&str> {
+/// The configured upstreams in precedence order, without trailing slashes; empty entries are
+/// dropped. An empty list means NORA contacts no one.
+fn hf_upstreams(state: &AppState) -> Vec<String> {
     state
         .config
         .hf
-        .proxy
-        .as_deref()
-        .map(|u| u.trim_end_matches('/'))
-        .filter(|u| !u.is_empty())
+        .upstreams()
+        .into_iter()
+        .map(|entry| entry.url().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+        .collect()
+}
+
+/// A recorded upstream refusal for a request that tried several upstreams.
+struct HfRefusal {
+    status: StatusCode,
+    code: Option<HeaderValue>,
+    message: Option<HeaderValue>,
+    limits: RateLimit,
+}
+
+/// The answers of the upstreams a request tried when none answered the artifact. A single
+/// upstream keeps its exact refusal answer; several fold like `UpstreamMiss`: a rate limit
+/// decides over the rest, any client-error answer decides 404 over a failed peer, and an open
+/// breaker or failures answer 503/502 when no client-error answer was seen.
+#[derive(Default)]
+struct HfMiss {
+    refusals: Vec<HfRefusal>,
+    failed: bool,
+    circuit_open: Option<String>,
+}
+
+fn hf_miss_response(miss: &HfMiss, failure_message: &'static str) -> Response {
+    if let Some(limited) = miss
+        .refusals
+        .iter()
+        .find(|refusal| refusal.status == StatusCode::TOO_MANY_REQUESTS)
+    {
+        return upstream_refusal(
+            limited.status,
+            limited.code.clone(),
+            limited.message.clone(),
+            limited.limits.clone(),
+        );
+    }
+    if miss.refusals.len() == 1 && !miss.failed && miss.circuit_open.is_none() {
+        let only = &miss.refusals[0];
+        return upstream_refusal(
+            only.status,
+            only.code.clone(),
+            only.message.clone(),
+            only.limits.clone(),
+        );
+    }
+    if !miss.refusals.is_empty() {
+        let same_status = miss
+            .refusals
+            .iter()
+            .all(|refusal| refusal.status == miss.refusals[0].status);
+        if same_status && !miss.failed && miss.circuit_open.is_none() {
+            let first = &miss.refusals[0];
+            return upstream_refusal(
+                first.status,
+                first.code.clone(),
+                first.message.clone(),
+                first.limits.clone(),
+            );
+        }
+        return error_response(StatusCode::NOT_FOUND, NOT_ON_UPSTREAM);
+    }
+    if let Some(registry) = &miss.circuit_open {
+        return circuit_open_response(registry);
+    }
+    error_response(StatusCode::BAD_GATEWAY, failure_message)
+}
+
+/// How long a repository's upstream ranking is trusted. HF has no `metadata_ttl`; rankings live
+/// for 60 seconds, and an empty ranking (no upstream had the repository) for 30.
+fn hf_rank_ttl() -> Duration {
+    Duration::from_secs(60)
+}
+
+/// Whether one upstream has `repo`: a `HEAD` of its model endpoint. There is no cheap version
+/// list, so an existing repository is `Unknown` and ranking falls back to written order.
+async fn probe_repo_exists(
+    state: &AppState,
+    upstream_base: &str,
+    repo: &str,
+) -> Result<ProbeOutcome, crate::upstream_client::UpstreamError> {
+    let scope = BreakerScope::upstream(RegistryType::HuggingFace, upstream_base);
+    let key = scope.key();
+    let probe = match state.circuit_breaker.check(&key) {
+        Ok(probe) => probe,
+        Err(_) => return Ok(ProbeOutcome::Failed),
+    };
+    let timeout = Duration::from_secs(state.config.hf.proxy_timeout);
+    let url = format!(
+        "{}/api/models/{}",
+        upstream_base.trim_end_matches('/'),
+        repo
+    );
+    let Ok(url) = reqwest::Url::parse(&url) else {
+        state.circuit_breaker.record_alive(&key, probe);
+        return Ok(ProbeOutcome::Failed);
+    };
+    // CANCEL-SAFETY: a timed-out send drops its own connection and nothing else.
+    let response =
+        match tokio::time::timeout(timeout, state.http_client_no_redirect.head(url).send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) if e.is_refused() => {
+                state.circuit_breaker.release_probe(&key, probe);
+                return Err(crate::upstream_select::refused_error(upstream_base));
+            }
+            Ok(Err(_)) | Err(_) => {
+                state.circuit_breaker.record_failure(&key, probe);
+                return Ok(ProbeOutcome::Failed);
+            }
+        };
+    let status = response.status();
+    if status.is_success() || status.is_redirection() {
+        state.circuit_breaker.record_success(&key, probe);
+        Ok(ProbeOutcome::Unknown)
+    } else if status == StatusCode::NOT_FOUND {
+        state.circuit_breaker.record_alive(&key, probe);
+        Ok(ProbeOutcome::Missing)
+    } else if status.is_client_error() {
+        state.circuit_breaker.record_alive(&key, probe);
+        Ok(ProbeOutcome::Failed)
+    } else {
+        state.circuit_breaker.record_failure(&key, probe);
+        Ok(ProbeOutcome::Failed)
+    }
+}
+
+/// The configured upstream indices in fetch order for `coordinate` (a repository). In `order`
+/// mode, and with at most one upstream, this asks no upstream and returns the written order.
+async fn rank_hf_upstreams(
+    state: &AppState,
+    coordinate: &str,
+    probe_repo: &str,
+    upstreams: &[String],
+) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
+    let urls: Vec<&str> = upstreams.iter().map(String::as_str).collect();
+    let ttl = hf_rank_ttl();
+    let negative_ttl = ttl.min(Duration::from_secs(30));
+    let ranked = rank_upstreams(
+        state,
+        RegistryType::HuggingFace,
+        coordinate,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let base = upstreams.get(index).cloned();
+            let repo = probe_repo.to_string();
+            async move {
+                let Some(base) = base else {
+                    return Ok(ProbeOutcome::Missing);
+                };
+                probe_repo_exists(state, &base, &repo).await
+            }
+        },
+    )
+    .await?;
+    if ranked.is_empty() {
+        return Ok((0..upstreams.len()).collect());
+    }
+    Ok(ranked)
+}
+
+/// The repository part of a models API path as the client encoded it: the first one or two
+/// segments, stopping before a known sub-route when the path walks past the repository.
+fn models_probe_repo(rest: &str) -> String {
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.len() <= 2 {
+        return rest.to_string();
+    }
+    let second = decode_segment(segments[1]).unwrap_or_default();
+    let subroute = matches!(
+        second.as_str(),
+        "revision"
+            | "tree"
+            | "paths-info"
+            | "path-info"
+            | "refs"
+            | "commits"
+            | "lfs-files"
+            | "xet-read-token"
+            | "xet-write-token"
+    );
+    if subroute {
+        segments[0].to_string()
+    } else {
+        format!("{}/{}", segments[0], segments[1])
+    }
+}
+
+fn hf_coordinate(repo: &str) -> String {
+    repo.to_ascii_lowercase()
 }
 
 fn nora_hf_base(state: &AppState) -> String {
@@ -5698,6 +6054,262 @@ mod tests {
                 models_api_upstream(UP, "org/m", Some(good)).is_ok(),
                 "{good}"
             );
+        }
+    }
+
+    fn hf_proxy_entries(urls: Vec<String>) -> Vec<crate::config::ProxyEntry> {
+        urls.into_iter()
+            .map(crate::config::ProxyEntry::Simple)
+            .collect()
+    }
+
+    fn hf_proxies_ctx(urls: Vec<String>, highest: bool) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.hf.enabled = true;
+            cfg.hf.proxy = None;
+            cfg.hf.proxies = hf_proxy_entries(urls);
+            cfg.hf.upstream_selection = if highest {
+                UpstreamSelection::HighestVersion
+            } else {
+                UpstreamSelection::Order
+            };
+        })
+    }
+
+    async fn mount_hf_probe(server: &MockServer, repo: &str, status: u16) {
+        Mock::given(method("HEAD"))
+            .and(path(format!("/api/models/{repo}")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_hf_metadata(server: &MockServer, repo: &str, status: u16, body: Value) {
+        let template = if status == 200 {
+            ResponseTemplate::new(200).set_body_json(body)
+        } else {
+            ResponseTemplate::new(status)
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/api/models/{repo}")))
+            .respond_with(template)
+            .mount(server)
+            .await;
+    }
+
+    /// The probe is repository existence: an upstream that does not have the repository is
+    /// dropped, and the next upstream answers the metadata alone.
+    #[tokio::test]
+    async fn hf_highest_version_probes_repository_existence() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let a_uri = a.uri();
+        mount_hf_probe(&a, "org/model", 404).await;
+        mount_hf_metadata(
+            &a,
+            "org/model",
+            200,
+            json!({"marker": "only-a", "host": a_uri}),
+        )
+        .await;
+        mount_hf_probe(&b, "org/model", 200).await;
+        mount_hf_metadata(&b, "org/model", 200, json!({"marker": "only-b"})).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = hf_proxies_ctx(vec![a_url.clone(), b_url.clone()], true);
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("only-b"), "{text}");
+        assert!(!text.contains("only-a") && !text.contains(&a_url), "{text}");
+        assert!(!a_uri.is_empty());
+        let a_gets = a
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "GET")
+            .count();
+        assert_eq!(
+            a_gets, 0,
+            "the upstream missing the repository was asked for it"
+        );
+    }
+
+    /// A repository present on every upstream is `Unknown` to the probe, so the written order
+    /// decides; a failing winner falls back to the next upstream's metadata only.
+    #[tokio::test]
+    async fn hf_highest_version_unknown_probe_keeps_order_and_falls_back_on_failure() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_hf_probe(&a, "org/model", 200).await;
+        mount_hf_metadata(&a, "org/model", 500, json!({})).await;
+        mount_hf_probe(&b, "org/model", 200).await;
+        mount_hf_metadata(&b, "org/model", 200, json!({"marker": "b-fallback"})).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = hf_proxies_ctx(vec![a_url, b_url], true);
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        assert!(String::from_utf8_lossy(&body).contains("b-fallback"));
+    }
+
+    /// A file request reaches the ranking winner; when it lacks the revision (4xx) or fails
+    /// (5xx), the next ranked upstream serves the file, whose content-addressed cache entry
+    /// records the upstream that supplied it.
+    #[tokio::test]
+    async fn hf_highest_version_file_falls_back_to_the_next_upstream() {
+        for winner_status in [404u16, 500u16] {
+            let (a, b) = (MockServer::start().await, MockServer::start().await);
+            mount_hf_probe(&a, "org/model", 200).await;
+            mount_hf_probe(&b, "org/model", 200).await;
+            Mock::given(method("GET"))
+                .and(path("/org/model/resolve/1.0.0/config.json"))
+                .respond_with(ResponseTemplate::new(winner_status))
+                .mount(&a)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/org/model/resolve/1.0.0/config.json"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(CONFIG.to_vec())
+                        .insert_header("etag", format!("\"{CONFIG_BLOB}\"").as_str()),
+                )
+                .mount(&b)
+                .await;
+            let (a_url, b_url) = (a.uri(), b.uri());
+            let ctx = hf_proxies_ctx(vec![a_url.clone(), b_url.clone()], true);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/hf/org/model/resolve/1.0.0/config.json",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "winner {winner_status}");
+            assert_eq!(
+                body_bytes(resp).await.to_vec(),
+                CONFIG.to_vec(),
+                "winner {winner_status}"
+            );
+            wait_stored(&ctx, &config_key()).await;
+            assert_eq!(
+                crate::registry::recorded_origin_url(&ctx.state.storage, &config_key())
+                    .await
+                    .as_deref(),
+                Some(b_url.trim_end_matches('/')),
+                "winner {winner_status}"
+            );
+        }
+    }
+
+    /// Within the ranking TTL the repository probe reaches each upstream once; the metadata
+    /// itself is still fetched on every request and is never cached.
+    #[tokio::test]
+    async fn hf_rank_is_probed_once_within_its_ttl() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a, &b] {
+            mount_hf_probe(server, "org/model", 200).await;
+            mount_hf_metadata(server, "org/model", 200, json!({"marker": "ok"})).await;
+        }
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = hf_proxies_ctx(vec![a_url, b_url], true);
+        for _ in 0..2 {
+            let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        for server in [&a, &b] {
+            let requests = server.received_requests().await.unwrap();
+            let probes = requests.iter().filter(|r| r.method == "HEAD").count();
+            assert_eq!(probes, 1, "the repository was probed again inside the TTL");
+        }
+        assert_eq!(
+            a.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "GET")
+                .count(),
+            2
+        );
+        assert_eq!(
+            b.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "GET")
+                .count(),
+            0
+        );
+    }
+
+    /// `order` mode asks no probe and serves the first upstream; only a failed first upstream
+    /// falls back, along the written order.
+    #[tokio::test]
+    async fn hf_order_mode_makes_no_probe_and_falls_back_in_written_order() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_hf_metadata(&a, "org/model", 404, json!({})).await;
+        mount_hf_metadata(&b, "org/model", 200, json!({"marker": "b-order-fallback"})).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = hf_proxies_ctx(vec![a_url, b_url], false);
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains("b-order-fallback"));
+        for server in [&a, &b] {
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+        }
+    }
+
+    /// Hugging Face stays public-only: no credential configured on an upstream entry and no
+    /// client credential is ever sent upstream.
+    #[tokio::test]
+    async fn hf_never_sends_a_server_or_client_credential_upstream() {
+        use crate::secrets::ProtectedString;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a, &b] {
+            mount_hf_probe(server, "org/model", 200).await;
+            mount_hf_metadata(server, "org/model", 200, json!({"id": "org/model"})).await;
+        }
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.hf.enabled = true;
+            cfg.hf.proxy = None;
+            cfg.hf.proxies = vec![
+                crate::config::ProxyEntry::Full(crate::config::Proxy {
+                    url: a_url.clone(),
+                    auth: Some(ProtectedString::from("user:a")),
+                }),
+                crate::config::ProxyEntry::Full(crate::config::Proxy {
+                    url: b_url.clone(),
+                    auth: Some(ProtectedString::from("user:b")),
+                }),
+            ];
+            cfg.hf.upstream_selection = UpstreamSelection::HighestVersion;
+        });
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/hf/api/models/org/model",
+            vec![
+                ("authorization", "Bearer hf_clienttoken"),
+                ("cookie", "session=1"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        for server in [&a, &b] {
+            let requests = server.received_requests().await.unwrap();
+            assert!(!requests.is_empty());
+            for request in requests {
+                assert!(
+                    request.headers.get("authorization").is_none()
+                        && request.headers.get("cookie").is_none(),
+                    "a credential reached {}: {:?}",
+                    request.url.path(),
+                    request.headers
+                );
+            }
         }
     }
 }

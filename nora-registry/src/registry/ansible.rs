@@ -21,13 +21,16 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
-use crate::config::UpstreamAuth;
+use crate::circuit_breaker::BreakerScope;
+use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
 use crate::registry::{
-    circuit_open_response, nora_base_url, proxy_fetch, proxy_fetch_conditional, read_validators,
-    write_validators, ProxyError, Revalidation, Validators,
+    nora_base_url, origin_identity, proxy_fetch, proxy_fetch_conditional, read_validators,
+    record_origin, recorded_origin, write_validators, ProxyError, Revalidation, UpstreamMiss,
+    Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -110,17 +113,22 @@ async fn api_discovery() -> Response {
 // ── Collection list ────────────────────────────────────────────────────
 
 async fn collection_list(State(state): State<AppState>, RawQuery(raw_query): RawQuery) -> Response {
-    // proxy_json answers from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let base = format!("{}{}/", proxy_url.trim_end_matches('/'), API_PREFIX);
-    let url = append_query(&base, raw_query.as_deref());
+    let ups = configured_upstreams(&state);
+    let path = append_query(&format!("{API_PREFIX}/"), raw_query.as_deref());
 
     let cache_key = match extract_page_param(raw_query.as_deref()) {
         Some(page) => format!("ansible/metadata/collections-page-{}.json", page),
         None => "ansible/metadata/collections.json".to_string(),
     };
+    let target = ProxyTarget {
+        path,
+        artifact: "ansible-collections".to_string(),
+        cache_key,
+        package_name: None,
+        coordinate: None,
+    };
 
-    proxy_json(&state, &url, "ansible-collections", &cache_key, None).await
+    proxy_json(&state, &target, &ups).await
 }
 
 // ── Collection detail ──────────────────────────────────────────────────
@@ -133,25 +141,16 @@ async fn collection_detail(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    // proxy_json answers from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}{}/{}/{}/",
-        proxy_url.trim_end_matches('/'),
-        API_PREFIX,
-        ns,
-        name
-    );
-
-    let cache_key = format!("ansible/metadata/{}/{}.json", ns, name);
-    proxy_json(
-        &state,
-        &url,
-        &format!("{}.{}", ns, name),
-        &cache_key,
-        Some(&format!("{}.{}", ns, name)),
-    )
-    .await
+    let ups = configured_upstreams(&state);
+    let collection = format!("{}.{}", ns, name);
+    let target = ProxyTarget {
+        path: format!("{API_PREFIX}/{ns}/{name}/"),
+        artifact: collection.clone(),
+        cache_key: format!("ansible/metadata/{}/{}.json", ns, name),
+        package_name: Some(collection),
+        coordinate: Some((ns, name)),
+    };
+    proxy_json(&state, &target, &ups).await
 }
 
 // ── Version listing ────────────────────────────────────────────────────
@@ -165,17 +164,12 @@ async fn version_list(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    // proxy_json answers from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let base = format!(
-        "{}{}/{}/{}/versions/",
-        proxy_url.trim_end_matches('/'),
-        API_PREFIX,
-        ns,
-        name
+    let ups = configured_upstreams(&state);
+    let collection = format!("{}.{}", ns, name);
+    let path = append_query(
+        &format!("{API_PREFIX}/{ns}/{name}/versions/"),
+        raw_query.as_deref(),
     );
-    let url = append_query(&base, raw_query.as_deref());
-
     let cache_key = match extract_page_param(raw_query.as_deref()) {
         Some(page) => format!(
             "ansible/metadata/{}/{}/versions-page-{}.json",
@@ -183,15 +177,14 @@ async fn version_list(
         ),
         None => format!("ansible/metadata/{}/{}/versions.json", ns, name),
     };
-
-    proxy_json(
-        &state,
-        &url,
-        &format!("{}.{}/versions", ns, name),
-        &cache_key,
-        Some(&format!("{}.{}", ns, name)),
-    )
-    .await
+    let target = ProxyTarget {
+        path,
+        artifact: format!("{collection}/versions"),
+        cache_key,
+        package_name: Some(collection),
+        coordinate: Some((ns, name)),
+    };
+    proxy_json(&state, &target, &ups).await
 }
 
 // ── Version detail ─────────────────────────────────────────────────────
@@ -225,26 +218,16 @@ async fn version_detail(
         }
     }
 
-    // proxy_json answers from storage alone when the upstream is switched off.
-    let proxy_url = upstream_url(&state).unwrap_or_default();
-    let url = format!(
-        "{}{}/{}/{}/versions/{}/",
-        proxy_url.trim_end_matches('/'),
-        API_PREFIX,
-        ns,
-        name,
-        ver
-    );
-
-    let cache_key = format!("ansible/metadata/{}/{}/{}.json", ns, name, ver);
-    proxy_json(
-        &state,
-        &url,
-        &format!("{}.{} v{}", ns, name, ver),
-        &cache_key,
-        Some(&format!("{}.{}", ns, name)),
-    )
-    .await
+    let ups = configured_upstreams(&state);
+    let collection = format!("{}.{}", ns, name);
+    let target = ProxyTarget {
+        path: format!("{API_PREFIX}/{ns}/{name}/versions/{ver}/"),
+        artifact: format!("{collection} v{ver}"),
+        cache_key: format!("ansible/metadata/{}/{}/{}.json", ns, name, ver),
+        package_name: Some(collection),
+        coordinate: Some((ns, name)),
+    };
+    proxy_json(&state, &target, &ups).await
 }
 
 /// Per-version `created_at` from cached Galaxy metadata (#748/#750).
@@ -321,7 +304,7 @@ async fn download_tarball(
     // Release date for the digest-quarantine first-seen clock (#748/#750): the
     // Galaxy versions metadata (cached by version_list) carries per-version
     // created_at. Hosted-only uses mtime.
-    let publish_date = if upstream_url(&state).is_none() {
+    let publish_date = if configured_upstreams(&state).is_empty() {
         crate::curation::extract_mtime_as_publish_date(&state.storage, &storage_key).await
     } else if state.config.server.trust_upstream_dates {
         extract_ansible_publish_date(&state.storage, ns, name, ver).await
@@ -442,105 +425,143 @@ async fn download_tarball(
     }
 
     // Fetch from upstream — none when the operator switched it off.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let url = format!(
-        "{}/download/{}-{}-{}.tar.gz",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        name,
-        ver
-    );
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.ansible.proxy_timeout),
-        expose_opt(&state.config.ansible.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Ansible,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Ansible,
-                &format!("{}.{}", ns, name),
-                Some(ver),
-                &bytes,
-            ) {
-                return response;
-            }
-            state.metrics.record_download("ansible");
-            state.metrics.record_cache_miss("ansible");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                filename,
-                crate::registry_type::RegistryType::Ansible,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
-
-            state.spawn_cache_immutable("ansible", storage_key, Bytes::from(bytes.clone()));
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.ansible.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
-                state
-                    .config
-                    .curation
-                    .ansible
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "ansible",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            ) {
-                return resp;
-            }
-            with_binary(bytes)
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Ansible)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_order(&state, &ups, ns, name).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
         }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Ansible Galaxy download error");
-            StatusCode::BAD_GATEWAY.into_response()
+    } else {
+        Vec::new()
+    };
+    let order = candidate_order(ranked, ups.len());
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for index in order {
+        let up = &ups[index];
+        let url = format!(
+            "{}/download/{}-{}-{}.tar.gz",
+            up.url().trim_end_matches('/'),
+            ns,
+            name,
+            ver
+        );
+        match proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.ansible.proxy_timeout),
+            up.auth().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Ansible, up),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                // The allowlist's pinned integrity holds on the first download too, before anything is cached:
+                // the cache-hit branch checks the same rule.
+                if let Some(response) = crate::curation::verify_integrity(
+                    &state.curation().curation_engine,
+                    crate::curation::RegistryType::Ansible,
+                    &format!("{}.{}", ns, name),
+                    Some(ver),
+                    &bytes,
+                ) {
+                    return response;
+                }
+                state.metrics.record_download("ansible");
+                state.metrics.record_cache_miss("ansible");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    filename,
+                    crate::registry_type::RegistryType::Ansible,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
+
+                if highest {
+                    if let Err(e) = state.storage.put(&storage_key, &bytes).await {
+                        tracing::warn!(key = %storage_key, error = ?e, "ansible: failed to cache tarball");
+                    } else if let Err(e) =
+                        record_origin(&state.storage, &storage_key, up.url()).await
+                    {
+                        tracing::warn!(key = %storage_key, error = ?e, "ansible: failed to record tarball origin");
+                    }
+                } else {
+                    state.spawn_cache_immutable("ansible", storage_key, Bytes::from(bytes.clone()));
+                }
+                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                    state.config.curation.ansible.quarantine.as_ref().or(state
+                        .config
+                        .curation
+                        .quarantine
+                        .as_ref()),
+                    state
+                        .config
+                        .curation
+                        .ansible
+                        .quarantine_ttl
+                        .as_deref()
+                        .or(state.config.curation.quarantine_ttl.as_deref()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "ansible",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                ) {
+                    return resp;
+                }
+                return with_binary(bytes);
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("ansible", &filename);
+                }
+                tracing::debug!(error = ?e, "Ansible Galaxy download error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
         }
     }
+    if failed {
+        return miss.for_listing().response("ansible", &filename);
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Generic JSON proxy with metadata caching ─────────────────────────
 
-/// Proxy a Galaxy API JSON request with metadata caching and serve-stale.
+/// Where a Galaxy JSON request goes: the path appended to each upstream's base, its artifact
+/// label, its cache key, its curation name and, for a collection, the ranking probe target.
+struct ProxyTarget {
+    path: String,
+    artifact: String,
+    cache_key: String,
+    package_name: Option<String>,
+    coordinate: Option<(String, String)>,
+}
+
+/// Proxy a Galaxy API JSON request with metadata caching, upstream ranking and serve-stale.
 ///
 /// `cache_key` is the storage path for the cached response (e.g.
 /// `ansible/metadata/community/general.json`).
-async fn proxy_json(
-    state: &AppState,
-    url: &str,
-    artifact_name: &str,
-    cache_key: &str,
-    package_name: Option<&str>,
-) -> Response {
+async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) -> Response {
     let base_url = nora_base_url(state);
-    // The host stored bodies are rewritten from: the configured upstream, else the default one a
-    // cached body may still name.
-    let upstream = upstream_url(state).unwrap_or_else(|| UPSTREAM_DEFAULT.to_string());
+    let cache_key = target.cache_key.as_str();
+    let highest = state.config.upstream_selection_of(RegistryType::Ansible)
+        == UpstreamSelection::HighestVersion;
 
     // Read cache eagerly so stale data is available on upstream failure.
     let cached_data = state.storage.get(cache_key).await.ok();
@@ -552,7 +573,7 @@ async fn proxy_json(
                 state.metrics.record_download("ansible");
                 state.metrics.record_cache_hit("ansible");
                 let text = String::from_utf8_lossy(data);
-                let rewritten = rewrite_ansible_urls(&text, &upstream, &base_url);
+                let rewritten = rewrite_from_upstreams(&text, ups, &base_url);
                 return with_json(rewritten.into_bytes());
             }
         }
@@ -562,7 +583,7 @@ async fn proxy_json(
     // be fetched upstream (dependency confusion). Serve any local copy (fresh path
     // returned above), else block — never proxy. (collection_list passes None: the
     // catalog index has no single package name to gate.)
-    if let Some(pkg) = package_name {
+    if let Some(pkg) = target.package_name.as_deref() {
         if crate::curation::is_internal_namespace(
             &state.curation().curation_engine,
             crate::curation::RegistryType::Ansible,
@@ -572,7 +593,7 @@ async fn proxy_json(
                 state.metrics.record_download("ansible");
                 state.metrics.record_cache_hit("ansible");
                 let text = String::from_utf8_lossy(data);
-                let rewritten = rewrite_ansible_urls(&text, &upstream, &base_url);
+                let rewritten = rewrite_from_upstreams(&text, ups, &base_url);
                 return with_json(rewritten.into_bytes());
             }
             return crate::curation::check_namespace_isolation(
@@ -585,160 +606,206 @@ async fn proxy_json(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    if upstream_url(state).is_none() {
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => {
                 let text = String::from_utf8_lossy(&data);
-                with_json(rewrite_ansible_urls(&text, &upstream, &base_url).into_bytes())
+                with_json(rewrite_from_upstreams(&text, ups, &base_url).into_bytes())
             }
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
 
-    // Cache miss or stale — revalidate with a conditional request when enabled
-    // (a cheap 304 when the upstream sends validators) and fall back to a full
-    // fetch otherwise. Empty validators ⇒ no conditional headers ⇒ always a 200,
-    // which is also how the first fetch captures validators for next time.
-    let validators = if state.config.ansible.revalidate {
+    let ranked = match &target.coordinate {
+        Some((ns, name)) if highest => match ranked_order(state, ups, ns, name).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
+        },
+        _ => Vec::new(),
+    };
+    let order =
+        prefer_recorded_origin(state, cache_key, ups, candidate_order(ranked, ups.len())).await;
+    let recorded = if highest {
+        recorded_origin(&state.storage, cache_key).await
+    } else {
+        None
+    };
+    let cached_validators = if state.config.ansible.revalidate {
         read_validators(&state.storage, cache_key)
             .await
             .unwrap_or_default()
     } else {
         Validators::default()
     };
-    let had_validators = validators.is_some();
-
-    match proxy_fetch_conditional(
-        &state.http_client,
-        url,
-        Duration::from_secs(state.config.ansible.proxy_timeout),
-        expose_opt(&state.config.ansible.proxy_auth).map(UpstreamAuth::Basic),
-        &validators,
-        &state.circuit_breaker,
-        RegistryType::Ansible,
-    )
-    .await
-    {
-        // Upstream unchanged — serve the cached body (rewritten at read time) and
-        // bump its freshness so we don't revalidate again until the next TTL
-        // window. No body was downloaded.
-        Ok(Revalidation::NotModified) => {
-            let Ok(cached) = state.storage.get(cache_key).await else {
-                // Body vanished under us — fall back to serve-stale / 502.
-                return serve_stale_or_bad_gateway(
-                    state,
-                    cached_data,
-                    cache_key,
-                    &upstream,
-                    &base_url,
-                );
-            };
-            crate::metrics::PROXY_UPSTREAM_304_TOTAL
-                .with_label_values(&["ansible"])
-                .inc();
-            crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
-                .with_label_values(&["ansible"])
-                .inc_by(cached.len() as u64);
-            state.metrics.record_download("ansible");
-            state.metrics.record_cache_hit("ansible");
-            // Re-put bumps the file mtime (the freshness source) without download.
-            let storage = state.storage.clone();
-            let key_clone = cache_key.to_string();
-            let body = cached.clone();
-            state.cache_writes.spawn("ansible", async move {
-                let _ = storage.put(&key_clone, &body).await;
-            });
-            let text = String::from_utf8_lossy(&cached);
-            let rewritten = rewrite_ansible_urls(&text, &upstream, &base_url);
-            with_json(rewritten.into_bytes())
-        }
-        // New body — cache the raw bytes first, then persist the fresh validators.
-        Ok(Revalidation::Modified { body, validators }) => {
-            state.metrics.record_download("ansible");
-            state.metrics.record_cache_miss("ansible");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact_name.to_string(),
-                crate::registry_type::RegistryType::Ansible,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
-
-            // Cache raw response (before URL rewriting) for serve-stale; the
-            // validator sidecar is written AFTER the body so it never advertises
-            // freshness for a body that is not there.
-            let raw = Bytes::from(body);
-            let storage = state.storage.clone();
-            let key_clone = cache_key.to_string();
-            let raw_for_cache = raw.clone();
-            state.cache_writes.spawn("ansible", async move {
-                if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
-                    tracing::warn!(key = %key_clone, error = ?e, "ansible proxy: failed to cache metadata");
-                    return;
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for &index in &order {
+        let up = &ups[index];
+        let send_validators = !highest
+            || recorded.as_deref()
+                == Some(origin_identity(RegistryType::Ansible, up.url()).as_str());
+        let validators = if send_validators {
+            cached_validators.clone()
+        } else {
+            Validators::default()
+        };
+        let had_validators = validators.is_some();
+        let url = format!("{}{}", up.url().trim_end_matches('/'), target.path);
+        match proxy_fetch_conditional(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.ansible.proxy_timeout),
+            up.auth().map(UpstreamAuth::Basic),
+            &validators,
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Ansible, up),
+        )
+        .await
+        {
+            // Upstream unchanged — serve the cached body (rewritten at read time) and
+            // bump its freshness so we don't revalidate again until the next TTL window.
+            Ok(Revalidation::NotModified) => {
+                if !validators.is_some() {
+                    failed = true;
+                    miss.record(&ProxyError::Upstream(304));
+                    continue;
                 }
-                write_validators(&storage, &key_clone, &validators).await;
-            });
-
-            let text = String::from_utf8_lossy(&raw);
-            let rewritten = rewrite_ansible_urls(&text, &upstream, &base_url);
-            state.repo_index.invalidate("ansible");
-            with_json(rewritten.into_bytes())
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if had_validators {
-                crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+                let cached = match state.storage.get(cache_key).await {
+                    Ok(body) => body,
+                    Err(_) => match cached_data.clone() {
+                        Some(body) => body,
+                        None => {
+                            failed = true;
+                            miss.record(&ProxyError::Network("cached metadata vanished".into()));
+                            continue;
+                        }
+                    },
+                };
+                crate::metrics::PROXY_UPSTREAM_304_TOTAL
                     .with_label_values(&["ansible"])
                     .inc();
+                crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
+                    .with_label_values(&["ansible"])
+                    .inc_by(cached.len() as u64);
+                state.metrics.record_download("ansible");
+                state.metrics.record_cache_hit("ansible");
+                // Re-put bumps the file mtime (the freshness source) without download.
+                if highest {
+                    if let Err(e) = state.storage.put(cache_key, &cached).await {
+                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to refresh metadata");
+                    } else if let Err(e) = record_origin(&state.storage, cache_key, up.url()).await
+                    {
+                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to record metadata origin");
+                    }
+                } else {
+                    let storage = state.storage.clone();
+                    let key_clone = cache_key.to_string();
+                    let body = cached.clone();
+                    state.cache_writes.spawn("ansible", async move {
+                        let _ = storage.put(&key_clone, &body).await;
+                    });
+                }
+                let text = String::from_utf8_lossy(&cached);
+                let rewritten = rewrite_from_upstreams(&text, ups, &base_url);
+                return with_json(rewritten.into_bytes());
             }
-            tracing::debug!(error = ?e, "Ansible Galaxy upstream error");
-            serve_stale_or_bad_gateway(state, cached_data, cache_key, &upstream, &base_url)
-        }
-    }
-}
+            // New body — cache the raw bytes first, then persist the fresh validators.
+            Ok(Revalidation::Modified { body, validators }) => {
+                state.metrics.record_download("ansible");
+                state.metrics.record_cache_miss("ansible");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    target.artifact.clone(),
+                    crate::registry_type::RegistryType::Ansible,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
 
-/// Serve stale cached metadata when upstream is unreachable, or 502 if no cache.
-fn serve_stale_or_bad_gateway(
-    state: &AppState,
-    cached: Option<Bytes>,
-    label: &str,
-    upstream: &str,
-    base_url: &str,
-) -> Response {
-    if let Some(data) = cached {
-        if state.config.ansible.serve_stale {
-            tracing::warn!(
-                registry = "ansible",
-                endpoint = label,
-                "Upstream unreachable, serving stale cached metadata"
-            );
-            let text = String::from_utf8_lossy(&data);
-            let rewritten = rewrite_ansible_urls(&text, upstream, base_url);
-            return (
-                StatusCode::OK,
-                [
-                    (
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    ),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                    ),
-                    (
-                        axum::http::header::HeaderName::from_static("x-nora-stale"),
-                        axum::http::header::HeaderValue::from_static("true"),
-                    ),
-                ],
-                rewritten.into_bytes(),
-            )
-                .into_response();
+                // Cache raw response (before URL rewriting) for serve-stale; the
+                // validator sidecar is written AFTER the body so it never advertises
+                // freshness for a body that is not there.
+                let raw = Bytes::from(body);
+                if highest {
+                    if let Err(e) = state.storage.put(cache_key, &raw).await {
+                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to cache metadata");
+                    } else {
+                        if let Err(e) = record_origin(&state.storage, cache_key, up.url()).await {
+                            tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to record metadata origin");
+                        }
+                        write_validators(&state.storage, cache_key, &validators).await;
+                    }
+                } else {
+                    let storage = state.storage.clone();
+                    let key_clone = cache_key.to_string();
+                    let raw_for_cache = raw.clone();
+                    state.cache_writes.spawn("ansible", async move {
+                        if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
+                            tracing::warn!(key = %key_clone, error = ?e, "ansible proxy: failed to cache metadata");
+                            return;
+                        }
+                        write_validators(&storage, &key_clone, &validators).await;
+                    });
+                }
+
+                let text = String::from_utf8_lossy(&raw);
+                let rewritten = rewrite_from_upstreams(&text, ups, &base_url);
+                state.repo_index.invalidate("ansible");
+                return with_json(rewritten.into_bytes());
+            }
+            Err(e) => {
+                if had_validators {
+                    crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+                        .with_label_values(&["ansible"])
+                        .inc();
+                }
+                tracing::debug!(error = ?e, "Ansible Galaxy upstream error");
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("ansible", cache_key);
+                }
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
         }
     }
-    StatusCode::BAD_GATEWAY.into_response()
+
+    if failed {
+        if let Some(data) = cached_data {
+            if state.config.ansible.serve_stale {
+                tracing::warn!(
+                    registry = "ansible",
+                    endpoint = cache_key,
+                    "Upstream unreachable, serving stale cached metadata"
+                );
+                let text = String::from_utf8_lossy(&data);
+                let rewritten = rewrite_from_upstreams(&text, ups, &base_url);
+                return (
+                    StatusCode::OK,
+                    [
+                        (
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        ),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=0, must-revalidate"),
+                        ),
+                        (
+                            axum::http::header::HeaderName::from_static("x-nora-stale"),
+                            axum::http::header::HeaderValue::from_static("true"),
+                        ),
+                    ],
+                    rewritten.into_bytes(),
+                )
+                    .into_response();
+            }
+        }
+        return miss.for_listing().response("ansible", cache_key);
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -769,10 +836,175 @@ fn extract_page_param(raw_query: Option<&str>) -> Option<String> {
     None
 }
 
-/// The configured upstream, or None when the operator switched it off with an empty
-/// NORA_ANSIBLE_PROXY: then nothing is asked of any upstream.
-fn upstream_url(state: &AppState) -> Option<String> {
-    crate::config::configured_upstream(&state.config.ansible.proxy).map(str::to_string)
+/// The configured upstreams in written order, empty when the operator switched proxying off.
+fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
+    state
+        .config
+        .ansible
+        .upstreams()
+        .into_iter()
+        .filter(|up| !up.url().trim().is_empty())
+        .collect()
+}
+
+/// Rank cache TTLs from `metadata_ttl`: zero when it is not positive (every request probes),
+/// otherwise the metadata TTL with at most 30 s for an empty ranking.
+fn rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let secs = state.config.ansible.metadata_ttl;
+    if secs <= 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let ttl = Duration::from_secs(secs as u64);
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+/// One upstream's answer to the collection versions probe: the versions its listing names.
+async fn probe_collection(
+    state: &AppState,
+    up: &ProxyEntry,
+    ns: &str,
+    name: &str,
+) -> Result<ProbeOutcome, UpstreamError> {
+    let url = format!(
+        "{}{}/{}/{}/versions/",
+        up.url().trim_end_matches('/'),
+        API_PREFIX,
+        ns,
+        name
+    );
+    match proxy_fetch(
+        &state.http_client,
+        &url,
+        Duration::from_secs(state.config.ansible.proxy_timeout),
+        up.auth().map(UpstreamAuth::Basic),
+        &state.circuit_breaker,
+        BreakerScope::upstream(RegistryType::Ansible, up.url()),
+    )
+    .await
+    {
+        Ok(body) => match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(json) => match json.get("data").and_then(|data| data.as_array()) {
+                Some(entries) => Ok(ProbeOutcome::Versions(
+                    entries
+                        .iter()
+                        .filter_map(|entry| {
+                            entry
+                                .get("version")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                        .collect(),
+                )),
+                None => Ok(ProbeOutcome::Unknown),
+            },
+            Err(_) => Ok(ProbeOutcome::Failed),
+        },
+        Err(e) => probe_from_proxy_error(&e, up.url()),
+    }
+}
+
+/// The configured upstream indices ranked for collection `ns.name`; in `order` mode this is
+/// the configured order and asks no upstream.
+async fn ranked_order(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    ns: &str,
+    name: &str,
+) -> Result<Vec<usize>, Response> {
+    let coordinate = format!("{ns}.{name}");
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let (ttl, negative_ttl) = rank_ttls(state);
+    match rank_upstreams(
+        state,
+        RegistryType::Ansible,
+        &coordinate,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let state = state.clone();
+            let up = ups[index].clone();
+            let ns = ns.to_string();
+            let name = name.to_string();
+            async move { probe_collection(&state, &up, &ns, &name).await }
+        },
+    )
+    .await
+    {
+        Ok(ranked) => Ok(ranked),
+        Err(UpstreamError::Refused(_)) => {
+            Err(UpstreamMiss::of(&ProxyError::Refused).response("ansible", &coordinate))
+        }
+        Err(e) => {
+            tracing::debug!(error = ?e, coordinate, "Ansible upstream ranking failed");
+            Err(StatusCode::BAD_GATEWAY.into_response())
+        }
+    }
+}
+
+/// Candidates to walk: the ranking, or every upstream in configured order when none ranked.
+fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
+    if ranked.is_empty() {
+        (0..count).collect()
+    } else {
+        ranked
+    }
+}
+
+/// In `highest_version` mode, ask the recorded upstream first while it answers, falling back
+/// to the ranking when the sidecar is missing or names an upstream no longer configured.
+async fn prefer_recorded_origin(
+    state: &AppState,
+    key: &str,
+    ups: &[ProxyEntry],
+    order: Vec<usize>,
+) -> Vec<usize> {
+    if state.config.upstream_selection_of(RegistryType::Ansible)
+        != UpstreamSelection::HighestVersion
+    {
+        return order;
+    }
+    let Some(recorded) = recorded_origin(&state.storage, key).await else {
+        return order;
+    };
+    let Some(pos) = order
+        .iter()
+        .position(|&index| origin_identity(RegistryType::Ansible, ups[index].url()) == recorded)
+    else {
+        return order;
+    };
+    let chosen = order[pos];
+    let mut reordered = Vec::with_capacity(order.len());
+    reordered.push(chosen);
+    reordered.extend(order.iter().copied().filter(|&index| index != chosen));
+    reordered
+}
+
+/// The breaker scope: in `highest_version` mode an upstream's own breaker, in `order` mode the
+/// format's shared breaker as before.
+fn breaker_scope<'a>(
+    highest: bool,
+    registry: RegistryType,
+    up: &'a ProxyEntry,
+) -> BreakerScope<'a> {
+    if highest {
+        BreakerScope::upstream(registry, up.url())
+    } else {
+        BreakerScope::from(registry)
+    }
+}
+
+/// Rewrite URLs of every configured upstream (or the default one when none is configured) to
+/// NORA, so a served document never names an upstream host, selected or not.
+fn rewrite_from_upstreams(text: &str, ups: &[ProxyEntry], base_url: &str) -> String {
+    if ups.is_empty() {
+        return rewrite_ansible_urls(text, UPSTREAM_DEFAULT, base_url);
+    }
+    let mut rewritten = text.to_string();
+    for up in ups {
+        rewritten = rewrite_ansible_urls(&rewritten, up.url(), base_url);
+    }
+    rewritten
 }
 
 fn with_json(data: Vec<u8>) -> Response {
@@ -1161,6 +1393,347 @@ mod tests {
         let result = rewrite_ansible_urls(input, "https://hub.example.com", "http://nora:4000");
         assert!(result.contains("http://nora:4000/ansible/download/my-collection-1.0.0.tar.gz"));
         assert!(!result.contains("hub.example.com"));
+    }
+
+    // ── multi-upstream selection ──────────────────────────────────────────
+
+    mod multi_upstream {
+        use super::*;
+        use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+        use crate::test_helpers::{
+            body_bytes, create_test_context_with_config, send, upstream_paths,
+        };
+        use axum::http::{Method, StatusCode};
+        use base64::Engine as _;
+        use serde_json::json;
+        use wiremock::matchers::{header as wm_header, method as wm_method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn mount_get(
+            up: &MockServer,
+            path: &str,
+            auth: Option<&str>,
+            response: ResponseTemplate,
+            priority: Option<u8>,
+        ) {
+            let builder = Mock::given(wm_method("GET")).and(wm_path(path.to_string()));
+            let builder = match auth {
+                Some(credential) => builder.and(wm_header("authorization", credential)),
+                None => builder,
+            };
+            let mock = builder.respond_with(response);
+            let mock = match priority {
+                Some(priority) => mock.with_priority(priority),
+                None => mock,
+            };
+            mock.mount(up).await;
+        }
+
+        async fn mount_ansible_upstream(
+            tag: &str,
+            versions: &[&str],
+            tarballs: &[&str],
+            auth: Option<&str>,
+        ) -> MockServer {
+            let up = MockServer::start().await;
+            let (ns, name) = ("acme", "lib");
+            let base = format!("{}{API_PREFIX}/{ns}/{name}", up.uri());
+            mount_get(
+                &up,
+                &format!("{API_PREFIX}/{ns}/{name}/versions/"),
+                auth,
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "x-tag": tag,
+                    "versions_url": format!("{base}/versions/"),
+                    "data": versions.iter().map(|v| json!({"version": v})).collect::<Vec<_>>()
+                })),
+                None,
+            )
+            .await;
+            mount_get(
+                &up,
+                &format!("{API_PREFIX}/{ns}/{name}/"),
+                auth,
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "x-tag": tag,
+                    "versions_url": format!("{base}/versions/")
+                })),
+                None,
+            )
+            .await;
+            for ver in versions {
+                mount_get(
+                    &up,
+                    &format!("{API_PREFIX}/{ns}/{name}/versions/{ver}/"),
+                    auth,
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "x-tag": tag,
+                        "download_url": format!("{}/download/{ns}-{name}-{ver}.tar.gz", up.uri())
+                    })),
+                    None,
+                )
+                .await;
+            }
+            for ver in tarballs {
+                mount_get(
+                    &up,
+                    &format!("/download/{ns}-{name}-{ver}.tar.gz"),
+                    auth,
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(format!("tarball-{tag}-{ver}").into_bytes()),
+                    None,
+                )
+                .await;
+            }
+            up
+        }
+
+        fn ctx(
+            a: &MockServer,
+            b: &MockServer,
+            auth_b: Option<&str>,
+            selection: UpstreamSelection,
+        ) -> crate::test_helpers::TestContext {
+            let entry_b = match auth_b {
+                Some(credential) => ProxyEntry::Full(Proxy {
+                    url: b.uri(),
+                    auth: Some(crate::secrets::ProtectedString::new(credential.into())),
+                }),
+                None => ProxyEntry::Simple(b.uri()),
+            };
+            let entries = vec![ProxyEntry::Simple(a.uri()), entry_b];
+            create_test_context_with_config(move |cfg| {
+                cfg.ansible.enabled = true;
+                cfg.ansible.proxies = entries;
+                cfg.ansible.upstream_selection = selection;
+            })
+        }
+
+        #[tokio::test]
+        async fn ansible_highest_version_upstream_wins() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["data"][0]["version"], "2.0.0");
+        }
+
+        #[tokio::test]
+        async fn ansible_equal_versions_keep_written_order() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["1.0.0"], &["1.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+        }
+
+        #[tokio::test]
+        async fn ansible_unparseable_versions_keep_written_order() {
+            let a = mount_ansible_upstream("a", &["dev-main"], &[], None).await;
+            let b = mount_ansible_upstream("b", &["dev-main"], &[], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+        }
+
+        #[tokio::test]
+        async fn ansible_missing_version_falls_back_to_next_upstream() {
+            let a = mount_ansible_upstream("a", &["2.0.0"], &["2.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["1.0.0"], &["1.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/download/acme-lib-1.0.0.tar.gz",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"tarball-b-1.0.0");
+        }
+
+        #[tokio::test]
+        async fn ansible_failed_winner_falls_back_for_metadata() {
+            let a = MockServer::start().await;
+            let versions_path = format!("{API_PREFIX}/acme/lib/versions/");
+            Mock::given(wm_method("GET"))
+                .and(wm_path(versions_path.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "x-tag": "a", "data": [{"version": "2.0.0"}]
+                })))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&a)
+                .await;
+            mount_get(
+                &a,
+                &versions_path,
+                None,
+                ResponseTemplate::new(503),
+                Some(2),
+            )
+            .await;
+            let b = mount_ansible_upstream("b", &["1.0.0"], &["1.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "b");
+        }
+
+        #[tokio::test]
+        async fn ansible_metadata_is_single_source_and_hides_other_hosts() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let (a_uri, b_uri) = (a.uri(), b.uri());
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let data = json["data"].as_array().unwrap();
+            assert_eq!(data.len(), 1);
+            assert_eq!(data[0]["version"], "2.0.0");
+            assert!(!body.contains(&a_uri), "unselected host leaked: {body}");
+            assert!(
+                !body.contains(&b_uri),
+                "selected upstream host leaked: {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn ansible_credentials_go_only_to_their_own_upstream() {
+            let credential = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("bot:s3cret")
+            );
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], Some(&credential)).await;
+            let ctx = ctx(
+                &a,
+                &b,
+                Some("bot:s3cret"),
+                UpstreamSelection::HighestVersion,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/download/acme-lib-2.0.0.tar.gz",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"tarball-b-2.0.0");
+            let asked_a = a.received_requests().await.unwrap_or_default();
+            assert!(!asked_a.is_empty(), "the probe asked upstream a");
+            for request in asked_a {
+                assert!(
+                    request.headers.get("authorization").is_none(),
+                    "upstream a received another upstream's credential"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn ansible_rank_is_probed_once_within_ttl() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let before_a = upstream_paths(&a).await;
+            let before_b = upstream_paths(&b).await;
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/2.0.0/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let after_a = upstream_paths(&a).await;
+            let after_b = upstream_paths(&b).await;
+            assert_eq!(after_a, before_a, "ranking probed upstream a again");
+            let list = format!("{API_PREFIX}/acme/lib/versions/");
+            assert_eq!(
+                after_b.iter().filter(|p| *p == &list).count(),
+                before_b.iter().filter(|p| *p == &list).count()
+            );
+            assert!(after_b
+                .iter()
+                .any(|p| p == &format!("{API_PREFIX}/acme/lib/versions/2.0.0/")));
+        }
+
+        #[tokio::test]
+        async fn ansible_order_mode_asks_no_extra_upstream() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let ctx = ctx(&a, &b, None, UpstreamSelection::Order);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+            assert!(
+                b.received_requests().await.unwrap_or_default().is_empty(),
+                "order mode asked a later upstream"
+            );
+        }
     }
 }
 

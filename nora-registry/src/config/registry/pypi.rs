@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -20,6 +21,8 @@ pub struct PypiConfig {
     /// `--extra-index-url`.
     #[serde(default)]
     pub proxies: Vec<PypiProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// How long a request NORA can answer from its own files waits for the upstreams, in seconds
@@ -86,6 +89,7 @@ impl Default for PypiConfig {
             proxy: default_pypi_proxy(),
             proxy_auth: None,
             proxies: Vec::new(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             cached_index_wait: default_cached_index_wait(),
         }
@@ -114,6 +118,13 @@ impl PypiConfig {
         } else {
             Vec::new()
         }
+    }
+
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        let upstreams = self.upstreams();
+        let refs: Vec<(&str, Option<&str>)> =
+            upstreams.iter().map(|u| (u.url(), u.auth())).collect();
+        upstream_list_problems("pypi.proxies", &refs, false)
     }
 
     pub(in crate::config) fn apply_env_overrides(&mut self) {
@@ -149,6 +160,7 @@ impl PypiConfig {
                 })
                 .collect();
         }
+        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_PYPI_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_PYPI_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_PYPI_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

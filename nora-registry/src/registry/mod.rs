@@ -53,6 +53,7 @@ pub use npm::routes as npm_routes;
 // byte-identical to the keys these handlers serve — GC/retention/UI browse walk
 // keys as strings (review R7, contract `import-key-format-equals-handler-key-format`).
 pub(crate) use maven::artifact_metadata_lock_key as maven_artifact_metadata_lock_key;
+pub(crate) use maven::compare_maven_versions;
 pub(crate) use maven::reconcile_metadata_after_retention as maven_reconcile_metadata_after_retention;
 pub(crate) use maven::reconcile_version_metadata_after_retention as maven_reconcile_version_metadata_after_retention;
 pub(crate) use maven::storage_key as maven_storage_key;
@@ -86,6 +87,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
+use sha2::Digest;
 use std::time::{Duration, Instant};
 
 /// Remove the files directly in `dir` whose last write is at least `max_age` ago.
@@ -134,6 +136,43 @@ pub fn cleanup_stream_temp_dir(data_dir: &str) {
     let removed = remove_stale_temp_files(&dir, STREAM_TEMP_MAX_AGE);
     if removed > 0 {
         tracing::info!(removed, dir = %dir.display(), "Cleaned up stale streamed temp files");
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn origin_record_roundtrips_and_invalidates_on_changed_bytes() {
+        let context = crate::test_helpers::create_test_context();
+        let storage = &context.state.storage;
+        let key = "npm/pkg/metadata.json";
+        storage.put(key, b"first bytes").await.unwrap();
+        record_origin(storage, key, "https://user:pass@example.com/upstream/")
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded_origin(storage, key).await.as_deref(),
+            Some("npm:https://example.com/upstream")
+        );
+        assert_eq!(
+            recorded_origin_url(storage, key).await.as_deref(),
+            Some("https://example.com/upstream")
+        );
+        storage.put(key, b"other bytes").await.unwrap();
+        assert_eq!(
+            recorded_origin(storage, key).await,
+            None,
+            "a sidecar only vouches for the bytes it was written with"
+        );
+        record_origin(storage, key, "https://mirror.example")
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded_origin_url(storage, key).await.as_deref(),
+            Some("https://mirror.example")
+        );
     }
 }
 
@@ -249,6 +288,80 @@ pub(crate) use nora_registry::upstream_url::ends as upstream_url_ends;
 /// truth for client-facing URLs.
 pub(crate) fn nora_base_url(state: &AppState) -> String {
     state.config.server.public_base_url()
+}
+
+/// Internal prefix holding per-object provenance sidecars: which upstream delivered a cached
+/// object, and the SHA-256 of exactly those bytes.
+pub(crate) const ORIGINS_PREFIX: &str = ".nora-origins/";
+
+/// The provenance sidecar key of a cached object: <key> -> .nora-origins/<key>.
+pub(crate) fn origin_key(key: &str) -> String {
+    format!("{ORIGINS_PREFIX}{key}")
+}
+
+fn registry_of_storage_key(key: &str) -> Option<crate::registry_type::RegistryType> {
+    key.split('/')
+        .next()
+        .and_then(crate::registry_type::RegistryType::from_str_opt)
+}
+
+/// The breaker's canonical upstream identity for a registry and a configured upstream URL.
+pub(crate) fn origin_identity(
+    registry: crate::registry_type::RegistryType,
+    upstream_url: &str,
+) -> String {
+    crate::circuit_breaker::upstream_key(registry.as_str(), upstream_url)
+}
+
+/// A provenance record: the upstream identity, then the SHA-256 of the cached bytes.
+/// Record the upstream that delivered the cached object at the given key.
+///
+/// The object must already be stored at the key; its SHA-256 pin (or bytes when no pin is
+/// recorded) makes the sidecar vouch only for those bytes. The sidecar layout is the npm
+/// .nora-origins/<key> layout, so existing npm sidecars keep working unchanged.
+pub(crate) async fn record_origin(
+    storage: &crate::Storage,
+    key: &str,
+    upstream_url: &str,
+) -> Result<(), crate::storage::StorageError> {
+    let digest = match storage.pin(key).await {
+        Some(pin) => pin,
+        None => {
+            let data = storage.get(key).await?;
+            hex::encode(sha2::Sha256::digest(&data))
+        }
+    };
+    let origin = match registry_of_storage_key(key) {
+        Some(registry) => origin_identity(registry, upstream_url),
+        None => upstream_url.to_string(),
+    };
+    let record = format!("{origin}\n{digest}");
+    if let Err(e) = storage.put(&origin_key(key), record.as_bytes()).await {
+        tracing::warn!(key = %key, error = ?e, "failed to record cache provenance");
+    }
+    Ok(())
+}
+
+/// The upstream identity recorded for the object at the key, when the sidecar exists and was
+/// written for exactly the bytes stored now (its digest matches the object's pin).
+pub(crate) async fn recorded_origin(storage: &crate::Storage, key: &str) -> Option<String> {
+    let record = storage.get(&origin_key(key)).await.ok()?;
+    let text = std::str::from_utf8(&record).ok()?;
+    let (origin, digest) = text.split_once('\n')?;
+    let pin = storage.pin(key).await;
+    (pin.as_deref() == Some(digest)).then(|| origin.to_string())
+}
+
+/// Like recorded_origin, with the "<registry>:" prefix stripped: the normalized upstream URL.
+pub(crate) async fn recorded_origin_url(storage: &crate::Storage, key: &str) -> Option<String> {
+    let origin = recorded_origin(storage, key).await?;
+    if let Some(registry) = registry_of_storage_key(key) {
+        let prefix = format!("{}:", registry.as_str());
+        if let Some(url) = origin.strip_prefix(&prefix) {
+            return Some(url.to_string());
+        }
+    }
+    Some(origin)
 }
 
 #[derive(Debug)]
@@ -1207,6 +1320,10 @@ pub(crate) struct RepoProxyFile<'a> {
     /// repo on another. The breaker stays the format's either way: its key is a metric label
     /// on `/metrics`, which names no mirror. `None` answers a 429 `404`, as 1.4.14 did.
     pub(crate) rate_limited_upstream: Option<&'a str>,
+    /// The breaker of this file's own upstream instead of the format's: for the ranked
+    /// multi-upstream path, where every candidate reports to a breaker of its own and its
+    /// `429` window is its own too. `None` keeps the format's breaker, as before.
+    pub(crate) breaker_upstream: Option<&'a str>,
 }
 
 pub(crate) enum ServedMetadata {
@@ -1277,16 +1394,31 @@ type StoredReader = (
     std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
 );
 
+/// Why a cold miss of a proxied package ended: the upstream's own error — which a caller that
+/// walks several upstreams ranks on — or the response the single-upstream path answers with.
+pub(crate) enum FillError {
+    Upstream(ProxyError),
+    Response(Response),
+}
+
 impl RepoProxyFile<'_> {
     /// The breaker and the rate-limit window the repo's upstream requests go through, and what
     /// an upstream `429` is to them.
     fn scope(&self) -> (BreakerScope<'_>, On429) {
-        match self.rate_limited_upstream {
-            Some(upstream) => (
-                BreakerScope::format_with_upstream_window(self.rt, upstream),
-                On429::RateLimited,
-            ),
-            None => (self.rt.into(), On429::NotFound),
+        let on_429 = if self.rate_limited_upstream.is_some() {
+            On429::RateLimited
+        } else {
+            On429::NotFound
+        };
+        match self.breaker_upstream {
+            Some(upstream) => (BreakerScope::upstream(self.rt, upstream), on_429),
+            None => match self.rate_limited_upstream {
+                Some(upstream) => (
+                    BreakerScope::format_with_upstream_window(self.rt, upstream),
+                    On429::RateLimited,
+                ),
+                None => (self.rt.into(), On429::NotFound),
+            },
         }
     }
 
@@ -1324,7 +1456,22 @@ impl RepoProxyFile<'_> {
             tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to store upstream file");
             StatusCode::BAD_GATEWAY.into_response()
         })?;
+        self.record_ranked_origin().await;
         Ok(data)
+    }
+
+    /// On the ranked multi-upstream path, keep beside the stored object the upstream it came
+    /// from, so a later revalidation or a fallback asks that upstream first. The single-upstream
+    /// path writes nothing new.
+    async fn record_ranked_origin(&self) {
+        if self.breaker_upstream.is_some() {
+            // The configured upstream, not the file's URL: the sidecar names the upstream an
+            // object came from, so a later request can match it against the configured list.
+            let upstream = self.breaker_upstream.unwrap_or(&self.url);
+            if let Err(e) = record_origin(&self.state.storage, &self.key, upstream).await {
+                tracing::debug!(registry = self.registry, key = %self.key, error = %e, "failed to record the upstream a proxied file came from");
+            }
+        }
     }
 
     pub(crate) async fn immutable_metadata(self, sha256: Option<&repo_pin::Sha256Hex>) -> Response {
@@ -1339,8 +1486,19 @@ impl RepoProxyFile<'_> {
             }
             Ok(data) => {
                 self.record(RepoPull::ProxyFetch);
-                self.state
-                    .spawn_cache_immutable(self.registry, self.key, data.clone());
+                if self.breaker_upstream.is_some() {
+                    // The ranked path records where the bytes came from, which waits for the write.
+                    if !crate::skip_cache_write(&self.key)
+                        && self.state.storage.stat(&self.key).await.is_none()
+                        && self.state.storage.put(&self.key, &data).await.is_ok()
+                    {
+                        self.state.repo_index.invalidate(self.registry);
+                    }
+                    self.record_ranked_origin().await;
+                } else {
+                    self.state
+                        .spawn_cache_immutable(self.registry, self.key, data.clone());
+                }
                 metadata_response(self.content_type, data)
             }
             Err(e) => self.unfetched(e),
@@ -1368,7 +1526,17 @@ impl RepoProxyFile<'_> {
         match self.fetch().await {
             Ok(data) => {
                 self.record(RepoPull::ProxyFetch);
-                state.spawn_cache(self.registry, self.key, data.clone());
+                if self.breaker_upstream.is_some() {
+                    // The ranked path records where the bytes came from, which waits for the write.
+                    if !crate::skip_cache_write(&self.key)
+                        && state.storage.put(&self.key, &data).await.is_ok()
+                    {
+                        state.repo_index.invalidate(self.registry);
+                    }
+                    self.record_ranked_origin().await;
+                } else {
+                    state.spawn_cache(self.registry, self.key, data.clone());
+                }
                 Ok(ServedMetadata::Current(data))
             }
             Err(ProxyError::CircuitOpen(reg)) => Err(circuit_open_response(&reg)),
@@ -1382,26 +1550,33 @@ impl RepoProxyFile<'_> {
         }
     }
 
-    pub(crate) async fn package(self, max_file_size: u64) -> Response {
+    /// The package as [`Self::package`] serves it, except that a cold miss the upstream refused
+    /// comes back as the upstream's own [`ProxyError`] instead of the response it is answered
+    /// with: a caller that walks several upstreams tells a 404 from a failure that way.
+    pub(crate) async fn package_outcome(self, max_file_size: u64) -> Result<Response, ProxyError> {
         if let Ok(stored) = self.state.storage.get_reader(&self.key).await {
             self.record(RepoPull::CacheHit);
-            return self.serve_stored(stored, "cache").await;
+            return Ok(self.serve_stored(stored, "cache").await);
         }
         let filled = match self.fill(max_file_size).await {
             Ok(filled) => filled,
-            Err(response) => return response,
+            Err(FillError::Upstream(e)) => return Err(e),
+            Err(FillError::Response(response)) => return Ok(response),
         };
-        match filled {
-            Filled::Stored => match self.state.storage.get_reader(&self.key).await {
-                Ok(stored) => {
-                    self.record(RepoPull::ProxyFetch);
-                    self.serve_stored(stored, &self.url).await
+        Ok(match filled {
+            Filled::Stored => {
+                self.record_ranked_origin().await;
+                match self.state.storage.get_reader(&self.key).await {
+                    Ok(stored) => {
+                        self.record(RepoPull::ProxyFetch);
+                        self.serve_stored(stored, &self.url).await
+                    }
+                    Err(e) => {
+                        tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(registry = self.registry, key = %self.key, error = %e, "Failed to read stored upstream package");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            },
+            }
             Filled::Unstored(spooled) => {
                 self.record(RepoPull::ProxyFetch);
                 self.serve_spooled(&spooled).await
@@ -1413,6 +1588,14 @@ impl RepoProxyFile<'_> {
             Filled::Refused(Refusal::NotStored) => {
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
             }
+        })
+    }
+
+    pub(crate) async fn package(self, max_file_size: u64) -> Response {
+        let (registry, display, url) = (self.registry, self.display.clone(), self.url.clone());
+        match self.package_outcome(max_file_size).await {
+            Ok(response) => response,
+            Err(e) => repo_unfetched(registry, &display, &url, e),
         }
     }
 
@@ -1445,17 +1628,7 @@ impl RepoProxyFile<'_> {
     }
 
     fn unfetched(&self, e: ProxyError) -> Response {
-        match e {
-            ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
-            // A 429 with what is left of the upstream's window, never a 404 (#1325).
-            e @ ProxyError::RateLimited { .. } => {
-                UpstreamMiss::of(&e).response(self.registry, &self.display)
-            }
-            e => {
-                tracing::debug!(registry = self.registry, url = %self.url, error = ?e, "proxy fetch failed with no cached copy");
-                StatusCode::NOT_FOUND.into_response()
-            }
-        }
+        repo_unfetched(self.registry, &self.display, &self.url, e)
     }
 
     fn quarantine(&self) -> (crate::digest_quarantine::QuarantineMode, i64) {
@@ -1524,12 +1697,12 @@ impl RepoProxyFile<'_> {
             .into_response()
     }
 
-    async fn fill(&self, limit: u64) -> Result<Filled, Response> {
+    async fn fill(&self, limit: u64) -> Result<Filled, FillError> {
         let mut refusal = None;
         let asked = async {
             self.ask(limit)
                 .await
-                .map_err(|response| refusal = Some(response))
+                .map_err(|error| refusal = Some(error))
                 .ok()
         };
         let flight = if self.state.config.server.proxy_coalesce {
@@ -1554,18 +1727,18 @@ impl RepoProxyFile<'_> {
             }
             Some(crate::proxy_coalesce::Flight::Follower(value)) => value,
             None => {
-                return Err(
-                    refusal.unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-                )
+                return Err(refusal.unwrap_or_else(|| {
+                    FillError::Response(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+                }))
             }
         };
         filled.await.map_err(|e| {
             tracing::error!(registry = self.registry, key = %self.key, error = %e, "upstream package download ended with no result");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            FillError::Response(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         })
     }
 
-    async fn ask(&self, limit: u64) -> Result<(PackageFill, Download), Response> {
+    async fn ask(&self, limit: u64) -> Result<(PackageFill, Download), FillError> {
         let (scope, on_429) = self.scope();
         let response = proxy_fetch_response(
             &self.state.http_client,
@@ -1575,15 +1748,19 @@ impl RepoProxyFile<'_> {
             (&self.state.circuit_breaker, scope),
         )
         .await
-        .map_err(|e| self.unfetched(e))?;
+        .map_err(FillError::Upstream)?;
         if response.content_length().is_some_and(|len| len > limit) {
-            return Err(upstream_too_large(self.registry, &self.url, limit));
+            return Err(FillError::Response(upstream_too_large(
+                self.registry,
+                &self.url,
+                limit,
+            )));
         }
         let spool =
             match spool::SpoolFile::create(&stream_temp_dir(&self.state.config.storage.path)).await
             {
                 Ok(spool) => spool,
-                Err(e) => return Err(self.pass_through(response, limit, &e)),
+                Err(e) => return Err(FillError::Response(self.pass_through(response, limit, &e))),
             };
         let (sender, filled) = tokio::sync::oneshot::channel();
         let download = Download {
@@ -1654,6 +1831,20 @@ impl RepoProxyFile<'_> {
             drop(lease);
             let _ = sender.send(filled);
         });
+    }
+}
+
+/// The answer to an upstream error with no cached copy to serve: the open breaker as 503, a
+/// rate limit as what the upstream said (#1325), anything else as 404.
+fn repo_unfetched(registry: &'static str, display: &str, url: &str, e: ProxyError) -> Response {
+    match e {
+        ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
+        // A 429 with what is left of the upstream's window, never a 404 (#1325).
+        e @ ProxyError::RateLimited { .. } => UpstreamMiss::of(&e).response(registry, display),
+        e => {
+            tracing::debug!(registry, url, error = ?e, "proxy fetch failed with no cached copy");
+            StatusCode::NOT_FOUND.into_response()
+        }
     }
 }
 
@@ -4299,10 +4490,11 @@ mod proxy_off_means_off {
         .await;
     }
 
-    /// Only `upstream_url` reads a format's upstream setting in its handler: every decision about
-    /// asking an upstream goes through the one rule that reads a blank setting as switched off.
+    /// No handler reads a format's upstream setting itself: every decision about asking an
+    /// upstream goes through the config's `upstreams()`, the one place that folds the legacy
+    /// `proxy` into the list and reads a blank setting as switched off.
     #[test]
-    fn only_upstream_url_reads_the_upstream_setting() {
+    fn handlers_read_their_upstreams_through_the_config() {
         for (format, field, source) in [
             ("gems", "gems", include_str!("gems.rs")),
             ("nuget", "nuget", include_str!("nuget.rs")),
@@ -4312,23 +4504,26 @@ mod proxy_off_means_off {
             ("cpan", "cpan", include_str!("cpan.rs")),
         ] {
             let code = source.split("#[cfg(test)]").next().unwrap();
+            // The chain may be written across lines (`state\n    .config\n    .gems\n    .upstreams()`).
+            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
             let read = format!("state.config.{field}.proxy");
             // The field itself, not `proxy_timeout` or `proxy_auth`.
-            let at: Vec<usize> = code
+            let at: Vec<usize> = compact
                 .match_indices(&read)
                 .map(|(i, _)| i)
                 .filter(|i| {
-                    !code[i + read.len()..]
+                    !compact[i + read.len()..]
                         .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 })
                 .collect();
-            assert_eq!(at.len(), 1, "{format}: {read} read {} times", at.len());
-            let before = &code[..at[0]];
-            let function = before.rfind("\nfn ").unwrap_or(0);
-            assert!(
-                before[function..].starts_with("\nfn upstream_url(state: &AppState)"),
-                "{format}: {read} read outside upstream_url"
+            assert_eq!(
+                at.len(),
+                0,
+                "{format}: {read} read {} times in the handler",
+                at.len()
             );
+            let list = format!("state.config.{field}.upstreams()");
+            assert!(compact.contains(&list), "{format}: {list} is never read");
         }
     }
 }

@@ -3844,6 +3844,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             circuit_breaker: Arc::new(crate::circuit_breaker::CircuitBreakerRegistry::new(
                 ctx.state.config.circuit_breaker.clone(),
             )),
+            upstream_ranks: Arc::new(crate::upstream_select::RankCache::new()),
             proxy_coalesce: crate::proxy_coalesce::InflightMap::new(),
             blob_flights: crate::proxy_coalesce::InflightMap::new(),
             package_fills: crate::proxy_coalesce::InflightMap::new(),

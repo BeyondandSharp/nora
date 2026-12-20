@@ -17,14 +17,15 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::cache_ttl::is_within_ttl;
-use crate::config::UpstreamAuth;
+use crate::circuit_breaker::BreakerScope;
+use crate::config::{UpstreamAuth, UpstreamSelection};
 use crate::registry::{
     circuit_open_response, nora_base_url as nora_base_url_shared, proxy_fetch,
     proxy_fetch_conditional, read_validators, write_validators, ProxyError, Revalidation,
     Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -131,45 +132,66 @@ async fn search_packages(State(state): State<AppState>, RawQuery(raw_query): Raw
         }
     }
 
-    let Some(proxy_url) = &state.config.pub_dart.proxy else {
+    let ups = pub_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-
-    let url = if raw_query.is_empty() {
-        format!("{}/api/packages", proxy_url.trim_end_matches('/'))
-    } else {
-        format!(
-            "{}/api/packages?{}",
-            proxy_url.trim_end_matches('/'),
-            raw_query
+    }
+    let highest = pub_selects_highest(&state);
+    let mut attempts = PubAttempts::default();
+    for up in &ups {
+        let url = if raw_query.is_empty() {
+            format!("{}/api/packages", up.base.trim_end_matches('/'))
+        } else {
+            format!(
+                "{}/api/packages?{}",
+                up.base.trim_end_matches('/'),
+                raw_query
+            )
+        };
+        match fetch_pub_api_at(
+            &state,
+            &url,
+            up.auth.as_deref(),
+            pub_scope(&state, &up.base),
         )
-    };
-
-    match fetch_pub_api(&state, &url, &state.circuit_breaker).await {
-        Ok(data) => {
-            let nora_base = pub_base_url(&state);
-            let rewritten = rewrite_search_response(&data, &nora_base, proxy_url).unwrap_or(data);
-            cache_bytes(&state, key, rewritten.clone()).await;
-            pub_json_response(rewritten)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if let Some(ref data) = cached_data {
-                if state.config.pub_dart.serve_stale {
-                    tracing::warn!(
-                        registry = "pub",
-                        query = raw_query,
-                        error = ?e,
-                        "Pub upstream error, serving stale search results"
-                    );
-                    return pub_stale_json_response(data.to_vec());
-                }
+        .await
+        {
+            Ok(data) => {
+                let nora_base = pub_base_url(&state);
+                let rewritten =
+                    rewrite_search_response(&data, &nora_base, &up.base).unwrap_or(data);
+                cache_bytes_with_origin(
+                    &state,
+                    key,
+                    rewritten.clone(),
+                    highest.then_some(up.base.as_str()),
+                )
+                .await;
+                return pub_json_response(rewritten);
             }
-            tracing::debug!(error = ?e, query = raw_query, "pub search upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                tracing::debug!(error = ?e, upstream = %up.base, query = raw_query, "pub search upstream error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.pub_dart.serve_stale {
+            tracing::warn!(
+                registry = "pub",
+                query = raw_query,
+                "Pub upstream error, serving stale search results"
+            );
+            return pub_stale_json_response(data.to_vec());
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 async fn package_listing(
@@ -229,97 +251,128 @@ async fn package_listing(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let Some(proxy_url) = &state.config.pub_dart.proxy else {
+    let ups = pub_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-
-    let url = format!(
-        "{}/api/packages/{}",
-        proxy_url.trim_end_matches('/'),
-        encode_segment(&package)
-    );
-
-    // Revalidate stale metadata with a conditional request when enabled (a cheap
-    // 304 — pub.dev returns validators) and fall back to a full fetch otherwise.
-    // Empty validators ⇒ no conditional headers ⇒ always a 200, which is also how
-    // the first fetch captures validators for next time.
-    let validators = if state.config.pub_dart.revalidate {
-        read_validators(&state.storage, &key)
-            .await
-            .unwrap_or_default()
+    }
+    let highest = pub_selects_highest(&state);
+    let recorded = if highest {
+        crate::registry::recorded_origin(&state.storage, &key).await
     } else {
-        Validators::default()
+        None
     };
-    let had_validators = validators.is_some();
-
-    match proxy_fetch_conditional(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.pub_dart.proxy_timeout),
-        expose_opt(&state.config.pub_dart.proxy_auth).map(UpstreamAuth::Basic),
-        &validators,
-        &state.circuit_breaker,
-        RegistryType::PubDart,
-    )
-    .await
-    {
-        // Upstream unchanged — serve the cached (already-rewritten) body and bump
-        // its freshness. No body downloaded.
-        Ok(Revalidation::NotModified) => {
-            let body = match state.storage.get(&key).await {
-                Ok(b) => b,
-                Err(_) => match &cached_data {
-                    Some(b) => b.clone(),
-                    None => return StatusCode::BAD_GATEWAY.into_response(),
-                },
-            };
-            crate::metrics::PROXY_UPSTREAM_304_TOTAL
-                .with_label_values(&["pub"])
-                .inc();
-            crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
-                .with_label_values(&["pub"])
-                .inc_by(body.len() as u64);
-            let storage = state.storage.clone();
-            let key_clone = key.clone();
-            let bump = body.clone();
-            state.cache_writes.spawn("pub", async move {
-                let _ = storage.put(&key_clone, &bump).await;
-            });
-            pub_json_response(body.to_vec())
-        }
-        // New body — rewrite, cache the rewritten body first, then persist the
-        // fresh validators (body-before-sidecar ordering).
-        Ok(Revalidation::Modified { body, validators }) => {
-            let nora_base = pub_base_url(&state);
-            let rewritten = rewrite_package_response(&body, &nora_base, &package).unwrap_or(body);
-            cache_bytes(&state, key.clone(), rewritten.clone()).await;
-            write_validators(&state.storage, &key, &validators).await;
-            state.repo_index.invalidate("pub");
-            pub_json_response(rewritten)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if had_validators {
-                crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+    let ranked = match pub_rank(&state, &package, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    let mut attempts = PubAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let identity = crate::registry::origin_identity(RegistryType::PubDart, &up.base);
+        let same_origin = recorded.as_deref() == Some(identity.as_str());
+        let url = format!(
+            "{}/api/packages/{}",
+            up.base.trim_end_matches('/'),
+            encode_segment(&package)
+        );
+        // Revalidate stale metadata with a conditional request when enabled (a cheap
+        // 304 — pub.dev returns validators) and fall back to a full fetch otherwise.
+        // Empty validators ⇒ no conditional headers ⇒ always a 200, which is also how
+        // the first fetch captures validators for next time. Validators only go to the
+        // source that wrote them.
+        let validators = if state.config.pub_dart.revalidate && (!highest || same_origin) {
+            read_validators(&state.storage, &key)
+                .await
+                .unwrap_or_default()
+        } else {
+            Validators::default()
+        };
+        let had_validators = validators.is_some();
+        let result = proxy_fetch_conditional(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.pub_dart.proxy_timeout),
+            up.auth.as_deref().map(UpstreamAuth::Basic),
+            &validators,
+            &state.circuit_breaker,
+            pub_scope(&state, &up.base),
+        )
+        .await;
+        match result {
+            // Upstream unchanged — serve the cached (already-rewritten) body and bump
+            // its freshness. No body downloaded.
+            Ok(Revalidation::NotModified) => {
+                let body = match state.storage.get(&key).await {
+                    Ok(b) => b,
+                    Err(_) => match &cached_data {
+                        Some(b) => b.clone(),
+                        None => return StatusCode::BAD_GATEWAY.into_response(),
+                    },
+                };
+                crate::metrics::PROXY_UPSTREAM_304_TOTAL
                     .with_label_values(&["pub"])
                     .inc();
+                crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
+                    .with_label_values(&["pub"])
+                    .inc_by(body.len() as u64);
+                let storage = state.storage.clone();
+                let key_clone = key.clone();
+                let bump = body.clone();
+                let origin = highest.then(|| up.base.clone());
+                state.cache_writes.spawn("pub", async move {
+                    if storage.put(&key_clone, &bump).await.is_ok() {
+                        if let Some(origin) = origin {
+                            let _ =
+                                crate::registry::record_origin(&storage, &key_clone, &origin).await;
+                        }
+                    }
+                });
+                return pub_json_response(body.to_vec());
             }
-            if let Some(ref data) = cached_data {
-                if state.config.pub_dart.serve_stale {
-                    tracing::warn!(
-                        registry = "pub",
-                        package = %package,
-                        error = ?e,
-                        "Pub upstream error, serving stale package listing"
-                    );
-                    return pub_stale_json_response(data.to_vec());
+            // New body — rewrite, cache the rewritten body first, then persist the
+            // fresh validators (body-before-sidecar ordering).
+            Ok(Revalidation::Modified { body, validators }) => {
+                let nora_base = pub_base_url(&state);
+                let rewritten =
+                    rewrite_package_response(&body, &nora_base, &package).unwrap_or(body);
+                cache_bytes_with_origin(
+                    &state,
+                    key.clone(),
+                    rewritten.clone(),
+                    highest.then_some(up.base.as_str()),
+                )
+                .await;
+                write_validators(&state.storage, &key, &validators).await;
+                state.repo_index.invalidate("pub");
+                return pub_json_response(rewritten);
+            }
+            Err(e) => {
+                if had_validators {
+                    crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+                        .with_label_values(&["pub"])
+                        .inc();
                 }
+                tracing::debug!(error = ?e, upstream = %up.base, package, "pub package upstream error");
+                attempts.record(e);
             }
-            tracing::debug!(error = ?e, package, "pub package upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.pub_dart.serve_stale {
+            tracing::warn!(registry = "pub", package = %package, "Pub upstream error, serving stale package listing");
+            return pub_stale_json_response(data.to_vec());
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 async fn version_metadata(
@@ -363,43 +416,67 @@ async fn version_metadata(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let Some(proxy_url) = &state.config.pub_dart.proxy else {
+    let ups = pub_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let highest = pub_selects_highest(&state);
+    let ranked = match pub_rank(&state, &package, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
     };
-
-    let url = format!(
-        "{}/api/packages/{}/versions/{}",
-        proxy_url.trim_end_matches('/'),
-        encode_segment(&package),
-        encode_segment(&version)
-    );
-
-    match fetch_pub_api(&state, &url, &state.circuit_breaker).await {
-        Ok(data) => {
-            let nora_base = pub_base_url(&state);
-            let rewritten = rewrite_version_response(&data, &nora_base, &package).unwrap_or(data);
-            cache_bytes(&state, key, rewritten.clone()).await;
-            pub_json_response(rewritten)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if let Some(ref data) = cached_data {
-                if state.config.pub_dart.serve_stale {
-                    tracing::warn!(
-                        registry = "pub",
-                        package = %package,
-                        version = %version,
-                        error = ?e,
-                        "Pub upstream error, serving stale version metadata"
-                    );
-                    return pub_stale_json_response(data.to_vec());
-                }
+    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    let mut attempts = PubAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let url = format!(
+            "{}/api/packages/{}/versions/{}",
+            up.base.trim_end_matches('/'),
+            encode_segment(&package),
+            encode_segment(&version)
+        );
+        match fetch_pub_api_at(
+            &state,
+            &url,
+            up.auth.as_deref(),
+            pub_scope(&state, &up.base),
+        )
+        .await
+        {
+            Ok(data) => {
+                let nora_base = pub_base_url(&state);
+                let rewritten =
+                    rewrite_version_response(&data, &nora_base, &package).unwrap_or(data);
+                cache_bytes_with_origin(
+                    &state,
+                    key,
+                    rewritten.clone(),
+                    highest.then_some(up.base.as_str()),
+                )
+                .await;
+                return pub_json_response(rewritten);
             }
-            tracing::debug!(error = ?e, package, version, "pub version upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                tracing::debug!(error = ?e, upstream = %up.base, package, version, "pub version upstream error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.pub_dart.serve_stale {
+            tracing::warn!(registry = "pub", package = %package, version = %version, "Pub upstream error, serving stale version metadata");
+            return pub_stale_json_response(data.to_vec());
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 async fn package_advisories(
@@ -443,39 +520,63 @@ async fn package_advisories(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let Some(proxy_url) = &state.config.pub_dart.proxy else {
+    let ups = pub_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let highest = pub_selects_highest(&state);
+    let ranked = match pub_rank(&state, &package, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
     };
-
-    let url = format!(
-        "{}/api/packages/{}/advisories",
-        proxy_url.trim_end_matches('/'),
-        encode_segment(&package)
-    );
-
-    match fetch_pub_api(&state, &url, &state.circuit_breaker).await {
-        Ok(data) => {
-            cache_bytes(&state, key, data.clone()).await;
-            pub_json_response(data)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if let Some(ref data) = cached_data {
-                if state.config.pub_dart.serve_stale {
-                    tracing::warn!(
-                        registry = "pub",
-                        package = %package,
-                        error = ?e,
-                        "Pub upstream error, serving stale advisories"
-                    );
-                    return pub_stale_json_response(data.to_vec());
-                }
+    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    let mut attempts = PubAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let url = format!(
+            "{}/api/packages/{}/advisories",
+            up.base.trim_end_matches('/'),
+            encode_segment(&package)
+        );
+        match fetch_pub_api_at(
+            &state,
+            &url,
+            up.auth.as_deref(),
+            pub_scope(&state, &up.base),
+        )
+        .await
+        {
+            Ok(data) => {
+                cache_bytes_with_origin(
+                    &state,
+                    key,
+                    data.clone(),
+                    highest.then_some(up.base.as_str()),
+                )
+                .await;
+                return pub_json_response(data);
             }
-            tracing::debug!(error = ?e, package, "pub advisories upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                tracing::debug!(error = ?e, upstream = %up.base, package, "pub advisories upstream error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.pub_dart.serve_stale {
+            tracing::warn!(registry = "pub", package = %package, "Pub upstream error, serving stale advisories");
+            return pub_stale_json_response(data.to_vec());
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 async fn download_archive(
@@ -562,7 +663,7 @@ async fn download_archive(
                 // A copy NORA owns has nowhere else to come from: unavailable, its bytes not sent.
                 // A proxied one is fetched again below and checked as on its first download.
                 crate::registry::Sidecar::Unreadable(e) => {
-                    if internal || state.config.pub_dart.proxy.is_none() {
+                    if internal || pub_upstreams(&state).is_empty() {
                         return crate::registry::local_copy_unreadable(
                             "pub",
                             &format!("{key}.sha256"),
@@ -653,126 +754,306 @@ async fn download_archive(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let Some(proxy_url) = &state.config.pub_dart.proxy else {
+    let ups = pub_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let highest = pub_selects_highest(&state);
+    let ranked = match pub_rank(&state, &package, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
     };
-
-    let encoded_version = encode_segment(version);
-    let url = if proxy_url.contains("pub.dev") {
-        format!(
-            "{}/api/archives/{}-{}.tar.gz",
-            proxy_url.trim_end_matches('/'),
-            encode_segment(&package),
-            encoded_version
+    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    let mut attempts = PubAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let encoded_version = encode_segment(version);
+        let url = if up.base.contains("pub.dev") {
+            format!(
+                "{}/api/archives/{}-{}.tar.gz",
+                up.base.trim_end_matches('/'),
+                encode_segment(&package),
+                encoded_version
+            )
+        } else {
+            format!(
+                "{}/packages/{}/versions/{}.tar.gz",
+                up.base.trim_end_matches('/'),
+                encode_segment(&package),
+                encoded_version
+            )
+        };
+        let result = proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.pub_dart.proxy_timeout),
+            up.auth.as_deref().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            pub_scope(&state, &up.base),
         )
-    } else {
-        format!(
-            "{}/packages/{}/versions/{}.tar.gz",
-            proxy_url.trim_end_matches('/'),
-            encode_segment(&package),
-            encoded_version
-        )
-    };
+        .await;
+        match result {
+            Ok(data) => {
+                // The allowlist's pinned integrity holds on the first download too, before anything is cached:
+                // the cache-hit branch checks the same rule.
+                if let Some(response) = crate::curation::verify_integrity(
+                    &state.curation().curation_engine,
+                    crate::curation::RegistryType::PubDart,
+                    &package,
+                    Some(version),
+                    &data,
+                ) {
+                    return response;
+                }
+                let hash = hex::encode(sha2::Sha256::digest(&data));
+                cache_bytes_with_origin(
+                    &state,
+                    key.clone(),
+                    data.clone(),
+                    highest.then_some(up.base.as_str()),
+                )
+                .await;
+                cache_bytes(&state, format!("{}.sha256", key), hash.into_bytes()).await;
+                state.repo_index.invalidate("pub");
 
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.pub_dart.proxy_timeout),
-        expose_opt(&state.config.pub_dart.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::PubDart,
-    )
-    .await
-    {
-        Ok(data) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::PubDart,
-                &package,
-                Some(version),
-                &data,
-            ) {
-                return response;
-            }
-            let hash = hex::encode(sha2::Sha256::digest(&data));
-            cache_bytes(&state, key.clone(), data.clone()).await;
-            cache_bytes(&state, format!("{}.sha256", key), hash.into_bytes()).await;
-            state.repo_index.invalidate("pub");
-
-            state.metrics.record_download("pub");
-            state.metrics.record_cache_miss("pub");
-            state.activity.push(ActivityEntry::new(
-                ActionType::Pull,
-                format!("{}@{}", package, version),
-                crate::registry_type::RegistryType::PubDart,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "pub", ""));
-
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.pub_dart.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
+                state.metrics.record_download("pub");
+                state.metrics.record_cache_miss("pub");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::Pull,
+                    format!("{}@{}", package, version),
+                    crate::registry_type::RegistryType::PubDart,
+                    "PROXY",
+                ));
                 state
-                    .config
-                    .curation
-                    .pub_dart
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "pub",
-                &data,
-                &q_mode,
-                q_secs,
-                &url,
-                crate::digest_quarantine::first_seen_seed(
-                    state.config.server.trust_upstream_dates,
-                    publish_date,
-                ),
-            ) {
-                return resp;
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "pub", ""));
+
+                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                    state.config.curation.pub_dart.quarantine.as_ref().or(state
+                        .config
+                        .curation
+                        .quarantine
+                        .as_ref()),
+                    state
+                        .config
+                        .curation
+                        .pub_dart
+                        .quarantine_ttl
+                        .as_deref()
+                        .or(state.config.curation.quarantine_ttl.as_deref()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "pub",
+                    &data,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    crate::digest_quarantine::first_seen_seed(
+                        state.config.server.trust_upstream_dates,
+                        publish_date,
+                    ),
+                ) {
+                    return resp;
+                }
+                return archive_response(data);
             }
-            archive_response(data)
+            Err(e) => {
+                tracing::debug!(error = ?e, upstream = %up.base, package, version, "pub archive upstream error");
+                attempts.record(e);
+            }
         }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, package, version, "pub archive upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+    }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    StatusCode::BAD_GATEWAY.into_response()
+}
+
+/// One configured pub upstream: its base URL and optional Basic credential.
+#[derive(Clone)]
+struct PubUpstream {
+    base: String,
+    auth: Option<String>,
+}
+
+fn pub_upstreams(state: &AppState) -> Vec<PubUpstream> {
+    state
+        .config
+        .pub_dart
+        .upstreams()
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.url().trim().is_empty() {
+                return None;
+            }
+            Some(PubUpstream {
+                base: entry.url().to_string(),
+                auth: entry.auth().map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+fn pub_selects_highest(state: &AppState) -> bool {
+    state.config.upstream_selection_of(RegistryType::PubDart) == UpstreamSelection::HighestVersion
+}
+
+fn pub_rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let ttl = if state.config.pub_dart.metadata_ttl > 0 {
+        Duration::from_secs(state.config.pub_dart.metadata_ttl as u64)
+    } else {
+        Duration::ZERO
+    };
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+fn pub_scope<'a>(state: &AppState, base: &'a str) -> BreakerScope<'a> {
+    if pub_selects_highest(state) {
+        BreakerScope::upstream(RegistryType::PubDart, base)
+    } else {
+        BreakerScope::from(RegistryType::PubDart)
+    }
+}
+
+#[derive(Default)]
+struct PubAttempts {
+    not_found: bool,
+    circuit_open: Option<String>,
+    failed: bool,
+}
+
+impl PubAttempts {
+    fn record(&mut self, error: ProxyError) {
+        match error {
+            ProxyError::NotFound => self.not_found = true,
+            ProxyError::CircuitOpen(key) => {
+                if self.circuit_open.is_none() {
+                    self.circuit_open = Some(key);
+                }
+            }
+            _ => self.failed = true,
         }
     }
 }
 
-async fn fetch_pub_api(
+async fn fetch_pub_api_at(
     state: &AppState,
     url: &str,
-    cb: &crate::circuit_breaker::CircuitBreakerRegistry,
+    auth: Option<&str>,
+    scope: BreakerScope<'_>,
 ) -> Result<Vec<u8>, ProxyError> {
     super::proxy_fetch_core(
         &state.http_client,
         url,
         Duration::from_secs(state.config.pub_dart.proxy_timeout),
-        expose_opt(&state.config.pub_dart.proxy_auth).map(UpstreamAuth::Basic),
+        auth.map(UpstreamAuth::Basic),
         Some(("Accept", PUB_CONTENT_TYPE)),
         |response| async { response.bytes().await.map(|b| b.to_vec()) },
-        cb,
-        RegistryType::PubDart,
+        &state.circuit_breaker,
+        scope,
     )
     .await
 }
 
+fn pub_probe_versions(data: &[u8]) -> ProbeOutcome {
+    let Ok(json) = serde_json::from_slice::<Value>(data) else {
+        return ProbeOutcome::Unknown;
+    };
+    let Some(versions) = json.get("versions").and_then(|v| v.as_array()) else {
+        return ProbeOutcome::Unknown;
+    };
+    ProbeOutcome::Versions(
+        versions
+            .iter()
+            .filter_map(|entry| entry.get("version")?.as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+async fn pub_rank(
+    state: &AppState,
+    package: &str,
+    ups: &[PubUpstream],
+) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
+    let urls: Vec<&str> = ups.iter().map(|up| up.base.as_str()).collect();
+    let (ttl, negative_ttl) = pub_rank_ttls(state);
+    rank_upstreams(
+        state,
+        RegistryType::PubDart,
+        package,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, base| {
+            let state = state.clone();
+            let auth = ups.get(index).and_then(|up| up.auth.clone());
+            let package = package.to_string();
+            async move {
+                let url = format!(
+                    "{}/api/packages/{}",
+                    base.trim_end_matches('/'),
+                    encode_segment(&package)
+                );
+                let scope = BreakerScope::upstream(RegistryType::PubDart, &base);
+                match fetch_pub_api_at(&state, &url, auth.as_deref(), scope).await {
+                    Ok(data) => Ok(pub_probe_versions(&data)),
+                    Err(e) => probe_from_proxy_error(&e, &base),
+                }
+            }
+        },
+    )
+    .await
+}
+
+async fn pub_attempt_order(
+    state: &AppState,
+    key: &str,
+    ups: &[PubUpstream],
+    ranked: Vec<usize>,
+) -> Vec<usize> {
+    let mut order = ranked;
+    if pub_selects_highest(state) {
+        if let Some(recorded) = crate::registry::recorded_origin(&state.storage, key).await {
+            if let Some(index) = ups.iter().position(|up| {
+                crate::registry::origin_identity(RegistryType::PubDart, &up.base) == recorded
+            }) {
+                if order.first() == Some(&index) || order.is_empty() {
+                    order.retain(|&candidate| candidate != index);
+                    order.insert(0, index);
+                } else if !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+        }
+    }
+    if order.is_empty() {
+        order = (0..ups.len()).collect();
+    }
+    order
+}
+
 async fn cache_bytes(state: &AppState, key: String, data: Vec<u8>) {
+    cache_bytes_with_origin(state, key, data, None).await;
+}
+
+async fn cache_bytes_with_origin(
+    state: &AppState,
+    key: String,
+    data: Vec<u8>,
+    origin: Option<&str>,
+) {
     if let Err(e) = state.storage.put(&key, &data).await {
         tracing::warn!(key = %key, error = %e, "pub: failed to cache proxy data");
+        return;
+    }
+    if let Some(origin) = origin {
+        let _ = crate::registry::record_origin(&state.storage, &key, origin).await;
     }
 }
 
@@ -2102,5 +2383,433 @@ mod unreadable_sidecar {
                 "upstream {status}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod multi_upstream_selection_tests {
+    use super::*;
+    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::secrets::ProtectedString;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn listing(base: &str, versions: &[&str]) -> String {
+        let rows: Vec<Value> = versions
+            .iter()
+            .map(|version| {
+                serde_json::json!({
+                    "version": version,
+                    "archive_url": format!("{base}/api/archives/http-{version}.tar.gz"),
+                    "archive_sha256": "abc123",
+                    "pubspec": {"name": "http", "version": version}
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "name": "http",
+            "latest": rows.last(),
+            "versions": rows
+        })
+        .to_string()
+    }
+
+    fn full(url: String, auth: &str) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url,
+            auth: Some(ProtectedString::from(auth)),
+        })
+    }
+
+    fn context(proxies: Vec<ProxyEntry>, selection: UpstreamSelection) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.pub_dart.enabled = true;
+            cfg.pub_dart.proxies = proxies;
+            cfg.pub_dart.upstream_selection = selection;
+            cfg.pub_dart.metadata_ttl = 300;
+            cfg.pub_dart.revalidate = false;
+            cfg.server.trust_upstream_dates = false;
+        })
+    }
+
+    async fn mount_listing(up: &MockServer, package: &str, body: String) {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/packages/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(up)
+            .await;
+    }
+
+    async fn mount_archive(up: &MockServer, package: &str, version: &str, body: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/packages/{package}/versions/{version}.tar.gz"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes().to_vec()))
+            .mount(up)
+            .await;
+    }
+
+    async fn mount_archive_status(up: &MockServer, package: &str, version: &str, status: u16) {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/packages/{package}/versions/{version}.tar.gz"
+            )))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(up)
+            .await;
+    }
+
+    async fn listing_requests(up: &MockServer, package: &str) -> usize {
+        let target = format!("/api/packages/{package}");
+        up.received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == target)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn higher_version_upstream_wins_and_metadata_has_only_its_versions() {
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&low, "http", listing(&low.uri(), &["1.0.0"])).await;
+        mount_listing(&high, "http", listing(&high.uri(), &["2.0.0"])).await;
+        let urls = (low.uri(), high.uri());
+        let ctx = context(
+            vec![
+                ProxyEntry::Simple(urls.0.clone()),
+                ProxyEntry::Simple(urls.1.clone()),
+            ],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(!body.contains("1.0.0"), "{body}");
+        assert!(!body.contains(&urls.0), "{body}");
+        assert!(!body.contains(&urls.1), "{body}");
+        assert!(
+            body.contains("/pub/packages/http/versions/2.0.0.tar.gz"),
+            "{body}"
+        );
+        assert_eq!(
+            crate::registry::recorded_origin(&ctx.state.storage, "pub/api/packages/http.json")
+                .await
+                .as_deref(),
+            Some(crate::registry::origin_identity(RegistryType::PubDart, &urls.1).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn equal_or_unknown_versions_follow_written_order() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&first, "http", listing(&first.uri(), &["1.0.0"])).await;
+        mount_listing(&second, "http", listing(&second.uri(), &["1.0.0"])).await;
+        mount_archive(&first, "http", "1.0.0", "first").await;
+        mount_archive(&second, "http", "1.0.0", "second").await;
+        let urls = (first.uri(), second.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/1.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"first");
+
+        // An answer whose versions cannot be read ranks as unknown: written order holds.
+        let (u0, u1) = (MockServer::start().await, MockServer::start().await);
+        for up in [&u0, &u1] {
+            Mock::given(method("GET"))
+                .and(path("/api/packages/http"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+                .mount(up)
+                .await;
+        }
+        mount_archive(&u0, "http", "1.0.0", "first-unknown").await;
+        mount_archive(&u1, "http", "1.0.0", "second-unknown").await;
+        let urls = (u0.uri(), u1.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/1.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"first-unknown");
+    }
+
+    #[tokio::test]
+    async fn missing_version_and_failures_fall_back_along_the_ranking() {
+        // Winner ranks higher but lacks the requested archive version.
+        let (winner, next) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&winner, "http", listing(&winner.uri(), &["2.0.0"])).await;
+        mount_listing(&next, "http", listing(&next.uri(), &["1.0.0"])).await;
+        mount_archive(&next, "http", "1.0.0", "from-next").await;
+        let urls = (winner.uri(), next.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/1.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"from-next");
+
+        // Winner fails with 5xx: next ranked upstream serves.
+        let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&failing, "http", listing(&failing.uri(), &["2.0.0"])).await;
+        mount_listing(&healthy, "http", listing(&healthy.uri(), &["2.0.0"])).await;
+        mount_archive_status(&failing, "http", "2.0.0", 503).await;
+        mount_archive(&healthy, "http", "2.0.0", "healthy").await;
+        let urls = (failing.uri(), healthy.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/2.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"healthy");
+
+        // Winner's breaker is open: next ranked upstream serves.
+        let (tripped, backup) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&tripped, "http", listing(&tripped.uri(), &["2.0.0"])).await;
+        mount_listing(&backup, "http", listing(&backup.uri(), &["2.0.0"])).await;
+        mount_archive(&backup, "http", "2.0.0", "backup").await;
+        let urls = (tripped.uri(), backup.uri());
+        let tripped_url = urls.0.clone();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.pub_dart.enabled = true;
+            cfg.pub_dart.proxies =
+                vec![ProxyEntry::Simple(tripped_url), ProxyEntry::Simple(urls.1)];
+            cfg.pub_dart.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.pub_dart.metadata_ttl = 300;
+            cfg.pub_dart.revalidate = false;
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.reset_timeout = 3600;
+            cfg.server.trust_upstream_dates = false;
+        });
+        let warm = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(warm.status(), StatusCode::OK);
+        ctx.state
+            .circuit_breaker
+            .open_for_test(&crate::circuit_breaker::upstream_key("pub", &urls.0));
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/2.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"backup");
+    }
+
+    #[tokio::test]
+    async fn search_next_url_and_archive_host_are_rewritten_to_nora() {
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&low, "http", listing(&low.uri(), &["1.0.0"])).await;
+        mount_listing(&high, "http", listing(&high.uri(), &["2.0.0"])).await;
+        mount_archive(&high, "http", "2.0.0", "archive-high").await;
+        // Search has no package coordinate: first source answers and its next_url is rewritten.
+        Mock::given(method("GET"))
+            .and(path("/api/packages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "packages": [],
+                "next_url": format!("{}/api/packages?page=2", low.uri())
+            })))
+            .mount(&low)
+            .await;
+        let urls = (low.uri(), high.uri());
+        let ctx = context(
+            vec![
+                ProxyEntry::Simple(urls.0.clone()),
+                ProxyEntry::Simple(urls.1.clone()),
+            ],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages?q=http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("/pub/api/packages?page=2"), "{body}");
+        assert!(!body.contains(&urls.0), "{body}");
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/2.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"archive-high");
+        assert_eq!(
+            crate::registry::recorded_origin(
+                &ctx.state.storage,
+                "pub/packages/http/versions/2.0.0.tar.gz"
+            )
+            .await
+            .as_deref(),
+            Some(crate::registry::origin_identity(RegistryType::PubDart, &urls.1).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_go_only_to_their_own_upstream() {
+        let (auth_a, auth_b) = ("user:alpha", "user:beta");
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&low, "http", listing(&low.uri(), &["1.0.0"])).await;
+        mount_listing(&high, "http", listing(&high.uri(), &["2.0.0"])).await;
+        mount_archive(&high, "http", "2.0.0", "high").await;
+        let ctx = context(
+            vec![full(low.uri(), auth_a), full(high.uri(), auth_b)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/2.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let expected_a = crate::config::basic_auth_header(auth_a);
+        let expected_b = crate::config::basic_auth_header(auth_b);
+        let low_requests = low.received_requests().await.unwrap_or_default();
+        assert!(!low_requests.is_empty());
+        for req in &low_requests {
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_a.as_str())
+            );
+        }
+        let high_requests = high.received_requests().await.unwrap_or_default();
+        assert!(high_requests
+            .iter()
+            .any(|r| r.url.path().ends_with(".tar.gz")));
+        for req in &high_requests {
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_b.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ranking_is_probed_once_within_ttl() {
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&low, "http", listing(&low.uri(), &["1.0.0"])).await;
+        mount_listing(&high, "http", listing(&high.uri(), &["2.0.0"])).await;
+        mount_archive(&high, "http", "1.0.0", "one").await;
+        mount_archive(&high, "http", "2.0.0", "two").await;
+        let urls = (low.uri(), high.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let first = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/1.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let before = (
+            listing_requests(&low, "http").await,
+            listing_requests(&high, "http").await,
+        );
+        assert_eq!(before, (1, 1));
+        let second = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/2.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(
+            (
+                listing_requests(&low, "http").await,
+                listing_requests(&high, "http").await
+            ),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn order_mode_sends_no_extra_upstream_requests() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&first, "http", listing(&first.uri(), &["1.0.0"])).await;
+        mount_listing(&second, "http", listing(&second.uri(), &["2.0.0"])).await;
+        mount_archive(&first, "http", "1.0.0", "first").await;
+        mount_archive(&second, "http", "1.0.0", "second").await;
+        let urls = (first.uri(), second.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::Order,
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/pub/packages/http/versions/1.0.0.tar.gz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"first");
+        let first_paths: Vec<String> = first
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(first_paths, vec!["/packages/http/versions/1.0.0.tar.gz"]);
+        assert!(second
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("2.0.0"), "{body}");
+        assert!(second
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
     }
 }

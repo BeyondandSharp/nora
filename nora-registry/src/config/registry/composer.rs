@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -22,6 +23,8 @@ pub struct ComposerConfig {
     /// its repositories in order and stops at the first that has the package.
     #[serde(default)]
     pub proxies: Vec<ComposerProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// Seconds a cached upstream document (`packages.json`, `p2/*.json`) is served
@@ -101,6 +104,7 @@ impl Default for ComposerConfig {
             proxy: default_composer_proxy(),
             proxy_auth: None,
             proxies: Vec::new(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             metadata_ttl: 300,
             serve_stale: true,
@@ -130,6 +134,13 @@ impl ComposerConfig {
         }
     }
 
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        let upstreams = self.upstreams();
+        let refs: Vec<(&str, Option<&str>)> =
+            upstreams.iter().map(|u| (u.url(), u.auth())).collect();
+        upstream_list_problems("composer.proxies", &refs, false)
+    }
+
     pub(in crate::config) fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("NORA_COMPOSER_ENABLED") {
             self.enabled = val.to_lowercase() == "true" || val == "1";
@@ -149,6 +160,10 @@ impl ComposerConfig {
         if let Ok(val) = env::var("NORA_COMPOSER_PROXIES") {
             self.proxies = parse_proxies_env(&val);
         }
+        apply_upstream_selection_env(
+            &mut self.upstream_selection,
+            "NORA_COMPOSER_UPSTREAM_SELECTION",
+        );
         if let Ok(val) = env::var("NORA_COMPOSER_PROXY_TIMEOUT") {
             super::super::parse_env_warn(
                 "NORA_COMPOSER_PROXY_TIMEOUT",

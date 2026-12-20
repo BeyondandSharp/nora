@@ -573,6 +573,11 @@ mod one_judge_tests {
             "the one judge: the client parser",
         ),
         (
+            "registry/conan.rs",
+            "search_versions",
+            "a Conan reference's name/version@user/channel, not a URL's userinfo",
+        ),
+        (
             "config/server.rs",
             "public_host",
             "NORA's own public URL, not an upstream",

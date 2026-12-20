@@ -1,6 +1,10 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{
+    apply_upstream_selection_env, fold_legacy_proxy, parse_proxy_entries_env,
+    proxy_entries_problems, ProxyEntry, UpstreamSelection,
+};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -16,6 +20,11 @@ pub struct TerraformConfig {
     pub proxy: Option<String>,
     #[serde(default, skip_serializing)]
     pub proxy_auth: Option<ProtectedString>,
+    /// Multi-upstream list; when non-empty replaces `proxy`/`proxy_auth`.
+    #[serde(default)]
+    pub proxies: Vec<ProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     #[serde(default = "super::go::default_go_zip_timeout")]
@@ -48,6 +57,8 @@ impl Default for TerraformConfig {
             enabled: false,
             proxy: default_terraform_proxy(),
             proxy_auth: None,
+            proxies: Vec::new(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             proxy_timeout_dl: 120,
             metadata_ttl: 300,
@@ -58,6 +69,19 @@ impl Default for TerraformConfig {
 }
 
 impl TerraformConfig {
+    /// Effective, precedence-ordered upstream list.
+    pub fn upstreams(&self) -> Vec<ProxyEntry> {
+        if !self.proxies.is_empty() {
+            self.proxies.clone()
+        } else {
+            fold_legacy_proxy(&self.proxy, &self.proxy_auth)
+        }
+    }
+
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        proxy_entries_problems("terraform", &self.proxies, &self.proxy, &self.proxy_auth)
+    }
+
     pub(in crate::config) fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("NORA_TF_ENABLED") {
             self.enabled = val.to_lowercase() == "true" || val == "1";
@@ -72,6 +96,10 @@ impl TerraformConfig {
                 Some(ProtectedString::new(val))
             };
         }
+        if let Ok(val) = env::var("NORA_TF_PROXIES") {
+            self.proxies = parse_proxy_entries_env(&val);
+        }
+        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_TF_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_TF_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_TF_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

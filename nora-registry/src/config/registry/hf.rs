@@ -1,6 +1,10 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{
+    apply_upstream_selection_env, fold_legacy_proxy, parse_proxy_entries_env,
+    proxy_entries_problems, ProxyEntry, UpstreamSelection,
+};
 use serde::{Deserialize, Serialize};
 use std::env;
 
@@ -15,6 +19,11 @@ pub struct HfConfig {
     pub enabled: bool,
     #[serde(default = "default_hf_proxy")]
     pub proxy: Option<String>,
+    /// Multi-upstream list; when non-empty replaces `proxy`. There is no legacy `proxy_auth`.
+    #[serde(default)]
+    pub proxies: Vec<ProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     /// Seconds for one metadata request to the upstream.
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
@@ -40,6 +49,8 @@ impl Default for HfConfig {
         Self {
             enabled: false,
             proxy: default_hf_proxy(),
+            proxies: Vec::new(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             cdn_hosts: default_hf_cdn_hosts(),
         }
@@ -47,6 +58,30 @@ impl Default for HfConfig {
 }
 
 impl HfConfig {
+    /// Effective, precedence-ordered upstream list.
+    pub fn upstreams(&self) -> Vec<ProxyEntry> {
+        if !self.proxies.is_empty() {
+            self.proxies.clone()
+        } else {
+            fold_legacy_proxy(&self.proxy, &None)
+        }
+    }
+
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        let (mut warnings, errors) =
+            proxy_entries_problems("hf", &self.proxies, &self.proxy, &None);
+        // The Hub proxy serves public repositories only and sends no credential upstream, so a
+        // credential written on an entry is read by nobody: say so instead of ignoring it.
+        for (index, entry) in self.proxies.iter().enumerate() {
+            if entry.auth().is_some() {
+                warnings.push(format!(
+                    "hf.proxies[{index}]: auth is ignored — the Hugging Face proxy serves public repositories only and sends no credential upstream"
+                ));
+            }
+        }
+        (warnings, errors)
+    }
+
     pub(in crate::config) fn apply_env_overrides(&mut self) {
         if let Ok(val) = env::var("NORA_HF_ENABLED") {
             self.enabled = val.to_lowercase() == "true" || val == "1";
@@ -54,6 +89,10 @@ impl HfConfig {
         if let Ok(val) = env::var("NORA_HF_PROXY") {
             self.proxy = if val.is_empty() { None } else { Some(val) };
         }
+        if let Ok(val) = env::var("NORA_HF_PROXIES") {
+            self.proxies = parse_proxy_entries_env(&val);
+        }
+        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_HF_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_HF_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_HF_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

@@ -26,13 +26,16 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
-use crate::config::UpstreamAuth;
+use crate::circuit_breaker::BreakerScope;
+use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
 use crate::registry::{
     circuit_open_response, nora_base_url, proxy_fetch, proxy_fetch_text,
-    proxy_fetch_text_with_retry, ProxyError, Retry, UpstreamMiss,
+    proxy_fetch_text_with_retry, record_origin, recorded_origin_url, ProxyError, Retry,
+    UpstreamMiss,
 };
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_client::UpstreamError;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -232,43 +235,101 @@ async fn provider_versions(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => with_json(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_providers(&state, &ups, &ns, &ptype).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
+        }
+    } else {
+        Vec::new()
     };
-    let url = format!(
-        "{}/v1/providers/{}/{}/versions",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        ptype
-    );
+    let order = prefer_recorded(
+        &state,
+        RegistryType::Terraform,
+        &storage_key,
+        &ups,
+        candidate_order(ranked, ups.len()),
+    )
+    .await;
 
     let fallback = usable(cached_data.clone());
-    match fetch_metadata(&state, &url, fallback.is_some(), budget).await {
-        Ok(text) => {
-            state.metrics.record_download("terraform");
-            state.metrics.record_cache_miss("terraform");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                format!("{}/{}", ns, ptype),
-                crate::registry_type::RegistryType::Terraform,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    let mut last_failure: Option<ProxyError> = None;
+    for index in order {
+        let up = &ups[index];
+        let url = format!(
+            "{}/v1/providers/{}/{}/versions",
+            up.url().trim_end_matches('/'),
+            ns,
+            ptype
+        );
+        match fetch_metadata(&state, up, &url, fallback.is_some(), budget).await {
+            Ok(text) => {
+                state.metrics.record_download("terraform");
+                state.metrics.record_cache_miss("terraform");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    format!("{}/{}", ns, ptype),
+                    crate::registry_type::RegistryType::Terraform,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
 
-            state.spawn_cache("terraform", storage_key, Bytes::from(text.clone()));
-            with_json(text.into_bytes())
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(provider = format!("{}/{}", ns, ptype), error = ?e, "Terraform upstream error");
-            serve_stale_or_fail(&state, fallback, "provider_versions", &e)
+                store_metadata_with_origin(
+                    &state,
+                    "terraform",
+                    &storage_key,
+                    Bytes::from(text.clone()),
+                    highest.then_some(up.url()),
+                )
+                .await;
+                return with_json(text.into_bytes());
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e)
+                        .response("terraform", &format!("{}/{}", ns, ptype));
+                }
+                tracing::debug!(provider = format!("{}/{}", ns, ptype), url, error = ?e, "Terraform upstream error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+                if !matches!(e, ProxyError::NotFound) {
+                    last_failure = Some(e);
+                }
+            }
         }
     }
+    if failed {
+        if let Some(data) = fallback {
+            if state.config.terraform.serve_stale {
+                if let Some(error) = &last_failure {
+                    note_stale("provider_versions", error);
+                }
+                return with_stale_json(data.to_vec());
+            }
+        }
+        if let Some(error) = &last_failure {
+            return upstream_failure(error);
+        }
+        return miss
+            .for_listing()
+            .response("terraform", &format!("{}/{}", ns, ptype));
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Provider download metadata ─────────────────────────────────────────
@@ -349,49 +410,104 @@ async fn provider_download_meta(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => with_json(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_providers(&state, &ups, &ns, &ptype).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
+        }
+    } else {
+        Vec::new()
     };
-    let url = format!(
-        "{}/v1/providers/{}/{}/{}/download/{}/{}",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        ptype,
-        ver,
-        os,
-        arch
-    );
+    let order = prefer_recorded(
+        &state,
+        RegistryType::Terraform,
+        &storage_key,
+        &ups,
+        candidate_order(ranked, ups.len()),
+    )
+    .await;
 
     let fallback = usable(cached_data.clone());
-    match fetch_metadata(&state, &url, fallback.is_some(), budget).await {
-        Ok(text) => {
-            // Rewrite download_url to point through NORA
-            let rewritten = rewrite_download_url(&text, &base_url, &ns, &ptype, &ver);
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    let mut last_failure: Option<ProxyError> = None;
+    for index in order {
+        let up = &ups[index];
+        let url = format!(
+            "{}/v1/providers/{}/{}/{}/download/{}/{}",
+            up.url().trim_end_matches('/'),
+            ns,
+            ptype,
+            ver,
+            os,
+            arch
+        );
+        match fetch_metadata(&state, up, &url, fallback.is_some(), budget).await {
+            Ok(text) => {
+                // Rewrite download_url to point through NORA
+                let rewritten = rewrite_download_url(&text, &base_url, &ns, &ptype, &ver);
 
-            state.metrics.record_download("terraform");
-            state.metrics.record_cache_miss("terraform");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact,
-                crate::registry_type::RegistryType::Terraform,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
+                state.metrics.record_download("terraform");
+                state.metrics.record_cache_miss("terraform");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    artifact,
+                    crate::registry_type::RegistryType::Terraform,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
 
-            state.spawn_cache("terraform", storage_key, Bytes::from(rewritten.clone()));
-            with_json(strip_nora_internal_fields(rewritten.as_bytes()))
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Terraform download metadata error");
-            serve_stale_or_fail(&state, fallback, "provider_download_meta", &e)
+                store_metadata_with_origin(
+                    &state,
+                    "terraform",
+                    &storage_key,
+                    Bytes::from(rewritten.clone()),
+                    highest.then_some(up.url()),
+                )
+                .await;
+                return with_json(strip_nora_internal_fields(rewritten.as_bytes()));
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("terraform", &storage_key);
+                }
+                tracing::debug!(error = ?e, url, "Terraform download metadata error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+                if !matches!(e, ProxyError::NotFound) {
+                    last_failure = Some(e);
+                }
+            }
         }
     }
+    if failed {
+        if let Some(data) = fallback {
+            if state.config.terraform.serve_stale {
+                if let Some(error) = &last_failure {
+                    note_stale("provider_download_meta", error);
+                }
+                return with_stale_json(data.to_vec());
+            }
+        }
+        if let Some(error) = &last_failure {
+            return upstream_failure(error);
+        }
+        return miss.for_listing().response("terraform", &storage_key);
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Provider binary download (immutable) ───────────────────────────────
@@ -515,83 +631,162 @@ async fn provider_download_binary(
 
     // No upstream when the operator switched it off: a provider file not stored is not fetched
     // from anywhere, the release host its metadata names included.
-    if upstream_url(&state).is_none() {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-
-    // Where the upstream's download metadata says the file is: from the stored metadata, or,
-    // when it is not stored yet, from the upstream (#1150).
-    let url = match resolve_upstream_download_url(&state, ns, ptype, ver, filename).await {
-        Ok(url) => url,
-        Err(ProxyError::NotFound) => return StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => return circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Terraform download metadata error");
-            return StatusCode::BAD_GATEWAY.into_response();
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_providers(&state, &ups, ns, ptype).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
         }
+    } else {
+        Vec::new()
     };
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.terraform.proxy_timeout_dl),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Terraform,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            state.metrics.record_download("terraform");
-            state.metrics.record_cache_miss("terraform");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                path,
-                crate::registry_type::RegistryType::Terraform,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
-
-            // Immutable cache
-            state.spawn_cache_immutable("terraform", storage_key, Bytes::from(bytes.clone()));
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.terraform.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
-                state
-                    .config
-                    .curation
-                    .terraform
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "terraform",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            ) {
-                return resp;
+    let platform = parse_os_arch_from_filename(filename);
+    let mut order = candidate_order(ranked, ups.len());
+    if let Some((os, arch)) = platform {
+        let key = format!(
+            "terraform/providers/{}/{}/{}/{}_{}.json",
+            ns, ptype, ver, os, arch
+        );
+        order = prefer_recorded(&state, RegistryType::Terraform, &key, &ups, order).await;
+    } else if highest {
+        let prefix = format!("terraform/providers/{}/{}/{}/", ns, ptype, ver);
+        if let Ok(keys) = state.storage.list(&prefix).await {
+            for key in keys {
+                if key.ends_with(".json") {
+                    if let Some(orig) = recorded_origin_url(&state.storage, &key).await {
+                        if let Some(pos) = order
+                            .iter()
+                            .position(|&index| ups[index].url().trim_end_matches('/') == orig)
+                        {
+                            let chosen = order[pos];
+                            let mut reordered = Vec::with_capacity(order.len());
+                            reordered.push(chosen);
+                            reordered
+                                .extend(order.iter().copied().filter(|&index| index != chosen));
+                            order = reordered;
+                        }
+                        break;
+                    }
+                }
             }
-            with_binary(bytes)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Terraform binary download error");
-            StatusCode::BAD_GATEWAY.into_response()
         }
     }
-}
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for index in order {
+        let up = &ups[index];
+        let meta =
+            match metadata_for_candidate(&state, up, ns, ptype, ver, filename, platform, highest)
+                .await
+            {
+                Ok(Some(json)) => json,
+                Ok(None) => {
+                    miss.answered();
+                    continue;
+                }
+                Err(e) => {
+                    if matches!(e, ProxyError::Refused) {
+                        return UpstreamMiss::of(&e).response("terraform", &path);
+                    }
+                    tracing::debug!(error = ?e, "Terraform download metadata error");
+                    if !matches!(e, ProxyError::NotFound) {
+                        failed = true;
+                    }
+                    miss.record(&e);
+                    continue;
+                }
+            };
+        let Some(url) = upstream_url_of_file(&meta, filename) else {
+            miss.answered();
+            continue;
+        };
+        match proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.terraform.proxy_timeout_dl),
+            auth_for_url(&ups, &url),
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Terraform, up),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                state.metrics.record_download("terraform");
+                state.metrics.record_cache_miss("terraform");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    path.clone(),
+                    crate::registry_type::RegistryType::Terraform,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
 
+                if highest {
+                    if let Err(e) = state.storage.put(&storage_key, &bytes).await {
+                        tracing::warn!(key = %storage_key, error = %e, "Terraform: failed to cache provider file");
+                    } else if let Err(e) =
+                        record_origin(&state.storage, &storage_key, up.url()).await
+                    {
+                        tracing::warn!(key = %storage_key, error = %e, "Terraform: failed to record provider file origin");
+                    }
+                } else {
+                    state.spawn_cache_immutable(
+                        "terraform",
+                        storage_key.clone(),
+                        Bytes::from(bytes.clone()),
+                    );
+                }
+                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                    state.config.curation.terraform.quarantine.as_ref().or(state
+                        .config
+                        .curation
+                        .quarantine
+                        .as_ref()),
+                    state
+                        .config
+                        .curation
+                        .terraform
+                        .quarantine_ttl
+                        .as_deref()
+                        .or(state.config.curation.quarantine_ttl.as_deref()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "terraform",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                ) {
+                    return resp;
+                }
+                return with_binary(bytes);
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("terraform", &path);
+                }
+                tracing::debug!(error = ?e, "Terraform binary download error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
+        }
+    }
+    if failed {
+        return miss.for_listing().response("terraform", &path);
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
 // ── Module versions ────────────────────────────────────────────────────
 
 async fn module_versions(
@@ -644,44 +839,102 @@ async fn module_versions(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => with_json(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_modules(&state, &ups, &ns, &name, &provider).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
+        }
+    } else {
+        Vec::new()
     };
-    let url = format!(
-        "{}/v1/modules/{}/{}/{}/versions",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        name,
-        provider
-    );
+    let order = prefer_recorded(
+        &state,
+        RegistryType::Terraform,
+        &storage_key,
+        &ups,
+        candidate_order(ranked, ups.len()),
+    )
+    .await;
 
     let fallback = usable(cached_data.clone());
-    match fetch_metadata(&state, &url, fallback.is_some(), budget).await {
-        Ok(text) => {
-            state.metrics.record_download("terraform");
-            state.metrics.record_cache_miss("terraform");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                format!("{}/{}/{}", ns, name, provider),
-                crate::registry_type::RegistryType::Terraform,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    let mut last_failure: Option<ProxyError> = None;
+    for index in order {
+        let up = &ups[index];
+        let url = format!(
+            "{}/v1/modules/{}/{}/{}/versions",
+            up.url().trim_end_matches('/'),
+            ns,
+            name,
+            provider
+        );
+        match fetch_metadata(&state, up, &url, fallback.is_some(), budget).await {
+            Ok(text) => {
+                state.metrics.record_download("terraform");
+                state.metrics.record_cache_miss("terraform");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    format!("{}/{}/{}", ns, name, provider),
+                    crate::registry_type::RegistryType::Terraform,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
 
-            state.spawn_cache("terraform", storage_key, Bytes::from(text.clone()));
-            with_json(text.into_bytes())
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Terraform module versions error");
-            serve_stale_or_fail(&state, fallback, "module_versions", &e)
+                store_metadata_with_origin(
+                    &state,
+                    "terraform",
+                    &storage_key,
+                    Bytes::from(text.clone()),
+                    highest.then_some(up.url()),
+                )
+                .await;
+                return with_json(text.into_bytes());
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e)
+                        .response("terraform", &format!("{}/{}/{}", ns, name, provider));
+                }
+                tracing::debug!(error = ?e, url, "Terraform module versions error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+                if !matches!(e, ProxyError::NotFound) {
+                    last_failure = Some(e);
+                }
+            }
         }
     }
+    if failed {
+        if let Some(data) = fallback {
+            if state.config.terraform.serve_stale {
+                if let Some(error) = &last_failure {
+                    note_stale("module_versions", error);
+                }
+                return with_stale_json(data.to_vec());
+            }
+        }
+        if let Some(error) = &last_failure {
+            return upstream_failure(error);
+        }
+        return miss
+            .for_listing()
+            .response("terraform", &format!("{}/{}/{}", ns, name, provider));
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 // ── Module download ────────────────────────────────────────────────────
@@ -740,53 +993,97 @@ async fn module_download(
     }
 
     // No upstream when the operator switched it off.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let fetched = upstream_module_source(&state, &proxy_url, &ns, &name, &provider, &ver).await;
-
-    match fetched {
-        Ok(Some(original_url)) => {
-            state.metrics.record_download("terraform");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                format!("{}/{}/{} v{}", ns, name, provider, ver),
-                crate::registry_type::RegistryType::Terraform,
-                "PROXY",
-            ));
-
-            // An archive source goes through NORA (air-gap safe); anything else is the
-            // client's to fetch, and nothing is stored for it (#1209).
-            let rewritten =
-                rewrite_module_source_url(&original_url, &base_url, &ns, &name, &provider, &ver);
-            if rewritten != original_url {
-                state.spawn_cache("terraform", source_url_key, Bytes::from(original_url));
-            }
-
-            (
-                StatusCode::NO_CONTENT,
-                [("x-terraform-get", rewritten.as_str())],
-            )
-                .into_response()
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_modules(&state, &ups, &ns, &name, &provider).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
         }
-        // A 2xx without the source header breaks the protocol: a failed upstream.
-        Ok(None) => UpstreamMiss::of(&ProxyError::Upstream(502))
-            .response("terraform", &format!("{ns}/{name}/{provider}/{ver}")),
-        // A 4xx says the module is not there; a 5xx, network error or timeout is a failed
-        // upstream; an open breaker is the 503 it is everywhere.
-        Err(e) => {
-            tracing::debug!(error = ?e, "Terraform module download error");
-            UpstreamMiss::of(&e).response("terraform", &format!("{ns}/{name}/{provider}/{ver}"))
+    } else {
+        Vec::new()
+    };
+    let order = prefer_recorded(
+        &state,
+        RegistryType::Terraform,
+        &source_url_key,
+        &ups,
+        candidate_order(ranked, ups.len()),
+    )
+    .await;
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    let mut winner: Option<(String, usize)> = None;
+    for index in order {
+        let up = &ups[index];
+        match upstream_module_source(&state, up, &ns, &name, &provider, &ver).await {
+            Ok(Some(original)) => {
+                winner = Some((original, index));
+                break;
+            }
+            // A 2xx without the source header breaks the protocol: a failed upstream.
+            Ok(None) => {
+                failed = true;
+                miss.record(&ProxyError::Upstream(502));
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("terraform", &module);
+                }
+                tracing::debug!(error = ?e, "Terraform module download error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
+            }
         }
     }
-}
+    let Some((original_url, winner_index)) = winner else {
+        if failed {
+            return miss.for_listing().response("terraform", &module);
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let winner_up = &ups[winner_index];
+    state.metrics.record_download("terraform");
+    state.activity.push(ActivityEntry::new(
+        ActionType::ProxyFetch,
+        format!("{}/{}/{} v{}", ns, name, provider, ver),
+        crate::registry_type::RegistryType::Terraform,
+        "PROXY",
+    ));
 
+    // An archive source goes through NORA (air-gap safe); anything else is the
+    // client's to fetch, and nothing is stored for it (#1209).
+    let rewritten =
+        rewrite_module_source_url(&original_url, &base_url, &ns, &name, &provider, &ver);
+    if rewritten != original_url {
+        store_metadata_with_origin(
+            &state,
+            "terraform",
+            &source_url_key,
+            Bytes::from(original_url),
+            highest.then_some(winner_up.url()),
+        )
+        .await;
+    }
+
+    (
+        StatusCode::NO_CONTENT,
+        [("x-terraform-get", rewritten.as_str())],
+    )
+        .into_response()
+}
 /// Where the upstream's module download points (`X-Terraform-Get`), or `None` when it answers
-/// without one. Asked through the `terraform` breaker like every other path (#1202): an open
+/// without one. Asked through the upstream's breaker like every other path (#1202): an open
 /// breaker is 503, a failure counts toward opening it.
 async fn upstream_module_source(
     state: &AppState,
-    proxy_url: &str,
+    up: &ProxyEntry,
     ns: &str,
     name: &str,
     provider: &str,
@@ -794,19 +1091,21 @@ async fn upstream_module_source(
 ) -> Result<Option<String>, ProxyError> {
     let url = format!(
         "{}/v1/modules/{}/{}/{}/{}/download",
-        proxy_url.trim_end_matches('/'),
+        up.url().trim_end_matches('/'),
         ns,
         name,
         provider,
         ver
     );
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
 
     // Module download returns 204 with X-Terraform-Get header pointing to source.
     super::proxy_fetch_core(
         &state.http_client,
         &url,
         Duration::from_secs(state.config.terraform.proxy_timeout),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
+        up.auth().map(UpstreamAuth::Basic),
         None,
         |response| async move {
             Ok(response
@@ -815,7 +1114,7 @@ async fn upstream_module_source(
                 .map(|v| v.to_str().unwrap_or("").to_string()))
         },
         &state.circuit_breaker,
-        RegistryType::Terraform,
+        breaker_scope(highest, RegistryType::Terraform, up),
     )
     .await
 }
@@ -901,124 +1200,189 @@ async fn module_source_download(
     }
     // With the upstream switched off, a source URL stored while it was on is not followed: the
     // archive is served from storage or not at all.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = configured_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
-    };
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
 
     // Resolve original upstream URL from cached metadata
     let source_url_key = format!(
         "terraform/modules/{}/{}/{}/{}/_source_url",
         ns, name, provider, ver
     );
-    let upstream_url = match state.storage.get(&source_url_key).await {
+    let stored_source = match state.storage.get(&source_url_key).await {
         // The stored address may carry a `//subdir`: that is the client's, not part of the URL.
-        Ok(data) => split_subdir(&String::from_utf8_lossy(&data)).0,
-        // Not stored: the download's background write had not landed, another replica answered
-        // the download, or it is gone. The upstream's download endpoint is asked again, as the
-        // download asks it (#1150); only an archive source is followed and stored.
-        Err(_) => {
-            let module = format!("{ns}/{name}/{provider}/{ver}");
-            match upstream_module_source(&state, &proxy_url, &ns, &name, &provider, &ver).await {
-                Ok(Some(original))
-                    if rewrite_module_source_url(
-                        &original,
-                        &nora_base_url(&state),
-                        &ns,
-                        &name,
-                        &provider,
-                        &ver,
-                    ) != original =>
-                {
-                    state.spawn_cache("terraform", source_url_key, Bytes::from(original.clone()));
-                    split_subdir(&original).0
+        Ok(data) => Some(split_subdir(&String::from_utf8_lossy(&data)).0),
+        Err(_) => None,
+    };
+    let recorded_source_up = recorded_origin_url(&state.storage, &source_url_key)
+        .await
+        .and_then(|orig| {
+            ups.iter()
+                .position(|up| up.url().trim_end_matches('/') == orig)
+        });
+    let ranked = if highest {
+        match ranked_modules(&state, &ups, &ns, &name, &provider).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
+        }
+    } else {
+        Vec::new()
+    };
+    let order = prefer_recorded(
+        &state,
+        RegistryType::Terraform,
+        &source_url_key,
+        &ups,
+        candidate_order(ranked, ups.len()),
+    )
+    .await;
+    let nora_base = nora_base_url(&state);
+    let module_label = format!("{ns}/{name}/{provider}/{ver}");
+    let mut miss = UpstreamMiss::default();
+    let mut failed = false;
+    for (pos, &index) in order.iter().enumerate() {
+        let up = &ups[index];
+        let (source_url, origin_index) = if pos == 0 && stored_source.is_some() {
+            (
+                stored_source.clone().unwrap_or_default(),
+                recorded_source_up.unwrap_or(index),
+            )
+        } else {
+            match upstream_module_source(&state, up, &ns, &name, &provider, &ver).await {
+                Ok(Some(original)) => {
+                    let rewritten = rewrite_module_source_url(
+                        &original, &nora_base, &ns, &name, &provider, &ver,
+                    );
+                    // A source that is not an archive (a VCS or non-HTTP one) is the client's to
+                    // fetch: there is nothing here to serve.
+                    if rewritten == original {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    store_metadata_with_origin(
+                        &state,
+                        "terraform",
+                        &source_url_key,
+                        Bytes::from(original.clone()),
+                        highest.then_some(up.url()),
+                    )
+                    .await;
+                    (split_subdir(&original).0, index)
                 }
-                // A source that is not an archive (a VCS or non-HTTP one) is the client's to
-                // fetch: there is nothing here to serve.
-                Ok(Some(_)) => return StatusCode::NOT_FOUND.into_response(),
                 // A 2xx without the source header breaks the protocol: a failed upstream, as
                 // the module download answers it.
                 Ok(None) => {
-                    return UpstreamMiss::of(&ProxyError::Upstream(502))
-                        .response("terraform", &module)
+                    failed = true;
+                    miss.record(&ProxyError::Upstream(502));
+                    continue;
                 }
-                Err(e) => return UpstreamMiss::of(&e).response("terraform", &module),
+                Err(e) => {
+                    if matches!(e, ProxyError::Refused) {
+                        return UpstreamMiss::of(&e).response("terraform", &module_label);
+                    }
+                    if !matches!(e, ProxyError::NotFound) {
+                        failed = true;
+                    }
+                    miss.record(&e);
+                    continue;
+                }
+            }
+        };
+        if !source_url.starts_with("http://") && !source_url.starts_with("https://") {
+            tracing::debug!(url = %source_url, "Module source URL is not HTTP — cannot proxy");
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let origin_up = &ups[origin_index];
+        match proxy_fetch(
+            &state.http_client,
+            &source_url,
+            Duration::from_secs(state.config.terraform.proxy_timeout_dl),
+            auth_for_url(&ups, &source_url),
+            &state.circuit_breaker,
+            breaker_scope(highest, RegistryType::Terraform, up),
+        )
+        .await
+        {
+            // A web page (a repository's) is no module: not served, not cached as one (#1209).
+            Ok(bytes) if !looks_like_archive(&bytes) => {
+                tracing::warn!(
+                    module = %format!("{ns}/{name}/{provider}"),
+                    version = %ver,
+                    url = %source_url,
+                    "module source is not an archive, not served or cached"
+                );
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            Ok(bytes) => {
+                state.metrics.record_download("terraform");
+                state.metrics.record_cache_miss("terraform");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    format!("{}/{}/{} v{}", ns, name, provider, ver),
+                    crate::registry_type::RegistryType::Terraform,
+                    "PROXY",
+                ));
+
+                if highest {
+                    if let Err(e) = state.storage.put(&storage_key, &bytes).await {
+                        tracing::warn!(key = %storage_key, error = %e, "Terraform: failed to cache module source");
+                    } else if let Err(e) =
+                        record_origin(&state.storage, &storage_key, origin_up.url()).await
+                    {
+                        tracing::warn!(key = %storage_key, error = %e, "Terraform: failed to record module source origin");
+                    }
+                } else {
+                    state.spawn_cache_immutable(
+                        "terraform",
+                        storage_key.clone(),
+                        Bytes::from(bytes.clone()),
+                    );
+                }
+                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                    state.config.curation.terraform.quarantine.as_ref().or(state
+                        .config
+                        .curation
+                        .quarantine
+                        .as_ref()),
+                    state
+                        .config
+                        .curation
+                        .terraform
+                        .quarantine_ttl
+                        .as_deref()
+                        .or(state.config.curation.quarantine_ttl.as_deref()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate(
+                    &state.digest_store,
+                    "terraform",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &source_url,
+                ) {
+                    return resp;
+                }
+                return with_binary(bytes);
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return UpstreamMiss::of(&e).response("terraform", &module_label);
+                }
+                tracing::debug!(error = ?e, "Terraform module source download error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                }
+                miss.record(&e);
             }
         }
-    };
-
-    // Only proxy HTTP/HTTPS URLs (git:: or other schemes can't be proxied)
-    if !upstream_url.starts_with("http://") && !upstream_url.starts_with("https://") {
-        tracing::debug!(url = %upstream_url, "Module source URL is not HTTP — cannot proxy");
-        return StatusCode::NOT_FOUND.into_response();
     }
-
-    match proxy_fetch(
-        &state.http_client,
-        &upstream_url,
-        Duration::from_secs(state.config.terraform.proxy_timeout_dl),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Terraform,
-    )
-    .await
-    {
-        // A web page (a repository's) is no module: not served, not cached as one (#1209).
-        Ok(bytes) if !looks_like_archive(&bytes) => {
-            tracing::warn!(
-                module = %format!("{ns}/{name}/{provider}"),
-                version = %ver,
-                url = %upstream_url,
-                "module source is not an archive, not served or cached"
-            );
-            StatusCode::BAD_GATEWAY.into_response()
-        }
-        Ok(bytes) => {
-            state.metrics.record_download("terraform");
-            state.metrics.record_cache_miss("terraform");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                format!("{}/{}/{} v{}", ns, name, provider, ver),
-                crate::registry_type::RegistryType::Terraform,
-                "PROXY",
-            ));
-
-            // Immutable cache
-            state.spawn_cache_immutable("terraform", storage_key, Bytes::from(bytes.clone()));
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.terraform.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
-                state
-                    .config
-                    .curation
-                    .terraform
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate(
-                &state.digest_store,
-                "terraform",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &upstream_url,
-            ) {
-                return resp;
-            }
-            with_binary(bytes)
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, "Terraform module source download error");
-            StatusCode::BAD_GATEWAY.into_response()
-        }
+    if failed {
+        return miss.for_listing().response("terraform", &module_label);
     }
+    StatusCode::NOT_FOUND.into_response()
 }
-
 // ── Provider Network Mirror Protocol handlers (#801) ───────────────────
 //
 // Terraform's `network_mirror` speaks a different protocol from the Registry
@@ -1277,47 +1641,89 @@ async fn mirror_fetch_versions(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let Some(proxy_url) = upstream_url(state) else {
+    let ups = configured_upstreams(state);
+    if ups.is_empty() {
         return match cached_data {
             Some(ref data) => parse_json(data).map(VersionList::current),
             None => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
         };
+    }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let ranked = if highest {
+        match ranked_providers(state, &ups, ns, ptype).await {
+            Ok(ranked) => ranked,
+            Err(response) => return Err(Box::new(response)),
+        }
+    } else {
+        Vec::new()
     };
-    let url = format!(
-        "{}/v1/providers/{}/{}/versions",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        ptype
-    );
+    let order = prefer_recorded(
+        state,
+        RegistryType::Terraform,
+        &storage_key,
+        &ups,
+        candidate_order(ranked, ups.len()),
+    )
+    .await;
     let fallback = cached_data
         .as_deref()
         .and_then(|data| serde_json::from_slice::<serde_json::Value>(data).ok());
-    let fetched = fetch_metadata(state, &url, fallback.is_some(), budget)
-        .await
-        .and_then(|text| {
-            serde_json::from_str::<serde_json::Value>(&text)
-                .map(|json| (text, json))
-                .map_err(|e| unreadable(&url, &e))
-        });
-    match fetched {
-        Ok((text, json)) => {
-            state.metrics.record_cache_miss("terraform");
-            state.spawn_cache("terraform", storage_key, Bytes::from(text));
-            Ok(VersionList::current(json))
-        }
-        Err(ProxyError::NotFound) => Err(Box::new(StatusCode::NOT_FOUND.into_response())),
-        Err(e) => {
-            tracing::debug!(provider = format!("{}/{}", ns, ptype), error = ?e, "Terraform mirror versions upstream error");
-            // Serve the usable stored copy if allowed — an open breaker included — else the
-            // failure: 503 for an open breaker, 502 otherwise.
-            match fallback {
-                Some(json) if state.config.terraform.serve_stale => Ok(VersionList {
-                    json,
-                    stale: Some(e),
-                }),
-                _ => Err(Box::new(upstream_failure(&e))),
+    let mut last_failure: Option<ProxyError> = None;
+    let mut failed = false;
+    for index in order {
+        let up = &ups[index];
+        let url = format!(
+            "{}/v1/providers/{}/{}/versions",
+            up.url().trim_end_matches('/'),
+            ns,
+            ptype
+        );
+        let fetched = fetch_metadata(state, up, &url, fallback.is_some(), budget)
+            .await
+            .and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map(|json| (text, json))
+                    .map_err(|e| unreadable(&url, &e))
+            });
+        match fetched {
+            Ok((text, json)) => {
+                state.metrics.record_cache_miss("terraform");
+                store_metadata_with_origin(
+                    state,
+                    "terraform",
+                    &storage_key,
+                    Bytes::from(text),
+                    highest.then_some(up.url()),
+                )
+                .await;
+                return Ok(VersionList::current(json));
+            }
+            Err(e) => {
+                if matches!(e, ProxyError::Refused) {
+                    return Err(Box::new(
+                        UpstreamMiss::of(&e).response("terraform", &storage_key),
+                    ));
+                }
+                tracing::debug!(provider = format!("{}/{}", ns, ptype), error = ?e, "Terraform mirror versions upstream error");
+                if !matches!(e, ProxyError::NotFound) {
+                    failed = true;
+                    last_failure = Some(e);
+                }
             }
         }
+    }
+    if failed {
+        let error = last_failure.unwrap_or(ProxyError::Upstream(502));
+        match fallback {
+            Some(json) if state.config.terraform.serve_stale => Ok(VersionList {
+                json,
+                stale: Some(error),
+            }),
+            _ => Err(Box::new(upstream_failure(&error))),
+        }
+    } else {
+        Err(Box::new(StatusCode::NOT_FOUND.into_response()))
     }
 }
 
@@ -1361,32 +1767,83 @@ async fn mirror_fetch_archive(
         }
         None => {
             // No upstream when the operator switched it off: the archive is not listed.
-            let Some(proxy_url) = upstream_url(state) else {
+            let ups = configured_upstreams(state);
+            if ups.is_empty() {
                 return Ok(None);
+            }
+            let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+                == UpstreamSelection::HighestVersion;
+            let ranked = if highest {
+                match ranked_providers(state, &ups, ns, ptype).await {
+                    Ok(ranked) => ranked,
+                    Err(response) => return Err(ArchiveMiss::Unreadable(Box::new(response))),
+                }
+            } else {
+                Vec::new()
             };
-            let url = format!(
-                "{}/v1/providers/{}/{}/{}/download/{}/{}",
-                proxy_url.trim_end_matches('/'),
-                ns,
-                ptype,
-                ver,
-                os,
-                arch
-            );
-            let text = proxy_fetch_text(
-                &state.http_client,
-                &url,
-                Duration::from_secs(state.config.terraform.proxy_timeout),
-                expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
-                None,
-                &state.circuit_breaker,
-                RegistryType::Terraform,
-            )
-            .await
-            .map_err(ArchiveMiss::Upstream)?;
-            let rewritten = rewrite_download_url(&text, base_url, ns, ptype, ver);
-            state.spawn_cache("terraform", storage_key, Bytes::from(rewritten.clone()));
-            rewritten
+            let order = candidate_order(ranked, ups.len());
+            let mut failure: Option<ProxyError> = None;
+            let mut rewritten = None;
+            for index in order {
+                let up = &ups[index];
+                let url = format!(
+                    "{}/v1/providers/{}/{}/{}/download/{}/{}",
+                    up.url().trim_end_matches('/'),
+                    ns,
+                    ptype,
+                    ver,
+                    os,
+                    arch
+                );
+                match proxy_fetch_text(
+                    &state.http_client,
+                    &url,
+                    Duration::from_secs(state.config.terraform.proxy_timeout),
+                    up.auth().map(UpstreamAuth::Basic),
+                    None,
+                    &state.circuit_breaker,
+                    breaker_scope(highest, RegistryType::Terraform, up),
+                )
+                .await
+                {
+                    Ok(text) => {
+                        let text = rewrite_download_url(&text, base_url, ns, ptype, ver);
+                        store_metadata_with_origin(
+                            state,
+                            "terraform",
+                            &storage_key,
+                            Bytes::from(text.clone()),
+                            highest.then_some(up.url()),
+                        )
+                        .await;
+                        rewritten = Some(text);
+                        break;
+                    }
+                    Err(e) => {
+                        if matches!(e, ProxyError::Refused) {
+                            return Err(ArchiveMiss::Unreadable(Box::new(
+                                UpstreamMiss::of(&e).response("terraform", &storage_key),
+                            )));
+                        }
+                        if matches!(e, ProxyError::NotFound) {
+                            if failure.is_none() {
+                                failure = Some(e);
+                            }
+                        } else {
+                            failure = Some(e);
+                        }
+                    }
+                }
+            }
+            match rewritten {
+                Some(text) => text,
+                None => {
+                    return match failure {
+                        Some(e) => Err(ArchiveMiss::Upstream(e)),
+                        None => Ok(None),
+                    };
+                }
+            }
         }
     };
 
@@ -1466,8 +1923,26 @@ fn url_is_official_terraform(u: &str) -> bool {
     u.contains("registry.terraform.io")
 }
 
-fn terraform_upstream_is_official(state: &AppState) -> bool {
-    upstream_url(state).is_some_and(|u| url_is_official_terraform(&u))
+/// Whether the upstream that wins `ns/ptype` is the official registry (the only one whose /v2
+/// API has release dates). In `order` mode the first configured upstream; in
+/// `highest_version` mode the ranked winner.
+async fn terraform_upstream_is_official(state: &AppState, ns: &str, ptype: &str) -> bool {
+    let ups = configured_upstreams(state);
+    if ups.is_empty() {
+        return false;
+    }
+    if state.config.upstream_selection_of(RegistryType::Terraform) == UpstreamSelection::Order {
+        return url_is_official_terraform(ups[0].url());
+    }
+    let ranked = match ranked_providers(state, &ups, ns, ptype).await {
+        Ok(ranked) => ranked,
+        Err(_) => return false,
+    };
+    let order = candidate_order(ranked, ups.len());
+    order
+        .first()
+        .and_then(|&index| ups.get(index))
+        .is_some_and(|up| url_is_official_terraform(up.url()))
 }
 
 /// Best-effort release date for a Terraform provider version via the
@@ -1546,7 +2021,7 @@ async fn extract_terraform_publish_date(
     // Proxy mode: only the official registry has a per-version date, and only when
     // we're configured to trust upstream-provided dates (#513 — an attacker on a
     // custom mirror could spoof it).
-    if upstream_url(state).is_some() {
+    if !configured_upstreams(state).is_empty() {
         // #68/#733 dependency-confusion: an internal-namespace provider's coordinates
         // must never be sent to the hardcoded public registry.terraform.io/v2 — that
         // would leak them upstream. Block the date query for internal namespaces.
@@ -1561,7 +2036,7 @@ async fn extract_terraform_publish_date(
         // recorded (idempotent `record` ignores the date), so skip the round-trip.
         if !already_cached
             && state.config.server.trust_upstream_dates
-            && terraform_upstream_is_official(state)
+            && terraform_upstream_is_official(state, ns, ptype).await
         {
             return fetch_terraform_registry_date(&state.http_client, ns, ptype, ver, timeout)
                 .await;
@@ -1583,65 +2058,123 @@ async fn extract_terraform_publish_date(
     None
 }
 
-/// Resolve the real upstream download URL for a provider file.
-///
-/// Reads the provider's download metadata, which keeps the upstream's URLs beside the rewritten
-/// ones: `_nora_upstream_url` for an archive, `_nora_upstream_shasums_url` for SHA256SUMS and
-/// `_nora_upstream_shasums_sig_url` for its signature. Metadata that is not stored yet is asked
-/// of the upstream: the file may be requested before the background write of the metadata
-/// lands, on another replica, or after it was evicted (#1150). Nothing is guessed: a file whose
-/// metadata the upstream does not give is not fetched from anywhere, and a file is fetched only
-/// under the name the metadata gives it.
-async fn resolve_upstream_download_url(
+/// The upstream download metadata document of one candidate, rewritten and stored.
+async fn fetch_download_meta_from(
     state: &AppState,
+    up: &ProxyEntry,
     ns: &str,
     ptype: &str,
     ver: &str,
-    filename: &str,
-) -> Result<String, ProxyError> {
-    let field = |json: &serde_json::Value| upstream_url_of_file(json, filename);
+    (os, arch): &(String, String),
+) -> Result<serde_json::Value, ProxyError> {
+    if !is_valid_name(ns)
+        || !is_valid_name(ptype)
+        || !is_valid_version(ver)
+        || !is_valid_name(os)
+        || !is_valid_name(arch)
+    {
+        return Err(ProxyError::NotFound);
+    }
+    let url = format!(
+        "{}/v1/providers/{}/{}/{}/download/{}/{}",
+        up.url().trim_end_matches('/'),
+        ns,
+        ptype,
+        ver,
+        os,
+        arch
+    );
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let text = proxy_fetch_text(
+        &state.http_client,
+        &url,
+        Duration::from_secs(state.config.terraform.proxy_timeout),
+        up.auth().map(UpstreamAuth::Basic),
+        None,
+        &state.circuit_breaker,
+        breaker_scope(highest, RegistryType::Terraform, up),
+    )
+    .await?;
+    let rewritten = rewrite_download_url(&text, &nora_base_url(state), ns, ptype, ver);
+    let json = serde_json::from_str(&rewritten).map_err(|e| unreadable(&url, &e))?;
+    let storage_key = format!(
+        "terraform/providers/{}/{}/{}/{}_{}.json",
+        ns, ptype, ver, os, arch
+    );
+    store_metadata_with_origin(
+        state,
+        "terraform",
+        &storage_key,
+        Bytes::from(rewritten),
+        highest.then_some(up.url()),
+    )
+    .await;
+    Ok(json)
+}
 
-    // For binary .zip files, parse os/arch from filename to find the right metadata
-    let platform = if let Some((os, arch)) = parse_os_arch_from_filename(filename) {
-        let meta_key = format!(
-            "terraform/providers/{}/{}/{}/{}_{}.json",
-            ns, ptype, ver, os, arch
-        );
-        if let Ok(data) = state.storage.get(&meta_key).await {
-            if let Some(url) = serde_json::from_slice(&data).ok().as_ref().and_then(field) {
-                return Ok(url);
-            }
+/// A platform the upstream lists for a provider release, from its own version list.
+async fn fetch_platform_from(
+    state: &AppState,
+    up: &ProxyEntry,
+    ns: &str,
+    ptype: &str,
+    ver: &str,
+) -> Result<(String, String), ProxyError> {
+    if !is_valid_name(ns) || !is_valid_name(ptype) || !is_valid_version(ver) {
+        return Err(ProxyError::NotFound);
+    }
+    let url = format!(
+        "{}/v1/providers/{}/{}/versions",
+        up.url().trim_end_matches('/'),
+        ns,
+        ptype
+    );
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
+    let text = proxy_fetch_text(
+        &state.http_client,
+        &url,
+        Duration::from_secs(state.config.terraform.proxy_timeout),
+        up.auth().map(UpstreamAuth::Basic),
+        None,
+        &state.circuit_breaker,
+        breaker_scope(highest, RegistryType::Terraform, up),
+    )
+    .await?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| unreadable(&url, &e))?;
+    json["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["version"].as_str() == Some(ver))
+        .flat_map(|v| v["platforms"].as_array().into_iter().flatten())
+        .find_map(|p| {
+            Some((
+                p["os"].as_str()?.to_string(),
+                p["arch"].as_str()?.to_string(),
+            ))
+        })
+        .ok_or(ProxyError::NotFound)
+}
+
+/// A cached provider metadata document of `up` (recorded origin matching in highest_version
+/// mode; any cached copy in order mode).
+async fn cached_meta_of_upstream(
+    state: &AppState,
+    key: &str,
+    up: &ProxyEntry,
+    highest: bool,
+) -> Option<serde_json::Value> {
+    let data = state.storage.get(key).await.ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    if highest {
+        let recorded = recorded_origin_url(&state.storage, key).await?;
+        if up.url().trim_end_matches('/') != recorded {
+            return None;
         }
-        (os.to_string(), arch.to_string())
-    } else {
-        // For shasums/sig files, scan any cached metadata for this provider version
-        // (shasums URLs are the same regardless of os/arch)
-        let prefix = format!("terraform/providers/{}/{}/{}/", ns, ptype, ver);
-        // A metadata listing that failed is not "none cached": the file is not fetched, and
-        // so not cached, on a guess about what is stored here.
-        let keys = match state.storage.list(&prefix).await {
-            Ok(keys) => keys,
-            Err(e) => {
-                tracing::warn!(registry = "terraform", prefix = %prefix, error = %e.operator_detail(), "terraform: provider metadata not listed; not fetching");
-                return Err(ProxyError::Network(
-                    "local provider metadata not listed".into(),
-                ));
-            }
-        };
-        for key in keys {
-            if key.ends_with(".json") {
-                if let Ok(data) = state.storage.get(&key).await {
-                    if let Some(url) = serde_json::from_slice(&data).ok().as_ref().and_then(field) {
-                        return Ok(url);
-                    }
-                }
-            }
-        }
-        // Any platform of the release names the same SHA256SUMS.
-        upstream_platform(state, ns, ptype, ver).await?
-    };
-    let meta = upstream_download_meta(state, ns, ptype, ver, &platform).await?;
-    field(&meta).ok_or(ProxyError::NotFound)
+    }
+    Some(json)
 }
 
 /// The upstream URL of the provider file a download metadata document names `filename`: the
@@ -1685,104 +2218,95 @@ fn url_file_name(url: &str) -> Option<String> {
         .map(|name| name.into_owned())
 }
 
-/// A provider's download metadata for one platform from the upstream, rewritten and stored as
-/// the download metadata handlers store it.
-async fn upstream_download_meta(
-    state: &AppState,
-    ns: &str,
-    ptype: &str,
-    ver: &str,
-    (os, arch): &(String, String),
-) -> Result<serde_json::Value, ProxyError> {
-    let Some(proxy_url) = upstream_url(state) else {
-        return Err(ProxyError::NotFound);
-    };
-    if !is_valid_name(ns)
-        || !is_valid_name(ptype)
-        || !is_valid_version(ver)
-        || !is_valid_name(os)
-        || !is_valid_name(arch)
-    {
-        return Err(ProxyError::NotFound);
-    }
-    let url = format!(
-        "{}/v1/providers/{}/{}/{}/download/{}/{}",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        ptype,
-        ver,
-        os,
-        arch
-    );
-    let text = proxy_fetch_text(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.terraform.proxy_timeout),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
-        None,
-        &state.circuit_breaker,
-        RegistryType::Terraform,
-    )
-    .await?;
-    let rewritten = rewrite_download_url(&text, &nora_base_url(state), ns, ptype, ver);
-    let json = serde_json::from_str(&rewritten).map_err(|e| unreadable(&url, &e))?;
-    let storage_key = format!(
-        "terraform/providers/{}/{}/{}/{}_{}.json",
-        ns, ptype, ver, os, arch
-    );
-    state.spawn_cache("terraform", storage_key, Bytes::from(rewritten));
-    Ok(json)
-}
-
 /// An upstream answer that is not the JSON the protocol names: a failed upstream.
 fn unreadable(url: &str, e: &serde_json::Error) -> ProxyError {
     tracing::debug!(url = %url, error = %e, "Terraform upstream answer is not protocol JSON");
     ProxyError::Upstream(502)
 }
 
-/// A platform the upstream lists for a provider release, from its version list.
+/// The download metadata of one candidate that names `filename` (fetching it when no cached
+/// copy of that candidate does).
+#[allow(clippy::too_many_arguments)]
+async fn metadata_for_candidate(
+    state: &AppState,
+    up: &ProxyEntry,
+    ns: &str,
+    ptype: &str,
+    ver: &str,
+    filename: &str,
+    platform: Option<(&str, &str)>,
+    highest: bool,
+) -> Result<Option<serde_json::Value>, ProxyError> {
+    if let Some((os, arch)) = platform {
+        let meta_key = format!(
+            "terraform/providers/{}/{}/{}/{}_{}.json",
+            ns, ptype, ver, os, arch
+        );
+        if let Some(json) = cached_meta_of_upstream(state, &meta_key, up, highest).await {
+            if upstream_url_of_file(&json, filename).is_some() {
+                return Ok(Some(json));
+            }
+        }
+        let json = fetch_download_meta_from(
+            state,
+            up,
+            ns,
+            ptype,
+            ver,
+            &(os.to_string(), arch.to_string()),
+        )
+        .await?;
+        return Ok(Some(json));
+    }
+    let prefix = format!("terraform/providers/{}/{}/{}/", ns, ptype, ver);
+    let keys = state.storage.list(&prefix).await.map_err(|e| {
+        tracing::warn!(registry = "terraform", prefix = %prefix, error = %e.operator_detail(), "terraform: provider metadata not listed; not fetching");
+        ProxyError::Network("local provider metadata not listed".into())
+    })?;
+    for key in keys {
+        if key.ends_with(".json") {
+            if let Some(json) = cached_meta_of_upstream(state, &key, up, highest).await {
+                if upstream_url_of_file(&json, filename).is_some() {
+                    return Ok(Some(json));
+                }
+            }
+        }
+    }
+    let (os, arch) = fetch_platform_from(state, up, ns, ptype, ver).await?;
+    let json = fetch_download_meta_from(state, up, ns, ptype, ver, &(os, arch)).await?;
+    Ok(Some(json))
+}
+
+/// A provider's download metadata for one platform from the first configured upstream,
+/// rewritten and stored as the download metadata handlers store it.
+#[allow(dead_code)]
+async fn upstream_download_meta(
+    state: &AppState,
+    ns: &str,
+    ptype: &str,
+    ver: &str,
+    platform: &(String, String),
+) -> Result<serde_json::Value, ProxyError> {
+    let ups = configured_upstreams(state);
+    let Some(up) = ups.first() else {
+        return Err(ProxyError::NotFound);
+    };
+    fetch_download_meta_from(state, up, ns, ptype, ver, platform).await
+}
+
+/// A platform the upstream lists for a provider release, from its version list (first upstream).
+#[allow(dead_code)]
 async fn upstream_platform(
     state: &AppState,
     ns: &str,
     ptype: &str,
     ver: &str,
 ) -> Result<(String, String), ProxyError> {
-    let Some(proxy_url) = upstream_url(state) else {
+    let ups = configured_upstreams(state);
+    let Some(up) = ups.first() else {
         return Err(ProxyError::NotFound);
     };
-    if !is_valid_name(ns) || !is_valid_name(ptype) || !is_valid_version(ver) {
-        return Err(ProxyError::NotFound);
-    }
-    let url = format!(
-        "{}/v1/providers/{}/{}/versions",
-        proxy_url.trim_end_matches('/'),
-        ns,
-        ptype
-    );
-    let text = proxy_fetch_text(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.terraform.proxy_timeout),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
-        None,
-        &state.circuit_breaker,
-        RegistryType::Terraform,
-    )
-    .await?;
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| unreadable(&url, &e))?;
-    json["versions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|v| v["version"].as_str() == Some(ver))
-        .flat_map(|v| v["platforms"].as_array().into_iter().flatten())
-        .find_map(|p| {
-            Some((
-                p["os"].as_str()?.to_string(),
-                p["arch"].as_str()?.to_string(),
-            ))
-        })
-        .ok_or(ProxyError::NotFound)
+    fetch_platform_from(state, up, ns, ptype, ver).await
 }
 
 /// Extract OS and arch from a terraform provider filename.
@@ -1795,10 +2319,266 @@ fn parse_os_arch_from_filename(filename: &str) -> Option<(&str, &str)> {
     Some((os, arch))
 }
 
-/// The configured upstream, or None when the operator switched it off with an empty
-/// NORA_TF_PROXY: then nothing is asked of any upstream.
-fn upstream_url(state: &AppState) -> Option<String> {
-    crate::config::configured_upstream(&state.config.terraform.proxy).map(str::to_string)
+/// The configured Terraform upstreams in written order; empty switches proxying off.
+fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
+    state
+        .config
+        .terraform
+        .upstreams()
+        .into_iter()
+        .filter(|up| !up.url().trim().is_empty())
+        .collect()
+}
+
+/// Rank cache TTLs from `metadata_ttl`: zero when it is not positive (every request probes),
+/// otherwise the metadata TTL with at most 30 s for an empty ranking.
+fn rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let secs = state.config.terraform.metadata_ttl;
+    if secs <= 0 {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    let ttl = Duration::from_secs(secs as u64);
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+/// Whether two URLs name the same origin (scheme, host and port).
+fn same_origin(a: &str, b: &str) -> bool {
+    let origin = |url: &str| -> Option<String> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let origin = parsed.origin().ascii_serialization();
+        (origin != "null").then_some(origin)
+    };
+    matches!((origin(a), origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// The breaker scope: in `highest_version` mode an upstream's own breaker, in `order` mode the
+/// format's shared breaker as before.
+fn breaker_scope<'a>(
+    highest: bool,
+    registry: RegistryType,
+    up: &'a ProxyEntry,
+) -> BreakerScope<'a> {
+    if highest {
+        BreakerScope::upstream(registry, up.url())
+    } else {
+        BreakerScope::from(registry)
+    }
+}
+
+/// The credential of the configured upstream whose origin is `url`'s, and none otherwise.
+fn auth_for_url<'a>(ups: &'a [ProxyEntry], url: &str) -> Option<UpstreamAuth<'a>> {
+    ups.iter()
+        .find(|up| same_origin(url, up.url()))
+        .and_then(|up| up.auth())
+        .map(UpstreamAuth::Basic)
+}
+
+/// The version strings a Terraform versions JSON lists (provider or module shape).
+fn versions_from_json(json: &serde_json::Value) -> Option<Vec<String>> {
+    let entries = json
+        .get("versions")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| {
+            json.get("modules")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|modules| modules.first())
+                .and_then(|module| module.get("versions"))
+                .and_then(serde_json::Value::as_array)
+        })?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect(),
+    )
+}
+
+/// One upstream's answer to a versions probe.
+async fn probe_versions_url(
+    state: &AppState,
+    up: &ProxyEntry,
+    url: &str,
+) -> Result<ProbeOutcome, UpstreamError> {
+    match proxy_fetch_text(
+        &state.http_client,
+        url,
+        Duration::from_secs(state.config.terraform.proxy_timeout),
+        up.auth().map(UpstreamAuth::Basic),
+        None,
+        &state.circuit_breaker,
+        BreakerScope::upstream(RegistryType::Terraform, up.url()),
+    )
+    .await
+    {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(json) => match versions_from_json(&json) {
+                Some(versions) => Ok(ProbeOutcome::Versions(versions)),
+                None => Ok(ProbeOutcome::Unknown),
+            },
+            Err(_) => Ok(ProbeOutcome::Failed),
+        },
+        Err(e) => probe_from_proxy_error(&e, up.url()),
+    }
+}
+
+/// Rank the configured provider upstreams for `ns/ptype`; `order` mode asks nothing.
+async fn ranked_providers(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    ns: &str,
+    ptype: &str,
+) -> Result<Vec<usize>, Response> {
+    let coordinate = provider_identity(ns, ptype);
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let (ttl, negative_ttl) = rank_ttls(state);
+    match rank_upstreams(
+        state,
+        RegistryType::Terraform,
+        &coordinate,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let state = state.clone();
+            let up = ups[index].clone();
+            let ns = ns.to_string();
+            let ptype = ptype.to_string();
+            async move {
+                let url = format!(
+                    "{}/v1/providers/{}/{}/versions",
+                    up.url().trim_end_matches('/'),
+                    ns,
+                    ptype
+                );
+                probe_versions_url(&state, &up, &url).await
+            }
+        },
+    )
+    .await
+    {
+        Ok(ranked) => Ok(ranked),
+        Err(UpstreamError::Refused(_)) => {
+            Err(UpstreamMiss::of(&ProxyError::Refused).response("terraform", &coordinate))
+        }
+        Err(e) => {
+            tracing::debug!(error = ?e, coordinate, "Terraform provider ranking failed");
+            Err(StatusCode::BAD_GATEWAY.into_response())
+        }
+    }
+}
+
+/// Rank the configured module upstreams for `ns/name/provider`; `order` mode asks nothing.
+async fn ranked_modules(
+    state: &AppState,
+    ups: &[ProxyEntry],
+    ns: &str,
+    name: &str,
+    provider: &str,
+) -> Result<Vec<usize>, Response> {
+    let coordinate = module_identity(ns, name, provider);
+    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let (ttl, negative_ttl) = rank_ttls(state);
+    match rank_upstreams(
+        state,
+        RegistryType::Terraform,
+        &coordinate,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, _url| {
+            let state = state.clone();
+            let up = ups[index].clone();
+            let ns = ns.to_string();
+            let name = name.to_string();
+            let provider = provider.to_string();
+            async move {
+                let url = format!(
+                    "{}/v1/modules/{}/{}/{}/versions",
+                    up.url().trim_end_matches('/'),
+                    ns,
+                    name,
+                    provider
+                );
+                probe_versions_url(&state, &up, &url).await
+            }
+        },
+    )
+    .await
+    {
+        Ok(ranked) => Ok(ranked),
+        Err(UpstreamError::Refused(_)) => {
+            Err(UpstreamMiss::of(&ProxyError::Refused).response("terraform", &coordinate))
+        }
+        Err(e) => {
+            tracing::debug!(error = ?e, coordinate, "Terraform module ranking failed");
+            Err(StatusCode::BAD_GATEWAY.into_response())
+        }
+    }
+}
+
+/// Candidates to walk: the ranking, or every upstream in configured order when none ranked.
+fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
+    if ranked.is_empty() {
+        (0..count).collect()
+    } else {
+        ranked
+    }
+}
+
+/// Move the upstream recorded for `key` first in `highest_version` mode, so a stored copy is
+/// revalidated against its source while that answers, the ranking taking over on a miss.
+async fn prefer_recorded(
+    state: &AppState,
+    registry: RegistryType,
+    key: &str,
+    ups: &[ProxyEntry],
+    order: Vec<usize>,
+) -> Vec<usize> {
+    if state.config.upstream_selection_of(registry) != UpstreamSelection::HighestVersion {
+        return order;
+    }
+    let Some(recorded) = recorded_origin_url(&state.storage, key).await else {
+        return order;
+    };
+    let Some(pos) = order
+        .iter()
+        .position(|&index| ups[index].url().trim_end_matches('/') == recorded)
+    else {
+        return order;
+    };
+    let chosen = order[pos];
+    let mut reordered = Vec::with_capacity(order.len());
+    reordered.push(chosen);
+    reordered.extend(order.iter().copied().filter(|&index| index != chosen));
+    reordered
+}
+
+/// Store a metadata object, recording its upstream in `highest_version` mode (synchronous so
+/// the provenance sidecar describes the stored bytes before the response is sent).
+async fn store_metadata_with_origin(
+    state: &AppState,
+    registry: &'static str,
+    key: &str,
+    data: Bytes,
+    origin: Option<&str>,
+) {
+    if let Some(url) = origin {
+        if let Err(e) = state.storage.put(key, &data).await {
+            tracing::warn!(key, error = %e, "Terraform: failed to cache metadata");
+        } else {
+            if let Err(e) = record_origin(&state.storage, key, url).await {
+                tracing::warn!(key, error = %e, "Terraform: failed to record metadata origin");
+            }
+            state.repo_index.invalidate(registry);
+        }
+    } else {
+        state.spawn_cache(registry, key.to_string(), data);
+    }
 }
 
 use crate::cache_ttl::is_within_ttl;
@@ -1866,6 +2646,7 @@ fn usable(copy: Option<Bytes>) -> Option<Bytes> {
 /// a failure the copy answers. With nothing to fall back to: the full `proxy_timeout`, retried once.
 async fn fetch_metadata(
     state: &AppState,
+    up: &ProxyEntry,
     url: &str,
     fallback: bool,
     budget: Budget,
@@ -1877,14 +2658,16 @@ async fn fetch_metadata(
             "no time left of revalidate_timeout to ask the upstream".to_string(),
         ));
     }
+    let highest = state.config.upstream_selection_of(RegistryType::Terraform)
+        == UpstreamSelection::HighestVersion;
     proxy_fetch_text_with_retry(
         &state.http_client,
         url,
         (timeout, Retry::unless_fallback(fallback)),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
+        up.auth().map(UpstreamAuth::Basic),
         None,
         &state.circuit_breaker,
-        RegistryType::Terraform,
+        breaker_scope(highest, RegistryType::Terraform, up),
     )
     .await
 }
@@ -1933,23 +2716,6 @@ fn with_stale_json(data: Vec<u8>) -> Response {
         data,
     )
         .into_response()
-}
-
-/// Serve stale cached metadata when the upstream failed or its breaker is open (#1230), else the
-/// failure: [`upstream_failure`].
-fn serve_stale_or_fail(
-    state: &AppState,
-    cached: Option<Bytes>,
-    endpoint: &str,
-    error: &ProxyError,
-) -> Response {
-    if let Some(data) = cached {
-        if state.config.terraform.serve_stale {
-            note_stale(endpoint, error);
-            return with_stale_json(data.to_vec());
-        }
-    }
-    upstream_failure(error)
 }
 
 fn with_binary(data: Vec<u8>) -> Response {
@@ -4238,6 +5004,465 @@ mod integration_tests {
                 .unwrap(),
             "bytes"
         );
+    }
+
+    // ── multi-upstream selection ──────────────────────────────────────────
+
+    mod multi_upstream {
+        use super::*;
+        use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+        use crate::test_helpers::upstream_paths;
+        use crate::test_helpers::TestContext;
+        use base64::Engine as _;
+        use serde_json::json;
+        use wiremock::matchers::{header as wm_header, method as wm_method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        async fn mount_get(
+            up: &MockServer,
+            path: &str,
+            auth: Option<&str>,
+            response: ResponseTemplate,
+            priority: Option<u8>,
+        ) {
+            let builder = Mock::given(wm_method("GET")).and(wm_path(path.to_string()));
+            let builder = match auth {
+                Some(credential) => builder.and(wm_header("authorization", credential)),
+                None => builder,
+            };
+            let mock = builder.respond_with(response);
+            let mock = match priority {
+                Some(priority) => mock.with_priority(priority),
+                None => mock,
+            };
+            mock.mount(up).await;
+        }
+
+        async fn mount_provider_upstream(
+            tag: &str,
+            versions: &[&str],
+            auth: Option<&str>,
+        ) -> MockServer {
+            let up = MockServer::start().await;
+            let version_entries: Vec<serde_json::Value> = versions
+                .iter()
+                .map(|ver| {
+                    json!({
+                        "version": ver,
+                        "protocols": ["5.0"],
+                        "platforms": [{"os": "linux", "arch": "amd64"}]
+                    })
+                })
+                .collect();
+            mount_get(
+                &up,
+                "/v1/providers/acme/widget/versions",
+                auth,
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "x-tag": tag,
+                    "versions": version_entries
+                })),
+                None,
+            )
+            .await;
+            for ver in versions {
+                let stem = format!("terraform-provider-widget_{ver}_linux_amd64.zip");
+                let sums = format!("terraform-provider-widget_{ver}_SHA256SUMS");
+                let sig = format!("{sums}.sig");
+                mount_get(
+                    &up,
+                    &format!("/v1/providers/acme/widget/{ver}/download/linux/amd64"),
+                    auth,
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "os": "linux",
+                        "arch": "amd64",
+                        "filename": stem,
+                        "download_url": format!("{}/files/{tag}/{stem}", up.uri()),
+                        "shasums_url": format!("{}/files/{tag}/{sums}", up.uri()),
+                        "shasums_signature_url": format!("{}/files/{tag}/{sig}", up.uri()),
+                        "shasum": tag
+                    })),
+                    None,
+                )
+                .await;
+                for (file, body) in [
+                    (stem, format!("bytes-{tag}-{ver}")),
+                    (sums, format!("sums-{tag}-{ver}")),
+                    (sig, format!("sig-{tag}-{ver}")),
+                ] {
+                    mount_get(
+                        &up,
+                        &format!("/files/{tag}/{file}"),
+                        auth,
+                        ResponseTemplate::new(200).set_body_bytes(body.into_bytes()),
+                        None,
+                    )
+                    .await;
+                }
+            }
+            up
+        }
+
+        async fn mount_module_upstream(
+            tag: &str,
+            versions: &[&str],
+            auth: Option<&str>,
+        ) -> MockServer {
+            let up = MockServer::start().await;
+            mount_get(
+                &up,
+                "/v1/modules/acme/vpc/aws/versions",
+                auth,
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "x-tag": tag,
+                    "modules": [{
+                        "versions": versions.iter().map(|ver| json!({"version": ver})).collect::<Vec<_>>()
+                    }]
+                })),
+                None,
+            )
+            .await;
+            for ver in versions {
+                mount_get(
+                    &up,
+                    &format!("/v1/modules/acme/vpc/aws/{ver}/download"),
+                    auth,
+                    ResponseTemplate::new(204).insert_header(
+                        "x-terraform-get",
+                        format!("{}/src/{tag}/{ver}.tar.gz", up.uri()),
+                    ),
+                    None,
+                )
+                .await;
+                let mut archive = vec![0x1f, 0x8b];
+                archive.extend_from_slice(format!("module-{tag}-{ver}").as_bytes());
+                mount_get(
+                    &up,
+                    &format!("/src/{tag}/{ver}.tar.gz"),
+                    auth,
+                    ResponseTemplate::new(200).set_body_bytes(archive),
+                    None,
+                )
+                .await;
+            }
+            up
+        }
+
+        fn tf_ctx(
+            a: &MockServer,
+            b: &MockServer,
+            auth_b: Option<&str>,
+            selection: UpstreamSelection,
+        ) -> TestContext {
+            let entry_b = match auth_b {
+                Some(credential) => ProxyEntry::Full(Proxy {
+                    url: b.uri(),
+                    auth: Some(crate::secrets::ProtectedString::new(credential.into())),
+                }),
+                None => ProxyEntry::Simple(b.uri()),
+            };
+            let entries = vec![ProxyEntry::Simple(a.uri()), entry_b];
+            create_test_context_with_config(move |cfg| {
+                cfg.terraform.enabled = true;
+                cfg.terraform.proxies = entries;
+                cfg.terraform.upstream_selection = selection;
+            })
+        }
+
+        fn creds(header: &str) -> String {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(header)
+            )
+        }
+
+        #[tokio::test]
+        async fn terraform_highest_version_upstream_wins() {
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["2.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["versions"][0]["version"], "2.0.0");
+        }
+
+        #[tokio::test]
+        async fn terraform_equal_versions_keep_written_order() {
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["1.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+        }
+
+        #[tokio::test]
+        async fn terraform_unparseable_versions_keep_written_order() {
+            let a = mount_provider_upstream("a", &["dev-main"], None).await;
+            let b = mount_provider_upstream("b", &["dev-main"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+        }
+
+        #[tokio::test]
+        async fn terraform_missing_version_falls_back_to_next_upstream() {
+            let a = mount_provider_upstream("a", &["2.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["1.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/1.0.0/download/linux/amd64",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["shasum"], "b");
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/download/acme/widget/1.0.0/terraform-provider-widget_1.0.0_linux_amd64.zip",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"bytes-b-1.0.0");
+            let ma = mount_module_upstream("a", &["2.0.0"], None).await;
+            let mb = mount_module_upstream("b", &["1.0.0"], None).await;
+            let ctx = tf_ctx(&ma, &mb, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/modules/acme/vpc/aws/1.0.0/download",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            let header = resp
+                .headers()
+                .get("x-terraform-get")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(
+                header.contains("/terraform/v1/modules/download/acme/vpc/aws/1.0.0/source"),
+                "{header}"
+            );
+        }
+
+        #[tokio::test]
+        async fn terraform_failed_winner_falls_back() {
+            let a = mount_provider_upstream("a", &["1.0.0", "2.0.0"], None).await;
+            mount_get(
+                &a,
+                "/v1/providers/acme/widget/1.0.0/download/linux/amd64",
+                None,
+                ResponseTemplate::new(503),
+                Some(1),
+            )
+            .await;
+            let b = mount_provider_upstream("b", &["1.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/1.0.0/download/linux/amd64",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["shasum"], "b");
+        }
+
+        #[tokio::test]
+        async fn terraform_metadata_is_single_source_and_strips_internal_fields() {
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["2.0.0"], None).await;
+            let (a_uri, b_uri) = (a.uri(), b.uri());
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let versions = json["versions"].as_array().unwrap();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(versions[0]["version"], "2.0.0");
+            assert!(
+                !body.contains(&a_uri),
+                "unselected upstream host leaked: {body}"
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/2.0.0/download/linux/amd64",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+            assert!(!body.contains("_nora_"), "internal fields leaked: {body}");
+            assert!(!body.contains(&a_uri), "{body}");
+            assert!(!body.contains(&b_uri), "{body}");
+        }
+
+        #[tokio::test]
+        async fn terraform_credentials_go_only_to_their_own_upstream() {
+            let credential = creds("bot:s3cret");
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["2.0.0"], Some(&credential)).await;
+            let ctx = tf_ctx(
+                &a,
+                &b,
+                Some("bot:s3cret"),
+                UpstreamSelection::HighestVersion,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/2.0.0/download/linux/amd64",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/download/acme/widget/2.0.0/terraform-provider-widget_2.0.0_linux_amd64.zip",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(&body_bytes(resp).await[..], b"bytes-b-2.0.0");
+            let asked_a = a.received_requests().await.unwrap_or_default();
+            assert!(!asked_a.is_empty(), "the probe asked upstream a");
+            for request in asked_a {
+                assert!(
+                    request.headers.get("authorization").is_none(),
+                    "upstream a received another upstream's credential"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn terraform_rank_is_probed_once_within_ttl() {
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["2.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let before_a = upstream_paths(&a).await;
+            let before_b = upstream_paths(&b).await;
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/2.0.0/download/linux/amd64",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let after_a = upstream_paths(&a).await;
+            let after_b = upstream_paths(&b).await;
+            assert_eq!(after_a, before_a, "ranking probed upstream a again");
+            let versions_path = "/v1/providers/acme/widget/versions";
+            assert_eq!(
+                after_b
+                    .iter()
+                    .filter(|p| p.as_str() == versions_path)
+                    .count(),
+                before_b
+                    .iter()
+                    .filter(|p| p.as_str() == versions_path)
+                    .count()
+            );
+            assert!(after_b
+                .iter()
+                .any(|p| p == "/v1/providers/acme/widget/2.0.0/download/linux/amd64"));
+        }
+
+        #[tokio::test]
+        async fn terraform_order_mode_asks_no_extra_upstream() {
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["2.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::Order);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/v1/providers/acme/widget/versions",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+            assert!(
+                b.received_requests().await.unwrap_or_default().is_empty(),
+                "order mode asked a later upstream"
+            );
+        }
+
+        #[tokio::test]
+        async fn terraform_mirror_ranks_by_versions_without_routing_by_hostname() {
+            let a = mount_provider_upstream("a", &["1.0.0"], None).await;
+            let b = mount_provider_upstream("b", &["2.0.0"], None).await;
+            let ctx = tf_ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/terraform/registry.terraform.io/acme/widget/index.json",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert!(json["versions"].get("2.0.0").is_some(), "{json}");
+            assert!(json["versions"].get("1.0.0").is_none(), "{json}");
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -58,6 +59,8 @@ pub struct DockerConfig {
     /// `deny` = refuse with 403 `DENIED`.
     #[serde(default)]
     pub default_action: DefaultAction,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "default_docker_upstreams")]
     pub upstreams: Vec<DockerUpstream>,
 }
@@ -247,6 +250,7 @@ impl Default for DockerConfig {
             serve_stale: true,
             head_tag_rate_limited_as_404: true,
             default_action: DefaultAction::default(),
+            upstream_selection: UpstreamSelection::Order,
             upstreams: default_docker_upstreams(),
         }
     }
@@ -261,6 +265,20 @@ pub(in crate::config) const RESERVED_DOCKER_SEGMENTS: &[&str] =
     &["blobs", "manifests", "tags", "uploads", "_catalog", "v2"];
 
 impl DockerConfig {
+    pub(in crate::config) fn proxies_problems(&self) -> (Vec<String>, Vec<String>) {
+        let refs: Vec<(&str, Option<&str>)> = self
+            .upstreams
+            .iter()
+            .map(|upstream| {
+                (
+                    upstream.url.as_str(),
+                    crate::secrets::expose_opt(&upstream.auth),
+                )
+            })
+            .collect();
+        upstream_list_problems("docker.upstreams", &refs, false)
+    }
+
     /// Configuration errors in upstream `namespaces` and `prefix` patterns (fail-closed at
     /// load) and warnings (#1188). `internal_namespaces` are curation's, never proxied.
     pub(in crate::config) fn namespaces_problems(
@@ -381,6 +399,10 @@ impl DockerConfig {
                 ),
             }
         }
+        apply_upstream_selection_env(
+            &mut self.upstream_selection,
+            "NORA_DOCKER_UPSTREAM_SELECTION",
+        );
         if let Ok(val) =
             env::var("NORA_DOCKER_PROXIES").or_else(|_| env::var("NORA_DOCKER_UPSTREAMS"))
         {

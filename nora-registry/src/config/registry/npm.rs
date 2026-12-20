@@ -1,6 +1,9 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+use super::{
+    apply_upstream_selection_env, auth_has_control_chars, valid_basic_auth, UpstreamSelection,
+};
 use crate::config::UpstreamAuth;
 use crate::secrets::{expose_opt, ProtectedString};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,8 @@ pub struct NpmConfig {
     /// `scopes` and serves everything else. Non-empty replaces `proxy`/`proxy_auth`.
     #[serde(default)]
     pub proxies: Vec<NpmProxyEntry>,
+    #[serde(default)]
+    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     #[serde(default = "super::super::default_metadata_ttl")]
@@ -166,6 +171,7 @@ impl Default for NpmConfig {
             proxy: default_npm_proxy(),
             proxy_auth: None,
             proxies: Vec::new(),
+            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             metadata_ttl: 300,
             serve_stale: true,
@@ -202,6 +208,42 @@ impl NpmConfig {
             .map(NpmProxyEntry::upstream)
     }
 
+    /// Every upstream candidate for `path`, in configured order.
+    ///
+    /// A scope owned by a `proxies` entry has only that entry as its candidate; anything else
+    /// has every entry without scopes, in configured order. With `proxies` empty the legacy
+    /// `proxy` (+ `proxy_auth`) is the single candidate.
+    pub fn candidates(&self, path: &str) -> Vec<NpmUpstream<'_>> {
+        if self.proxies.is_empty() {
+            return self
+                .proxy
+                .as_deref()
+                .map(|url| NpmUpstream {
+                    url,
+                    auth: expose_opt(&self.proxy_auth).map(UpstreamAuth::Basic),
+                    scoped: false,
+                })
+                .into_iter()
+                .collect();
+        }
+        if let Some(scope) = npm_scope_of(path) {
+            let owned: Vec<NpmUpstream<'_>> = self
+                .proxies
+                .iter()
+                .filter(|entry| entry.scopes().iter().any(|s| s == scope))
+                .map(NpmProxyEntry::upstream)
+                .collect();
+            if !owned.is_empty() {
+                return owned;
+            }
+        }
+        self.proxies
+            .iter()
+            .filter(|entry| entry.scopes().is_empty())
+            .map(NpmProxyEntry::upstream)
+            .collect()
+    }
+
     /// Scopes owned by a non-default upstream. Their package names must never be
     /// sent to the default upstream — `npm audit` bodies included.
     pub fn owned_scopes(&self) -> impl Iterator<Item = &str> {
@@ -227,6 +269,7 @@ impl NpmConfig {
             return (warnings, errors);
         }
         let mut seen = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashSet::new();
         let mut defaults = 0;
         for (i, entry) in self.proxies.iter().enumerate() {
             let url = entry.url();
@@ -234,6 +277,13 @@ impl NpmConfig {
                 let url = crate::url_userinfo::masked(url);
                 errors.push(format!(
                     "npm.proxies[{i}]: url \"{url}\" must start with http:// or https://"
+                ));
+            }
+            let trimmed = url.trim();
+            if !trimmed.is_empty() && !seen_urls.insert(trimmed.trim_end_matches('/').to_string()) {
+                let url = crate::url_userinfo::masked(url);
+                warnings.push(format!(
+                    "npm.proxies[{i}]: duplicate upstream url \"{url}\"; the configured order is ambiguous"
                 ));
             }
             if entry.scopes().is_empty() {
@@ -251,6 +301,18 @@ impl NpmConfig {
                 }
             }
             if let NpmProxyEntry::Full(p) = entry {
+                if let Some(auth) = expose_opt(&p.auth) {
+                    if !valid_basic_auth(auth) {
+                        warnings.push(format!(
+                            "npm.proxies[{i}]: auth is not \"user:pass\" (a bare token or empty user/pass is sent as HTTP Basic as-is)"
+                        ));
+                    }
+                    if auth_has_control_chars(auth) {
+                        warnings.push(format!(
+                            "npm.proxies[{i}]: auth contains control characters"
+                        ));
+                    }
+                }
                 if p.auth.is_some() && p.auth_bearer_env.is_some() {
                     errors.push(format!(
                         "npm.proxies[{i}]: set either auth (Basic) or auth_bearer_env (Bearer), not both"
@@ -272,11 +334,7 @@ impl NpmConfig {
                 }
             }
         }
-        if defaults > 1 {
-            errors.push(format!(
-                "npm.proxies: {defaults} entries have no scopes; at most one may (it serves every package no other entry owns)"
-            ));
-        } else if defaults == 0 {
+        if defaults == 0 {
             warnings.push(
                 "npm.proxies: no entry without scopes — packages outside the configured scopes are served from local storage only"
                     .to_string(),
@@ -305,6 +363,7 @@ impl NpmConfig {
                 Some(ProtectedString::new(val))
             };
         }
+        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_NPM_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_NPM_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_NPM_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }
@@ -493,10 +552,6 @@ mod tests {
     fn config_problems_fail_closed() {
         let cases: &[(&str, &str)] = &[
             (
-                r#"proxies = ["https://registry.npmjs.org", "https://mirror.example"]"#,
-                "2 entries have no scopes",
-            ),
-            (
                 r#"proxies = ["https://registry.npmjs.org", { url = "https://a.example", scopes = ["@x"] }, { url = "https://b.example", scopes = ["@x"] }]"#,
                 "already owned",
             ),
@@ -532,6 +587,56 @@ mod tests {
                 "{src}\n expected an error containing {needle:?}, got {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn multiple_unscoped_upstreams_are_valid_candidates_in_order() {
+        let c = parse(r#"proxies = ["https://registry.npmjs.org", "https://mirror.example"]"#);
+        let (warnings, errors) = c.proxies_problems();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let candidates = c.candidates("lodash");
+        let urls: Vec<&str> = candidates.iter().map(|up| up.url).collect();
+        assert_eq!(
+            urls,
+            vec!["https://registry.npmjs.org", "https://mirror.example"]
+        );
+    }
+
+    #[test]
+    fn bare_auth_and_duplicate_url_only_warn_in_npm() {
+        let c = parse(
+            r#"proxies = ["https://registry.npmjs.org", { url = "https://registry.npmjs.org/", scopes = ["@vendor"], auth = "bare-token" }]"#,
+        );
+        let (warnings, errors) = c.proxies_problems();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("duplicate")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("auth is not")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn candidates_for_an_owned_scope_are_only_the_owner() {
+        let c = parse(
+            r#"proxies = ["https://registry.npmjs.org", "https://mirror.example", { url = "https://npm.vendor.example", scopes = ["@vendor"] }]"#,
+        );
+        let urls: Vec<&str> = c.candidates("@vendor/a").iter().map(|up| up.url).collect();
+        assert_eq!(urls, vec!["https://npm.vendor.example"]);
+        let urls: Vec<&str> = c.candidates("lodash").iter().map(|up| up.url).collect();
+        assert_eq!(
+            urls,
+            vec!["https://registry.npmjs.org", "https://mirror.example"]
+        );
+        assert_eq!(
+            c.route("lodash").unwrap().url,
+            "https://registry.npmjs.org",
+            "route keeps its old behavior"
+        );
     }
 
     #[test]

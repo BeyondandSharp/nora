@@ -16,13 +16,14 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
-use crate::config::UpstreamAuth;
+use crate::circuit_breaker::BreakerScope;
+use crate::config::{UpstreamAuth, UpstreamSelection};
 use crate::registry::{
     circuit_open_response, proxy_fetch, proxy_fetch_conditional, read_validators, write_validators,
     ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::secrets::expose_opt;
+use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -86,77 +87,72 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
     }
 
     // Fetch from upstream — none when the operator switched it off: what is stored is all there is.
-    let Some(proxy_url) = upstream_url(state) else {
+    let ups = gems_upstreams(state);
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => with_binary(data.to_vec(), "application/gzip"),
             None => StatusCode::NOT_FOUND.into_response(),
         };
-    };
-    let url = format!("{}/{}", proxy_url.trim_end_matches('/'), filename);
+    }
+    let highest = gems_selects_highest(state);
+    let mut attempts = GemsAttempts::default();
+    for up in &ups {
+        let url = format!("{}/{}", up.base.trim_end_matches('/'), filename);
+        match proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.gems.proxy_timeout),
+            up.auth.as_deref().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            gems_scope(state, &up.base),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                state.metrics.record_download("gems");
+                state.metrics.record_cache_miss("gems");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    filename.to_string(),
+                    crate::registry_type::RegistryType::Gems,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
 
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.gems.proxy_timeout),
-        expose_opt(&state.config.gems.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Gems,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            state.metrics.record_download("gems");
-            state.metrics.record_cache_miss("gems");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                filename.to_string(),
-                crate::registry_type::RegistryType::Gems,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
-
-            // Cache in background (overwrite — mutable content)
-            state.spawn_cache("gems", storage_key, Bytes::from(bytes.clone()));
-            with_binary(bytes, "application/gzip")
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if let Some(ref data) = cached_data {
-                if state.config.gems.serve_stale {
-                    tracing::warn!(
-                        registry = "gems",
-                        filename,
-                        error = ?e,
-                        "RubyGems upstream error, serving stale index"
-                    );
-                    return (
-                        StatusCode::OK,
-                        [
-                            (
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/gzip"),
-                            ),
-                            (
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                            ),
-                            (
-                                axum::http::header::HeaderName::from_static("x-nora-stale"),
-                                HeaderValue::from_static("true"),
-                            ),
-                        ],
-                        data.to_vec(),
-                    )
-                        .into_response();
-                }
+                // Cache in background (overwrite — mutable content)
+                spawn_gems_cache(
+                    state,
+                    storage_key.clone(),
+                    Bytes::from(bytes.clone()),
+                    highest.then(|| up.base.clone()),
+                );
+                return with_binary(bytes, "application/gzip");
             }
-            tracing::debug!(filename, error = ?e, "RubyGems upstream error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                tracing::debug!(filename, upstream = %up.base, error = ?e, "RubyGems upstream error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.gems.serve_stale {
+            tracing::warn!(
+                registry = "gems",
+                filename,
+                "RubyGems upstream error, serving stale index"
+            );
+            return gems_stale_response(data.to_vec(), "application/gzip");
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 // ── Compact index ──────────────────────────────────────────────────────
@@ -226,134 +222,145 @@ async fn compact_index(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = gems_upstreams(&state);
+    if ups.is_empty() {
         return match cached_data {
             Some(data) => with_text(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
-    };
-    let url = format!("{}/info/{}", proxy_url.trim_end_matches('/'), name);
-
-    // Revalidate stale metadata with a conditional request when enabled (a cheap
-    // 304 — RubyGems compact-index endpoints support validators) and fall back to
-    // a full fetch otherwise. Empty validators ⇒ no conditional headers ⇒ always
-    // a 200, which is also how the first fetch captures validators for next time.
-    let validators = if state.config.gems.revalidate {
-        read_validators(&state.storage, &storage_key)
-            .await
-            .unwrap_or_default()
+    }
+    let highest = gems_selects_highest(&state);
+    let recorded = if highest {
+        crate::registry::recorded_origin(&state.storage, &storage_key).await
     } else {
-        Validators::default()
+        None
     };
-    let had_validators = validators.is_some();
-
-    match proxy_fetch_conditional(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.gems.proxy_timeout),
-        expose_opt(&state.config.gems.proxy_auth).map(UpstreamAuth::Basic),
-        &validators,
-        &state.circuit_breaker,
-        RegistryType::Gems,
-    )
-    .await
-    {
-        // Upstream unchanged — serve the cached body and bump its freshness so we
-        // do not revalidate again until the next TTL window. No body downloaded.
-        Ok(Revalidation::NotModified) => {
-            let cached = match state.storage.get(&storage_key).await {
-                Ok(b) => b,
-                // Body vanished under us — use the eagerly-read copy, or 502.
-                Err(_) => match cached_data {
-                    Some(b) => b,
-                    None => return StatusCode::BAD_GATEWAY.into_response(),
-                },
-            };
-            crate::metrics::PROXY_UPSTREAM_304_TOTAL
-                .with_label_values(&["gems"])
-                .inc();
-            crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
-                .with_label_values(&["gems"])
-                .inc_by(cached.len() as u64);
-            state.metrics.record_download("gems");
-            state.metrics.record_cache_hit("gems");
-            // Re-put bumps the file mtime (the freshness source) without download.
-            let storage = state.storage.clone();
-            let key_clone = storage_key.clone();
-            let body = cached.clone();
-            state.cache_writes.spawn("gems", async move {
-                let _ = storage.put(&key_clone, &body).await;
-            });
-            with_text(cached.to_vec())
-        }
-        // New body — cache the raw bytes first, then persist the fresh validators.
-        Ok(Revalidation::Modified { body, validators }) => {
-            state.metrics.record_download("gems");
-            state.metrics.record_cache_miss("gems");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                name,
-                crate::registry_type::RegistryType::Gems,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
-
-            let raw = Bytes::from(body);
-            let storage = state.storage.clone();
-            let key_clone = storage_key.clone();
-            let raw_for_cache = raw.clone();
-            state.cache_writes.spawn("gems", async move {
-                if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
-                    tracing::warn!(key = %key_clone, error = ?e, "gems proxy: failed to cache compact index");
-                    return;
-                }
-                write_validators(&storage, &key_clone, &validators).await;
-            });
-            with_text(raw.to_vec())
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            if had_validators {
-                crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+    let ranked = match gems_rank(&state, &name, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    let order = gems_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let mut attempts = GemsAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let identity = crate::registry::origin_identity(RegistryType::Gems, &up.base);
+        let same_origin = recorded.as_deref() == Some(identity.as_str());
+        let url = format!("{}/info/{}", up.base.trim_end_matches('/'), name);
+        // Revalidate stale metadata with a conditional request when enabled (a cheap
+        // 304 — RubyGems compact-index endpoints support validators) and fall back to
+        // a full fetch otherwise. Empty validators ⇒ no conditional headers ⇒ always
+        // a 200, which is also how the first fetch captures validators for next time.
+        // Validators only go to the source that wrote them.
+        let validators = if state.config.gems.revalidate && (!highest || same_origin) {
+            read_validators(&state.storage, &storage_key)
+                .await
+                .unwrap_or_default()
+        } else {
+            Validators::default()
+        };
+        let had_validators = validators.is_some();
+        let result = proxy_fetch_conditional(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.gems.proxy_timeout),
+            up.auth.as_deref().map(UpstreamAuth::Basic),
+            &validators,
+            &state.circuit_breaker,
+            gems_scope(&state, &up.base),
+        )
+        .await;
+        match result {
+            // Upstream unchanged — serve the cached body and bump its freshness so we
+            // do not revalidate again until the next TTL window. No body downloaded.
+            Ok(Revalidation::NotModified) => {
+                let cached = match state.storage.get(&storage_key).await {
+                    Ok(b) => b,
+                    // Body vanished under us — use the eagerly-read copy, or 502.
+                    Err(_) => match cached_data {
+                        Some(b) => b,
+                        None => return StatusCode::BAD_GATEWAY.into_response(),
+                    },
+                };
+                crate::metrics::PROXY_UPSTREAM_304_TOTAL
                     .with_label_values(&["gems"])
                     .inc();
+                crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
+                    .with_label_values(&["gems"])
+                    .inc_by(cached.len() as u64);
+                state.metrics.record_download("gems");
+                state.metrics.record_cache_hit("gems");
+                // Re-put bumps the file mtime (the freshness source) without download.
+                let storage = state.storage.clone();
+                let key_clone = storage_key.clone();
+                let body = cached.clone();
+                let origin = highest.then(|| up.base.clone());
+                state.cache_writes.spawn("gems", async move {
+                    if storage.put(&key_clone, &body).await.is_ok() {
+                        if let Some(origin) = origin {
+                            let _ =
+                                crate::registry::record_origin(&storage, &key_clone, &origin).await;
+                        }
+                    }
+                });
+                return with_text(cached.to_vec());
             }
-            if let Some(ref data) = cached_data {
-                if state.config.gems.serve_stale {
-                    tracing::warn!(
-                        registry = "gems",
-                        name = %name,
-                        error = ?e,
-                        "RubyGems upstream error, serving stale compact index"
-                    );
-                    return (
-                        StatusCode::OK,
-                        [
-                            (
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("text/plain; charset=utf-8"),
-                            ),
-                            (
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                            ),
-                            (
-                                axum::http::header::HeaderName::from_static("x-nora-stale"),
-                                HeaderValue::from_static("true"),
-                            ),
-                        ],
-                        data.to_vec(),
-                    )
-                        .into_response();
+            // New body — cache the raw bytes first, then persist the fresh validators.
+            Ok(Revalidation::Modified { body, validators }) => {
+                state.metrics.record_download("gems");
+                state.metrics.record_cache_miss("gems");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    name.clone(),
+                    crate::registry_type::RegistryType::Gems,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
+
+                let raw = Bytes::from(body);
+                let storage = state.storage.clone();
+                let key_clone = storage_key.clone();
+                let raw_for_cache = raw.clone();
+                let origin = highest.then(|| up.base.clone());
+                state.cache_writes.spawn("gems", async move {
+                    if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
+                        tracing::warn!(key = %key_clone, error = ?e, "gems proxy: failed to cache compact index");
+                        return;
+                    }
+                    write_validators(&storage, &key_clone, &validators).await;
+                    if let Some(origin) = origin {
+                        let _ = crate::registry::record_origin(&storage, &key_clone, &origin).await;
+                    }
+                });
+                return with_text(raw.to_vec());
+            }
+            Err(e) => {
+                if had_validators {
+                    crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
+                        .with_label_values(&["gems"])
+                        .inc();
                 }
+                tracing::debug!(error = ?e, upstream = %up.base, name = %name, "RubyGems compact index error");
+                attempts.record(e);
             }
-            tracing::debug!(error = ?e, "RubyGems compact index error");
-            StatusCode::BAD_GATEWAY.into_response()
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    if let Some(ref data) = cached_data {
+        if state.config.gems.serve_stale {
+            tracing::warn!(registry = "gems", name = %name, "RubyGems upstream error, serving stale compact index");
+            return gems_stale_response(data.to_vec(), "text/plain; charset=utf-8");
+        }
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 /// Best-effort per-version `created_at` from the RubyGems API (the compact index
@@ -366,17 +373,30 @@ async fn fetch_gems_date(
     platform: Option<&str>,
     timeout_secs: u64,
 ) -> Option<i64> {
+    fetch_gems_date_at(client, proxy, None, name, version, platform, timeout_secs).await
+}
+
+async fn fetch_gems_date_at(
+    client: &crate::upstream_client::UpstreamClient,
+    proxy: &str,
+    auth: Option<&str>,
+    name: &str,
+    version: &str,
+    platform: Option<&str>,
+    timeout_secs: u64,
+) -> Option<i64> {
     let url = format!(
         "{}/api/v1/versions/{}.json",
         proxy.trim_end_matches('/'),
         name
     );
-    let resp = client
-        .get(&url)
-        .timeout(Duration::from_secs(timeout_secs))
-        .send()
-        .await
-        .ok()?;
+    let mut request = client.get(&url).timeout(Duration::from_secs(timeout_secs));
+    if let Some(auth) = auth {
+        if let Ok(value) = UpstreamAuth::Basic(auth).header_value() {
+            request = request.header(reqwest::header::AUTHORIZATION, value);
+        }
+    }
+    let resp = request.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -536,69 +556,95 @@ async fn download_gem(
     }
 
     // Fetch from upstream — none when the operator switched it off.
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = gems_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let coordinate = identities
+        .first()
+        .map(|identity| identity.name.clone())
+        .unwrap_or_else(|| artifact.clone());
+    let highest = gems_selects_highest(&state);
+    let ranked = match gems_rank(&state, &coordinate, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
     };
-    let url = format!("{}/gems/{}.gem", proxy_url.trim_end_matches('/'), artifact);
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.gems.proxy_timeout),
-        expose_opt(&state.config.gems.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Gems,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            for identity in &identities {
-                if let Some(response) = crate::curation::verify_integrity(
-                    &state.curation().curation_engine,
-                    crate::curation::RegistryType::Gems,
-                    &identity.name,
-                    Some(&identity.version),
-                    &bytes,
-                ) {
-                    return response;
+    let order = gems_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let mut attempts = GemsAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let url = format!("{}/gems/{}.gem", up.base.trim_end_matches('/'), artifact);
+        let result = proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.gems.proxy_timeout),
+            up.auth.as_deref().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            gems_scope(&state, &up.base),
+        )
+        .await;
+        match result {
+            Ok(bytes) => {
+                // The allowlist's pinned integrity holds on the first download too, before anything is cached:
+                // the cache-hit branch checks the same rule.
+                for identity in &identities {
+                    if let Some(response) = crate::curation::verify_integrity(
+                        &state.curation().curation_engine,
+                        crate::curation::RegistryType::Gems,
+                        &identity.name,
+                        Some(&identity.version),
+                        &bytes,
+                    ) {
+                        return response;
+                    }
                 }
-            }
-            state.metrics.record_download("gems");
-            state.metrics.record_cache_miss("gems");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact,
-                crate::registry_type::RegistryType::Gems,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
+                state.metrics.record_download("gems");
+                state.metrics.record_cache_miss("gems");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    artifact.clone(),
+                    crate::registry_type::RegistryType::Gems,
+                    "PROXY",
+                ));
+                state
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
 
-            // Immutable cache: put_if_absent
-            state.spawn_cache_immutable("gems", storage_key, Bytes::from(bytes.clone()));
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "gems",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            ) {
-                return resp;
+                // Immutable cache: put_if_absent
+                spawn_gems_cache_immutable(
+                    &state,
+                    storage_key.clone(),
+                    Bytes::from(bytes.clone()),
+                    highest.then(|| up.base.clone()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "gems",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                ) {
+                    return resp;
+                }
+                return with_binary(bytes, "application/octet-stream");
             }
-            with_binary(bytes, "application/octet-stream")
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, "RubyGems download error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                tracing::debug!(error = ?e, upstream = %up.base, "RubyGems download error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 // ── Gemspec download (immutable) ───────────────────────────────────────
@@ -619,6 +665,7 @@ async fn download_gemspec(
     let storage_key = format!("gems/quick/Marshal.4.8/{}.gemspec.rz", artifact);
     let GemFileGate {
         internal,
+        identities,
         publish_date,
         ..
     } = match gem_file_gate(&state, &headers, stem, &storage_key).await {
@@ -687,81 +734,297 @@ async fn download_gemspec(
         return response;
     }
 
-    let Some(proxy_url) = upstream_url(&state) else {
+    let ups = gems_upstreams(&state);
+    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let coordinate = identities
+        .first()
+        .map(|identity| identity.name.clone())
+        .unwrap_or_else(|| artifact.clone());
+    let highest = gems_selects_highest(&state);
+    let ranked = match gems_rank(&state, &coordinate, &ups).await {
+        Ok(ranked) => ranked,
+        Err(_) => return crate::upstream_client::refused_response(),
     };
-    let url = format!(
-        "{}/quick/Marshal.4.8/{}.gemspec.rz",
-        proxy_url.trim_end_matches('/'),
-        artifact
-    );
-
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.gems.proxy_timeout),
-        expose_opt(&state.config.gems.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
-        RegistryType::Gems,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            state.metrics.record_download("gems");
-            state.metrics.record_cache_miss("gems");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                artifact,
-                crate::registry_type::RegistryType::Gems,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
-
-            state.spawn_cache_immutable("gems", storage_key, Bytes::from(bytes.clone()));
-            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                state.config.curation.gems.quarantine.as_ref().or(state
-                    .config
-                    .curation
-                    .quarantine
-                    .as_ref()),
+    let order = gems_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let mut attempts = GemsAttempts::default();
+    for index in order {
+        let Some(up) = ups.get(index) else {
+            continue;
+        };
+        let url = format!(
+            "{}/quick/Marshal.4.8/{}.gemspec.rz",
+            up.base.trim_end_matches('/'),
+            artifact
+        );
+        let result = proxy_fetch(
+            &state.http_client,
+            &url,
+            Duration::from_secs(state.config.gems.proxy_timeout),
+            up.auth.as_deref().map(UpstreamAuth::Basic),
+            &state.circuit_breaker,
+            gems_scope(&state, &up.base),
+        )
+        .await;
+        match result {
+            Ok(bytes) => {
+                state.metrics.record_download("gems");
+                state.metrics.record_cache_miss("gems");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::ProxyFetch,
+                    artifact.clone(),
+                    crate::registry_type::RegistryType::Gems,
+                    "PROXY",
+                ));
                 state
-                    .config
-                    .curation
-                    .gems
-                    .quarantine_ttl
-                    .as_deref()
-                    .or(state.config.curation.quarantine_ttl.as_deref()),
-            );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "gems",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            ) {
-                return resp;
+                    .audit
+                    .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
+
+                spawn_gems_cache_immutable(
+                    &state,
+                    storage_key.clone(),
+                    Bytes::from(bytes.clone()),
+                    highest.then(|| up.base.clone()),
+                );
+                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                    state.config.curation.gems.quarantine.as_ref().or(state
+                        .config
+                        .curation
+                        .quarantine
+                        .as_ref()),
+                    state
+                        .config
+                        .curation
+                        .gems
+                        .quarantine_ttl
+                        .as_deref()
+                        .or(state.config.curation.quarantine_ttl.as_deref()),
+                );
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+                    &state.digest_store,
+                    "gems",
+                    &bytes,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                ) {
+                    return resp;
+                }
+                return with_binary(bytes, "application/octet-stream");
             }
-            with_binary(bytes, "application/octet-stream")
-        }
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(e) => {
-            tracing::debug!(error = ?e, "RubyGems gemspec error");
-            StatusCode::BAD_GATEWAY.into_response()
+            Err(e) => {
+                tracing::debug!(error = ?e, upstream = %up.base, "RubyGems gemspec error");
+                attempts.record(e);
+            }
         }
     }
+    if attempts.not_found {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(reg) = attempts.circuit_open {
+        return circuit_open_response(&reg);
+    }
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// The configured upstream, or None when the operator switched it off with an empty
-/// NORA_GEMS_PROXY: then nothing is asked of any upstream.
-fn upstream_url(state: &AppState) -> Option<String> {
-    crate::config::configured_upstream(&state.config.gems.proxy).map(str::to_string)
+/// One configured RubyGems upstream: its base URL and optional Basic credential.
+#[derive(Clone)]
+struct GemsUpstream {
+    base: String,
+    auth: Option<String>,
+}
+
+fn gems_upstreams(state: &AppState) -> Vec<GemsUpstream> {
+    state
+        .config
+        .gems
+        .upstreams()
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.url().trim().is_empty() {
+                return None;
+            }
+            Some(GemsUpstream {
+                base: entry.url().to_string(),
+                auth: entry.auth().map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+fn gems_selects_highest(state: &AppState) -> bool {
+    state.config.upstream_selection_of(RegistryType::Gems) == UpstreamSelection::HighestVersion
+}
+
+fn gems_rank_ttls(state: &AppState) -> (Duration, Duration) {
+    let ttl = if state.config.gems.metadata_ttl > 0 {
+        Duration::from_secs(state.config.gems.metadata_ttl as u64)
+    } else {
+        Duration::ZERO
+    };
+    (ttl, ttl.min(Duration::from_secs(30)))
+}
+
+fn gems_scope<'a>(state: &AppState, base: &'a str) -> BreakerScope<'a> {
+    if gems_selects_highest(state) {
+        BreakerScope::upstream(RegistryType::Gems, base)
+    } else {
+        BreakerScope::from(RegistryType::Gems)
+    }
+}
+
+#[derive(Default)]
+struct GemsAttempts {
+    not_found: bool,
+    circuit_open: Option<String>,
+    failed: bool,
+}
+
+impl GemsAttempts {
+    fn record(&mut self, error: ProxyError) {
+        match error {
+            ProxyError::NotFound => self.not_found = true,
+            ProxyError::CircuitOpen(key) => {
+                if self.circuit_open.is_none() {
+                    self.circuit_open = Some(key);
+                }
+            }
+            _ => self.failed = true,
+        }
+    }
+}
+
+/// The versions a compact index lists in the version column of each row after `---`.
+fn gems_probe_versions(data: &[u8]) -> ProbeOutcome {
+    let text = String::from_utf8_lossy(data);
+    let mut versions = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| *line == "---")
+        .map_or(0, |i| i + 1);
+    for row in &lines[start..] {
+        let Some(field) = row.split(' ').next().filter(|f| !f.is_empty()) else {
+            continue;
+        };
+        let version = field.split('-').next().unwrap_or(field);
+        if !version.is_empty() {
+            versions.push(version.to_string());
+        }
+    }
+    ProbeOutcome::Versions(versions)
+}
+
+async fn gems_rank(
+    state: &AppState,
+    name: &str,
+    ups: &[GemsUpstream],
+) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
+    let urls: Vec<&str> = ups.iter().map(|up| up.base.as_str()).collect();
+    let (ttl, negative_ttl) = gems_rank_ttls(state);
+    rank_upstreams(
+        state,
+        RegistryType::Gems,
+        name,
+        &urls,
+        ttl,
+        negative_ttl,
+        |index, base| {
+            let state = state.clone();
+            let auth = ups.get(index).and_then(|up| up.auth.clone());
+            let name = name.to_string();
+            async move {
+                let url = format!("{}/info/{}", base.trim_end_matches('/'), name);
+                let scope = BreakerScope::upstream(RegistryType::Gems, &base);
+                let validators = Validators::default();
+                match proxy_fetch_conditional(
+                    &state.http_client,
+                    &url,
+                    Duration::from_secs(state.config.gems.proxy_timeout),
+                    auth.as_deref().map(UpstreamAuth::Basic),
+                    &validators,
+                    &state.circuit_breaker,
+                    scope,
+                )
+                .await
+                {
+                    Ok(Revalidation::Modified { body, .. }) => Ok(gems_probe_versions(&body)),
+                    Ok(Revalidation::NotModified) => Ok(ProbeOutcome::Unknown),
+                    Err(e) => probe_from_proxy_error(&e, &base),
+                }
+            }
+        },
+    )
+    .await
+}
+
+async fn gems_attempt_order(
+    state: &AppState,
+    key: &str,
+    ups: &[GemsUpstream],
+    ranked: Vec<usize>,
+) -> Vec<usize> {
+    let mut order = ranked;
+    if gems_selects_highest(state) {
+        if let Some(recorded) = crate::registry::recorded_origin(&state.storage, key).await {
+            if let Some(index) = ups.iter().position(|up| {
+                crate::registry::origin_identity(RegistryType::Gems, &up.base) == recorded
+            }) {
+                if order.first() == Some(&index) || order.is_empty() {
+                    order.retain(|&candidate| candidate != index);
+                    order.insert(0, index);
+                } else if !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+        }
+    }
+    if order.is_empty() {
+        order = (0..ups.len()).collect();
+    }
+    order
+}
+
+/// Cache a mutable RubyGems object and record its origin in `highest_version` mode.
+fn spawn_gems_cache(state: &AppState, key: String, data: Bytes, origin: Option<String>) {
+    let Some(origin) = origin else {
+        state.spawn_cache("gems", key, data);
+        return;
+    };
+    if crate::storage::answer::unanswered_in_this_request() {
+        return;
+    }
+    let storage = state.storage.clone();
+    let repo_index = state.repo_index.clone();
+    state.cache_writes.spawn("gems", async move {
+        if storage.put(&key, &data).await.is_ok() {
+            let _ = crate::registry::record_origin(&storage, &key, &origin).await;
+            repo_index.invalidate("gems");
+        }
+    });
+}
+
+/// Cache an immutable gem/gemspec object and record its origin in `highest_version` mode.
+fn spawn_gems_cache_immutable(state: &AppState, key: String, data: Bytes, origin: Option<String>) {
+    let Some(origin) = origin else {
+        state.spawn_cache_immutable("gems", key, data);
+        return;
+    };
+    if crate::storage::answer::unanswered_in_this_request() {
+        return;
+    }
+    let storage = state.storage.clone();
+    let repo_index = state.repo_index.clone();
+    state.cache_writes.spawn("gems", async move {
+        if storage.stat(&key).await.is_none() && storage.put(&key, &data).await.is_ok() {
+            let _ = crate::registry::record_origin(&storage, &key, &origin).await;
+            repo_index.invalidate("gems");
+        }
+    });
 }
 
 fn with_binary(data: Vec<u8>, content_type: &'static str) -> Response {
@@ -790,6 +1053,25 @@ fn with_text(data: Vec<u8>) -> Response {
             (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=60, must-revalidate"),
+            ),
+        ],
+        data,
+    )
+        .into_response()
+}
+
+fn gems_stale_response(data: Vec<u8>, content_type: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=0, must-revalidate"),
+            ),
+            (
+                axum::http::header::HeaderName::from_static("x-nora-stale"),
+                HeaderValue::from_static("true"),
             ),
         ],
         data,
@@ -1345,7 +1627,7 @@ async fn gem_file_gate(
     // #748/#750: release dates for the quarantine clock. #754: asked only on a cache miss — a
     // cached file's digest is already recorded. Hosted only: when the file was stored.
     let already_cached = state.storage.stat(storage_key).await.is_some();
-    let dated = if upstream_url(state).is_none() {
+    let dated = if gems_upstreams(state).is_empty() {
         let stored =
             crate::curation::extract_mtime_as_publish_date(&state.storage, storage_key).await;
         identities
@@ -1400,27 +1682,43 @@ async fn upstream_gem_release_dates(
     lookup: bool,
 ) -> Vec<(GemFile, Option<i64>)> {
     let mut dated = Vec::with_capacity(identities.len());
-    let proxy = state
-        .config
-        .gems
-        .proxy
-        .as_deref()
-        .filter(|_| lookup && state.config.server.trust_upstream_dates);
+    let ups = gems_upstreams(state);
+    let lookup = lookup && state.config.server.trust_upstream_dates && !ups.is_empty();
     for identity in identities {
-        let date = match proxy {
-            Some(proxy) => {
-                fetch_gems_date(
-                    &state.http_client,
-                    proxy,
-                    &identity.name,
-                    &identity.version,
-                    identity.platform.as_deref(),
-                    state.config.gems.proxy_timeout,
-                )
-                .await
+        let mut date = None;
+        if lookup {
+            for up in &ups {
+                let found = match up.auth.as_deref() {
+                    Some(auth) => {
+                        fetch_gems_date_at(
+                            &state.http_client,
+                            &up.base,
+                            Some(auth),
+                            &identity.name,
+                            &identity.version,
+                            identity.platform.as_deref(),
+                            state.config.gems.proxy_timeout,
+                        )
+                        .await
+                    }
+                    None => {
+                        fetch_gems_date(
+                            &state.http_client,
+                            &up.base,
+                            &identity.name,
+                            &identity.version,
+                            identity.platform.as_deref(),
+                            state.config.gems.proxy_timeout,
+                        )
+                        .await
+                    }
+                };
+                if let Some(found) = found {
+                    date = Some(found);
+                    break;
+                }
             }
-            None => None,
-        };
+        }
         dated.push((identity, date));
     }
     dated
@@ -3277,5 +3575,345 @@ mod gem_file_name_work {
                 "{} reads as {:?}", stem, readings
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod multi_upstream_selection_tests {
+    use super::*;
+    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::secrets::ProtectedString;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn compact(versions: &[&str]) -> String {
+        let mut body = String::from("---\n");
+        for version in versions {
+            body.push_str(&format!("{version} |checksum:abc\n"));
+        }
+        body
+    }
+
+    fn full(url: String, auth: &str) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url,
+            auth: Some(ProtectedString::from(auth)),
+        })
+    }
+
+    fn context(proxies: Vec<ProxyEntry>, selection: UpstreamSelection) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.gems.enabled = true;
+            cfg.gems.proxies = proxies;
+            cfg.gems.upstream_selection = selection;
+            cfg.gems.metadata_ttl = 300;
+            cfg.gems.revalidate = false;
+            cfg.server.trust_upstream_dates = false;
+        })
+    }
+
+    async fn mount_compact(up: &MockServer, body: String) {
+        Mock::given(method("GET"))
+            .and(path("/info/rack"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(up)
+            .await;
+    }
+
+    async fn mount_gem(up: &MockServer, version: &str, body: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/gems/rack-{version}.gem")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes().to_vec()))
+            .mount(up)
+            .await;
+    }
+
+    async fn mount_gem_status(up: &MockServer, version: &str, status: u16) {
+        Mock::given(method("GET"))
+            .and(path(format!("/gems/rack-{version}.gem")))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(up)
+            .await;
+    }
+
+    async fn info_requests(up: &MockServer) -> usize {
+        up.received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == "/info/rack")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn higher_version_upstream_wins_and_metadata_has_only_its_versions() {
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&low, compact(&["1.0.0"])).await;
+        mount_compact(&high, compact(&["2.0.0"])).await;
+        let urls = (low.uri(), high.uri());
+        let ctx = context(
+            vec![
+                ProxyEntry::Simple(urls.0.clone()),
+                ProxyEntry::Simple(urls.1.clone()),
+            ],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(!body.contains("1.0.0"), "{body}");
+        assert!(!body.contains(&urls.0), "{body}");
+        assert!(!body.contains(&urls.1), "{body}");
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(
+            crate::registry::recorded_origin(&ctx.state.storage, "gems/info/rack")
+                .await
+                .as_deref(),
+            Some(crate::registry::origin_identity(RegistryType::Gems, &urls.1).as_str())
+        );
+        mount_gem(&high, "2.0.0", "high-gem").await;
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"high-gem");
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(
+            crate::registry::recorded_origin(&ctx.state.storage, "gems/gems/rack-2.0.0.gem")
+                .await
+                .as_deref(),
+            Some(crate::registry::origin_identity(RegistryType::Gems, &urls.1).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn equal_or_unknown_versions_follow_written_order() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&first, compact(&["1.0.0"])).await;
+        mount_compact(&second, compact(&["1.0.0"])).await;
+        mount_gem(&first, "1.0.0", "first").await;
+        mount_gem(&second, "1.0.0", "second").await;
+        let urls = (first.uri(), second.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"first");
+
+        // A compact index with no parseable versions ranks as unknown: written order holds.
+        let (u0, u1) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&u0, String::new()).await;
+        mount_compact(&u1, String::new()).await;
+        mount_gem(&u0, "1.0.0", "first-unknown").await;
+        mount_gem(&u1, "1.0.0", "second-unknown").await;
+        let urls = (u0.uri(), u1.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"first-unknown");
+    }
+
+    #[tokio::test]
+    async fn missing_version_and_failures_fall_back_along_the_ranking() {
+        // Winner ranks higher on its compact index but lacks the requested gem.
+        let (winner, next) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&winner, compact(&["2.0.0"])).await;
+        mount_compact(&next, compact(&["1.0.0"])).await;
+        mount_gem(&next, "1.0.0", "from-next").await;
+        let urls = (winner.uri(), next.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"from-next");
+
+        // Winner fails with 5xx: next ranked upstream serves.
+        let (failing, healthy) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&failing, compact(&["2.0.0"])).await;
+        mount_compact(&healthy, compact(&["2.0.0"])).await;
+        mount_gem_status(&failing, "2.0.0", 503).await;
+        mount_gem(&healthy, "2.0.0", "healthy").await;
+        let urls = (failing.uri(), healthy.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"healthy");
+
+        // Winner's breaker is open: next ranked upstream serves.
+        let (tripped, backup) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&tripped, compact(&["2.0.0"])).await;
+        mount_compact(&backup, compact(&["2.0.0"])).await;
+        mount_gem(&backup, "2.0.0", "backup").await;
+        let urls = (tripped.uri(), backup.uri());
+        let tripped_url = urls.0.clone();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.gems.enabled = true;
+            cfg.gems.proxies = vec![ProxyEntry::Simple(tripped_url), ProxyEntry::Simple(urls.1)];
+            cfg.gems.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.gems.metadata_ttl = 300;
+            cfg.gems.revalidate = false;
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.reset_timeout = 3600;
+            cfg.server.trust_upstream_dates = false;
+        });
+        let warm = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(warm.status(), StatusCode::OK);
+        ctx.state
+            .circuit_breaker
+            .open_for_test(&crate::circuit_breaker::upstream_key("gems", &urls.0));
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"backup");
+    }
+
+    #[tokio::test]
+    async fn credentials_go_only_to_their_own_upstream() {
+        let (auth_a, auth_b) = ("user:alpha", "user:beta");
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&low, compact(&["1.0.0"])).await;
+        mount_compact(&high, compact(&["2.0.0"])).await;
+        mount_gem(&high, "2.0.0", "high").await;
+        let ctx = context(
+            vec![full(low.uri(), auth_a), full(high.uri(), auth_b)],
+            UpstreamSelection::HighestVersion,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let expected_a = crate::config::basic_auth_header(auth_a);
+        let expected_b = crate::config::basic_auth_header(auth_b);
+        let low_requests = low.received_requests().await.unwrap_or_default();
+        assert!(!low_requests.is_empty());
+        for req in &low_requests {
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_a.as_str())
+            );
+        }
+        let high_requests = high.received_requests().await.unwrap_or_default();
+        assert!(high_requests.iter().any(|r| r.url.path().ends_with(".gem")));
+        for req in &high_requests {
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_b.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ranking_is_probed_once_within_ttl() {
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&low, compact(&["1.0.0"])).await;
+        mount_compact(&high, compact(&["2.0.0"])).await;
+        mount_gem(&high, "1.0.0", "one").await;
+        mount_gem(&high, "2.0.0", "two").await;
+        let urls = (low.uri(), high.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::HighestVersion,
+        );
+        let first = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let before = (info_requests(&low).await, info_requests(&high).await);
+        assert_eq!(before, (1, 1));
+        let second = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(
+            (info_requests(&low).await, info_requests(&high).await),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn release_dates_use_configured_upstreams_with_own_credentials() {
+        let (low, high) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&low, compact(&["1.0.0"])).await;
+        mount_compact(&high, compact(&["2.0.0"])).await;
+        mount_gem(&high, "2.0.0", "high").await;
+        let dates = serde_json::json!([{
+            "number": "2.0.0",
+            "platform": "ruby",
+            "created_at": "2020-01-01T00:00:00Z"
+        }])
+        .to_string();
+        for up in [&low, &high] {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/versions/rack.json"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(dates.clone()))
+                .mount(up)
+                .await;
+        }
+        let urls = (low.uri(), high.uri());
+        let auth_a = "user:alpha";
+        let auth_b = "user:beta";
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.gems.enabled = true;
+            cfg.gems.proxies = vec![full(urls.0.clone(), auth_a), full(urls.1.clone(), auth_b)];
+            cfg.gems.upstream_selection = UpstreamSelection::HighestVersion;
+            cfg.gems.metadata_ttl = 300;
+            cfg.gems.revalidate = false;
+            cfg.server.trust_upstream_dates = true;
+        });
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let low_requests = low.received_requests().await.unwrap_or_default();
+        assert!(low_requests
+            .iter()
+            .any(|r| r.url.path() == "/api/v1/versions/rack.json"));
+    }
+
+    #[tokio::test]
+    async fn order_mode_sends_no_extra_upstream_requests() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&first, compact(&["1.0.0"])).await;
+        mount_compact(&second, compact(&["2.0.0"])).await;
+        mount_gem(&first, "1.0.0", "first").await;
+        mount_gem(&second, "1.0.0", "second").await;
+        let urls = (first.uri(), second.uri());
+        let ctx = context(
+            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
+            UpstreamSelection::Order,
+        );
+        let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"first");
+        let first_paths: Vec<String> = first
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert_eq!(first_paths, vec!["/gems/rack-1.0.0.gem"]);
+        assert!(second
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("2.0.0"), "{body}");
+        assert!(second
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
     }
 }
