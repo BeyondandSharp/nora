@@ -102,6 +102,63 @@ problems, as does an `auth` that is not shaped `user:pass` anywhere; existing
 deployments keep starting. npm's existing `proxies` validation keeps its own startup
 errors (see npm below).
 
+## Settings in the Web UI and the admin API
+
+An admin can edit the configuration from the browser and from the admin API. Nothing is
+kept in NORA itself: every change is written to the configuration file NORA was started
+with (`NORA_CONFIG_PATH`, else `config.toml` of the working directory), so the file stays
+the one source of truth.
+
+**`/ui/settings`** (admin role; open with a warning while `auth.enabled` is false) edits
+`registries.enable`, `server.public_url`, `storage.path`, `auth.enabled`,
+`auth.anonymous_read`, `auth.docker_anon_pull`, `curation.mode`, `curation.min_release_age`,
+`curation.quarantine`, the `retention` and `gc` settings (retention rules as JSON), the
+`rate_limit` thresholds and the `circuit_breaker` thresholds. `server.host`, `server.port`,
+`storage.mode`, `auth.htpasswd_file` and `auth.oidc.enabled` are shown read-only.
+
+**Upstream sources** are edited where the formats live: every format page carries an
+**Add upstream source** button (all formats but raw) that opens a panel with the format's
+upstream list, its `upstream_selection` mode, and add / remove / move controls. The
+format-specific fields are there too: npm `scopes` and `auth_bearer_env`, Docker `prefix`,
+`namespace`, `namespaces` and `metadata_ttl`, and the rpm/deb repository groups.
+
+**The admin API** (admin token, same gate as the other `/api/v1/admin/*` routes):
+
+| Endpoint | Method | Body |
+|----------|--------|------|
+| `/api/v1/admin/settings` | GET | — |
+| `/api/v1/admin/settings` | PUT | `{"patch": {"<key>": <value>}}` |
+| `/api/v1/admin/upstreams/{format}` | GET | — |
+| `/api/v1/admin/upstreams/{format}` | POST | `{"group"?, "url", "auth"?, …}` |
+| `/api/v1/admin/upstreams/{format}/{index}?group=…` | DELETE | — |
+| `/api/v1/admin/upstreams/{format}/order` | PUT | `{"group"?, "order": [index…]}` |
+| `/api/v1/admin/upstreams/{format}/selection` | PUT | `{"mode": "order"\|"highest_version"}` |
+
+**What a write does.** The new contents are validated the way startup validates them
+(`Config` parse, `validate_with_config_path`, unknown keys — refused when
+`NORA_CONFIG_STRICT` is on); an invalid result is `422` with every error and the file is
+left untouched. A valid result is written atomically (a `0600` temporary file in the same
+directory, `fsync`, `rename`, keeping the file's mode and owner), and comments and unknown
+keys in the file survive. Writes are serialized, and one that follows a change made
+outside NORA answers `409` until the page is reloaded.
+
+**Markers.** Each field says how it takes effect: **restart required** for everything but
+`curation.mode` and `curation.min_release_age`, which a SIGHUP reloads at once (NORA sends
+it to itself after such a write; `curation.quarantine` needs a restart, as it always did).
+A field whose value was saved but is not live yet is marked **pending restart**. A field
+whose environment variable is set is shown read-only, names the variable, and a write to it
+answers `409`: the environment wins, so the page never pretends to change it.
+
+**Limits.** The file must be a regular file the NORA process can write (a symbolic link is
+refused), and NORA must have a configuration file at all — otherwise the page says so and
+saving is disabled. Credentials are never read back: a stored `auth` shows as configured,
+an empty field leaves it alone. A credential entered in the page is stored in the
+configuration file as written; keep that file readable by NORA only (`0600`), or pass the
+credential through the environment. The last upstream of pypi, composer and npm cannot be
+removed from the page (an empty list would hand the format back to its legacy `proxy`
+default); the formats that had only a legacy `proxy` are switched off by writing
+`proxy = ""`.
+
 ## Docker (OCI Distribution Spec 1.1)
 
 | Endpoint | Method | Status | Notes |

@@ -71,6 +71,7 @@ mod request_id;
 mod retention;
 mod secrets;
 mod server_conn;
+mod settings;
 mod shared_cache;
 mod signing;
 mod storage;

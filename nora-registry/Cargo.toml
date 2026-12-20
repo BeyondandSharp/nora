@@ -42,6 +42,8 @@ reqwest13 = { package = "reqwest", version = "0.13", default-features = false, f
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures = "0.3"
 toml = "1.1"
+# Format-preserving config edits for the settings UI (comments and layout kept).
+toml_edit = "0.25"
 # Lists config keys no field reads, so a typo is reported instead of ignored.
 serde_ignored = "0.1"
 uuid = { version = "1", features = ["v4"] }

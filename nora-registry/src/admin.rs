@@ -11,18 +11,21 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::{Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{delete, get, post, put},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::audit::AuditEntry;
 use crate::auth::{AuthenticatedUser, MintLifetimeCeiling, NamespaceAuthority};
 use crate::registry_type::RegistryType;
+use crate::settings::{self, SettingsError};
 use crate::tokens::{MintLifetime, Role};
+use crate::upstream_select::UpstreamSelection;
 use crate::AppState;
 
 /// Minimum seconds between two accepted reindex calls. A reindex flips dirty
@@ -35,6 +38,26 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/reindex", post(reindex))
         .route("/api/v1/admin/tokens", post(admin_create_token))
+        .route(
+            "/api/v1/admin/settings",
+            get(admin_get_settings).put(admin_put_settings),
+        )
+        .route(
+            "/api/v1/admin/upstreams/{format}",
+            get(admin_get_upstreams).post(admin_add_upstream),
+        )
+        .route(
+            "/api/v1/admin/upstreams/{format}/order",
+            put(admin_reorder_upstreams),
+        )
+        .route(
+            "/api/v1/admin/upstreams/{format}/selection",
+            put(admin_set_selection),
+        )
+        .route(
+            "/api/v1/admin/upstreams/{format}/{index}",
+            delete(admin_delete_upstream),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -264,7 +287,201 @@ async fn admin_create_token(
     }
 }
 
+// ── Settings and upstream admin JSON API ─────────────────────────────────────
+
+/// Admin gate (auth::is_admin_path) covers every `/api/v1/admin/` path.
+fn parse_format(raw: &str) -> Result<RegistryType, SettingsError> {
+    RegistryType::from_str_opt(raw)
+        .ok_or_else(|| SettingsError::NotFound("unknown registry format".to_string()))
+}
+
+fn parse_index(raw: &str) -> Result<usize, SettingsError> {
+    raw.parse::<usize>()
+        .map_err(|_| SettingsError::NotFound("invalid upstream index".to_string()))
+}
+
+fn body_object(body: &Value) -> Result<&Map<String, Value>, SettingsError> {
+    body.as_object().ok_or_else(|| {
+        SettingsError::Invalid(vec!["request body must be a JSON object".to_string()])
+    })
+}
+
+fn body_group(body: &Map<String, Value>) -> Result<Option<String>, SettingsError> {
+    match body.get("group") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(group)) => Ok(Some(group.clone())),
+        Some(_) => Err(SettingsError::Invalid(vec![
+            "group must be a string".to_string()
+        ])),
+    }
+}
+
+fn body_order(body: &Map<String, Value>) -> Result<Vec<usize>, SettingsError> {
+    let Some(value) = body.get("order") else {
+        return Err(SettingsError::Invalid(
+            vec!["order is required".to_string()],
+        ));
+    };
+    let Some(items) = value.as_array() else {
+        return Err(SettingsError::Invalid(vec![
+            "order must be an array of upstream indexes".to_string(),
+        ]));
+    };
+    let mut order = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(index) = item.as_u64().and_then(|value| usize::try_from(value).ok()) else {
+            return Err(SettingsError::Invalid(vec![
+                "order must be an array of non-negative upstream indexes".to_string(),
+            ]));
+        };
+        order.push(index);
+    }
+    Ok(order)
+}
+
+async fn admin_get_settings(State(state): State<AppState>) -> Json<settings::SettingsView> {
+    Json(settings::settings_view(&state))
+}
+
+fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, SettingsError> {
+    body.map(|Json(value)| value)
+        .map_err(|_| SettingsError::Invalid(vec!["request body must be valid JSON".to_string()]))
+}
+
+async fn admin_put_settings(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let patch = object
+        .get("patch")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            SettingsError::Invalid(vec![
+                "request body must be an object with a \"patch\" object".to_string(),
+            ])
+        })?;
+    let applied = settings::apply_settings(&state, patch).await?;
+    let keys: Vec<&str> = patch.keys().map(String::as_str).collect();
+    state.audit.log(AuditEntry::new(
+        "settings_update",
+        &user.0,
+        "",
+        "settings",
+        &format!("keys={}", keys.join(",")),
+    ));
+    tracing::info!(actor = %user.0, keys = ?keys, "admin settings updated");
+    Ok(Json(applied))
+}
+
+async fn admin_get_upstreams(
+    State(state): State<AppState>,
+    Path(format_raw): Path<String>,
+) -> Result<Json<settings::UpstreamsView>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    settings::upstreams_view(&state, format).map(Json)
+}
+
+async fn admin_add_upstream(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(format_raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let group = body_group(object)?;
+    let applied = settings::add_upstream(&state, format, group.as_deref(), object).await?;
+    state.audit.log(AuditEntry::new(
+        "upstream_add",
+        &user.0,
+        "",
+        format.as_str(),
+        "upstream added",
+    ));
+    Ok(Json(applied))
+}
+
+#[derive(Deserialize, Default)]
+struct GroupQuery {
+    group: Option<String>,
+}
+
+async fn admin_delete_upstream(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((format_raw, index_raw)): Path<(String, String)>,
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let index = parse_index(&index_raw)?;
+    let applied = settings::remove_upstream(&state, format, query.group.as_deref(), index).await?;
+    state.audit.log(AuditEntry::new(
+        "upstream_remove",
+        &user.0,
+        "",
+        format.as_str(),
+        &format!("index={index}"),
+    ));
+    Ok(Json(applied))
+}
+
+async fn admin_reorder_upstreams(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(format_raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let group = body_group(object)?;
+    let order = body_order(object)?;
+    let applied = settings::reorder_upstreams(&state, format, group.as_deref(), &order).await?;
+    state.audit.log(AuditEntry::new(
+        "upstream_reorder",
+        &user.0,
+        "",
+        format.as_str(),
+        "upstreams reordered",
+    ));
+    Ok(Json(applied))
+}
+
+async fn admin_set_selection(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(format_raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let mode = object
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(UpstreamSelection::parse)
+        .ok_or_else(|| {
+            SettingsError::Invalid(vec![
+                "mode must be \"order\" or \"highest_version\"".to_string()
+            ])
+        })?;
+    let applied = settings::set_selection(&state, format, mode).await?;
+    state.audit.log(AuditEntry::new(
+        "upstream_selection",
+        &user.0,
+        "",
+        format.as_str(),
+        &format!("mode={}", mode.as_str()),
+    ));
+    Ok(Json(applied))
+}
+
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use crate::test_helpers::{
         create_test_context_with_auth, send, send_with_headers, TestContext,
@@ -535,5 +752,154 @@ mod tests {
             .await,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    // ── settings / upstreams admin API ────────────────────────────────────
+
+    struct ConfigPathGuard {
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl ConfigPathGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let old = std::env::var_os("NORA_CONFIG_PATH");
+            std::env::set_var("NORA_CONFIG_PATH", path);
+            Self { old }
+        }
+    }
+
+    impl Drop for ConfigPathGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(value) => std::env::set_var("NORA_CONFIG_PATH", value),
+                None => std::env::remove_var("NORA_CONFIG_PATH"),
+            }
+        }
+    }
+
+    async fn settings_get(ctx: &TestContext, auth: Option<&str>) -> axum::response::Response {
+        match auth {
+            Some(auth) => {
+                let header = format!("Bearer {auth}");
+                send_with_headers(
+                    &ctx.app,
+                    Method::GET,
+                    "/api/v1/admin/settings",
+                    vec![("Authorization", &header)],
+                    "",
+                )
+                .await
+            }
+            None => send(&ctx.app, Method::GET, "/api/v1/admin/settings", "").await,
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_endpoints_require_admin_role() {
+        let _lock = crate::test_env::env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[server]\npublic_url = \"https://old.example\"\n").unwrap();
+        let _path = ConfigPathGuard::set(&path);
+        let ctx = create_test_context_with_auth(&[]);
+        let write = mint(&ctx, Role::Write);
+        let read = mint(&ctx, Role::Read);
+        assert_eq!(
+            settings_get(&ctx, Some(&write)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            settings_get(&ctx, Some(&read)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            settings_get(&ctx, None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let auth = format!("Bearer {write}");
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::PUT,
+            "/api/v1/admin/settings",
+            vec![
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"patch":{"server.public_url":"https://new.example"}}"#.to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let admin = mint(&ctx, Role::Admin);
+        assert_eq!(
+            settings_get(&ctx, Some(&admin)).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_endpoints_allowed_without_auth() {
+        let _lock = crate::test_env::env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[server]\npublic_url = \"https://old.example\"\n").unwrap();
+        let _path = ConfigPathGuard::set(&path);
+        let ctx = crate::test_helpers::create_test_context();
+        let resp = send(&ctx.app, Method::GET, "/api/v1/admin/settings", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+        assert_eq!(json["config_path"].as_str(), Some(path.to_str().unwrap()));
+        assert_eq!(json["auth_enabled"], serde_json::Value::Bool(false));
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::PUT,
+            "/api/v1/admin/settings",
+            vec![("Content-Type", "application/json")],
+            r#"{"patch":{"server.public_url":"https://new.example"}}"#.to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+        assert_eq!(json["restart_required"], serde_json::Value::Bool(true));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("https://new.example"));
+    }
+
+    #[tokio::test]
+    async fn admin_upstream_endpoints_invalid_path_params_not_found() {
+        let _lock = crate::test_env::env_lock();
+        let ctx = crate::test_helpers::create_test_context();
+        for (method, uri, body) in [
+            (Method::GET, "/api/v1/admin/upstreams/notaformat", ""),
+            (Method::POST, "/api/v1/admin/upstreams/notaformat", "{}"),
+            (Method::DELETE, "/api/v1/admin/upstreams/npm/notanumber", ""),
+            (
+                Method::PUT,
+                "/api/v1/admin/upstreams/notaformat/order",
+                "{}",
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/upstreams/notaformat/selection",
+                "{}",
+            ),
+        ] {
+            let resp = send_with_headers(
+                &ctx.app,
+                method,
+                uri,
+                vec![("Content-Type", "application/json")],
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        let resp = send(&ctx.app, Method::GET, "/api/v1/admin/upstreams/raw", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+        assert_eq!(json["supported"], serde_json::Value::Bool(false));
     }
 }

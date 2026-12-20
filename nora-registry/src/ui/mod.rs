@@ -7,6 +7,7 @@ pub(crate) mod api;
 pub mod components;
 pub mod i18n;
 
+mod settings;
 mod static_assets;
 mod templates;
 
@@ -167,6 +168,30 @@ pub fn routes() -> Router<AppState> {
                 .route("/api/ui/tokens/{file_id}/revoke", post(tokens_revoke))
                 .route_layer(axum::middleware::from_fn(tokens_need_auth)),
         )
+        // Global settings page and per-format upstream source panel. Admin-only
+        // when authentication is on; handlers allow the open instance (auth off)
+        // and show its warning. Settings writes go through `crate::settings`.
+        .merge(
+            Router::new()
+                .route("/ui/settings", get(settings::settings_page))
+                .route("/api/ui/settings", post(settings::settings_save))
+                .route(
+                    "/api/ui/upstreams/{format}",
+                    get(settings::upstreams_get).post(settings::upstreams_add),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/{index}/delete",
+                    post(settings::upstreams_delete),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/order",
+                    post(settings::upstreams_order),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/selection",
+                    post(settings::upstreams_selection),
+                ),
+        )
         // Static assets (embedded)
         .route(
             "/ui/static/tailwind.css",
@@ -280,6 +305,7 @@ async fn docker_list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let page = query.page.unwrap_or(1).max(1);
@@ -289,15 +315,21 @@ async fn docker_list(
     let all_repos = state.repo_index.get("docker", &state.storage).await;
     let (repos, total) = paginate(&all_repos, page, limit);
 
-    Html(render_registry_list_paginated(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "docker",
-        "Docker Registry",
-        &repos,
-        page,
-        limit,
-        total,
         lang,
-        auth_enabled,
+        render_registry_list_paginated(
+            "docker",
+            "Docker Registry",
+            &repos,
+            page,
+            limit,
+            total,
+            lang,
+            auth_enabled,
+        ),
     ))
 }
 
@@ -306,6 +338,7 @@ async fn docker_detail(
     Path(name): Path<String>,
     Query(query): Query<DockerDetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang(
         &Query(LangQuery {
@@ -317,13 +350,12 @@ async fn docker_detail(
     let auth_enabled = state.auth.is_some();
     let detail = get_docker_detail(&state, &name).await;
     let filter = query.q.unwrap_or_default();
-    Html(render_docker_detail(
-        &name,
-        &detail,
-        &filter,
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
+        "docker",
         lang,
-        &base_url,
-        auth_enabled,
+        render_docker_detail(&name, &detail, &filter, lang, &base_url, auth_enabled),
     ))
 }
 
@@ -332,6 +364,7 @@ async fn maven_list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let auth_enabled = state.auth.is_some();
@@ -341,12 +374,12 @@ async fn maven_list(
     let (entries, _) = api::maven_dir_listing(&index, "");
     let total = entries.len();
 
-    Html(templates::render_maven_dir(
-        "",
-        &entries,
-        total,
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
+        "maven",
         lang,
-        auth_enabled,
+        templates::render_maven_dir("", &entries, total, lang, auth_enabled),
     ))
 }
 
@@ -355,6 +388,7 @@ async fn maven_detail(
     Path(path): Path<String>,
     Query(query): Query<LangQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang(
         &Query(query),
@@ -369,16 +403,22 @@ async fn maven_detail(
     if is_leaf || entries.is_empty() {
         // Leaf artifact — show files (JARs, POMs, etc.)
         let detail = get_maven_detail(&state.storage, &path).await;
-        Html(render_maven_detail(&path, &detail, lang, auth_enabled))
+        Html(settings::attach_upstream_controls(
+            &state,
+            role.as_ref(),
+            "maven",
+            lang,
+            render_maven_detail(&path, &detail, lang, auth_enabled),
+        ))
     } else {
         // Namespace directory — show children
         let total = entries.len();
-        Html(templates::render_maven_dir(
-            &path,
-            &entries,
-            total,
+        Html(settings::attach_upstream_controls(
+            &state,
+            role.as_ref(),
+            "maven",
             lang,
-            auth_enabled,
+            templates::render_maven_dir(&path, &entries, total, lang, auth_enabled),
         ))
     }
 }
@@ -388,6 +428,7 @@ async fn npm_list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let page = query.page.unwrap_or(1).max(1);
@@ -397,15 +438,21 @@ async fn npm_list(
     let all_packages = state.repo_index.get("npm", &state.storage).await;
     let (packages, total) = paginate(&all_packages, page, limit);
 
-    Html(render_registry_list_paginated(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "npm",
-        "npm Registry",
-        &packages,
-        page,
-        limit,
-        total,
         lang,
-        auth_enabled,
+        render_registry_list_paginated(
+            "npm",
+            "npm Registry",
+            &packages,
+            page,
+            limit,
+            total,
+            lang,
+            auth_enabled,
+        ),
     ))
 }
 
@@ -414,6 +461,7 @@ async fn npm_detail(
     Path(name): Path<String>,
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = {
         let lang_q = LangQuery {
@@ -429,13 +477,12 @@ async fn npm_detail(
     let show_prerelease = query.prerelease.unwrap_or(false);
     let show_all = query.all.unwrap_or(false);
     let detail = get_npm_detail(&state.storage, &name, show_prerelease, show_all).await;
-    Html(render_package_detail(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "npm",
-        &name,
-        &detail,
         lang,
-        &base_url,
-        auth_enabled,
+        render_package_detail("npm", &name, &detail, lang, &base_url, auth_enabled),
     ))
 }
 
@@ -444,6 +491,7 @@ async fn cargo_list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let page = query.page.unwrap_or(1).max(1);
@@ -453,15 +501,21 @@ async fn cargo_list(
     let all_crates = state.repo_index.get("cargo", &state.storage).await;
     let (crates, total) = paginate(&all_crates, page, limit);
 
-    Html(render_registry_list_paginated(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "cargo",
-        "Cargo Registry",
-        &crates,
-        page,
-        limit,
-        total,
         lang,
-        auth_enabled,
+        render_registry_list_paginated(
+            "cargo",
+            "Cargo Registry",
+            &crates,
+            page,
+            limit,
+            total,
+            lang,
+            auth_enabled,
+        ),
     ))
 }
 
@@ -470,6 +524,7 @@ async fn cargo_detail(
     Path(name): Path<String>,
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = {
         let lang_q = LangQuery {
@@ -485,13 +540,12 @@ async fn cargo_detail(
     let show_prerelease = query.prerelease.unwrap_or(false);
     let show_all = query.all.unwrap_or(false);
     let detail = get_cargo_detail(&state.storage, &name, show_prerelease, show_all).await;
-    Html(render_package_detail(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "cargo",
-        &name,
-        &detail,
         lang,
-        &base_url,
-        auth_enabled,
+        render_package_detail("cargo", &name, &detail, lang, &base_url, auth_enabled),
     ))
 }
 
@@ -500,6 +554,7 @@ async fn pypi_list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let page = query.page.unwrap_or(1).max(1);
@@ -509,15 +564,21 @@ async fn pypi_list(
     let all_packages = state.repo_index.get("pypi", &state.storage).await;
     let (packages, total) = paginate(&all_packages, page, limit);
 
-    Html(render_registry_list_paginated(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "pypi",
-        "PyPI Repository",
-        &packages,
-        page,
-        limit,
-        total,
         lang,
-        auth_enabled,
+        render_registry_list_paginated(
+            "pypi",
+            "PyPI Repository",
+            &packages,
+            page,
+            limit,
+            total,
+            lang,
+            auth_enabled,
+        ),
     ))
 }
 
@@ -526,6 +587,7 @@ async fn pypi_detail(
     Path(name): Path<String>,
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = {
         let lang_q = LangQuery {
@@ -541,13 +603,12 @@ async fn pypi_detail(
     let show_prerelease = query.prerelease.unwrap_or(false);
     let show_all = query.all.unwrap_or(false);
     let detail = get_pypi_detail(&state.storage, &name, show_prerelease, show_all).await;
-    Html(render_package_detail(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "pypi",
-        &name,
-        &detail,
         lang,
-        &base_url,
-        auth_enabled,
+        render_package_detail("pypi", &name, &detail, lang, &base_url, auth_enabled),
     ))
 }
 
@@ -556,6 +617,7 @@ async fn go_list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let auth_enabled = state.auth.is_some();
@@ -564,12 +626,12 @@ async fn go_list(
     let (entries, _) = api::get_go_dir_listing(&state.storage, "").await;
     let total = entries.len();
 
-    Html(templates::render_go_dir(
-        "",
-        &entries,
-        total,
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
+        "go",
         lang,
-        auth_enabled,
+        templates::render_go_dir("", &entries, total, lang, auth_enabled),
     ))
 }
 
@@ -578,6 +640,7 @@ async fn go_detail(
     Path(name): Path<String>,
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = {
         let lang_q = LangQuery {
@@ -599,23 +662,22 @@ async fn go_detail(
         let show_prerelease = query.prerelease.unwrap_or(false);
         let show_all = query.all.unwrap_or(false);
         let detail = get_go_detail(&state.storage, &name, show_prerelease, show_all).await;
-        Html(render_package_detail(
+        Html(settings::attach_upstream_controls(
+            &state,
+            role.as_ref(),
             "go",
-            &name,
-            &detail,
             lang,
-            &base_url,
-            auth_enabled,
+            render_package_detail("go", &name, &detail, lang, &base_url, auth_enabled),
         ))
     } else {
         // Namespace directory — show children
         let total = entries.len();
-        Html(templates::render_go_dir(
-            &name,
-            &entries,
-            total,
+        Html(settings::attach_upstream_controls(
+            &state,
+            role.as_ref(),
+            "go",
             lang,
-            auth_enabled,
+            templates::render_go_dir(&name, &entries, total, lang, auth_enabled),
         ))
     }
 }
@@ -692,6 +754,7 @@ async fn generic_registry_list(
     Query(query): Query<ListQuery>,
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang_from_list(&query, headers.get("cookie").and_then(|v| v.to_str().ok()));
     let page = query.page.unwrap_or(1).max(1);
@@ -718,15 +781,21 @@ async fn generic_registry_list(
     let all_items = state.repo_index.get(registry_key, &state.storage).await;
     let (items, total) = paginate(&all_items, page, limit);
 
-    Html(render_registry_list_paginated(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         registry_key,
-        title,
-        &items,
-        page,
-        limit,
-        total,
         lang,
-        auth_enabled,
+        render_registry_list_paginated(
+            registry_key,
+            title,
+            &items,
+            page,
+            limit,
+            total,
+            lang,
+            auth_enabled,
+        ),
     ))
 }
 
@@ -736,6 +805,7 @@ async fn generic_registry_detail(
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = {
         let lang_q = LangQuery {
@@ -766,13 +836,12 @@ async fn generic_registry_detail(
         show_all,
     )
     .await;
-    Html(render_package_detail(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         registry_key,
-        &name,
-        &detail,
         lang,
-        &base_url,
-        auth_enabled,
+        render_package_detail(registry_key, &name, &detail, lang, &base_url, auth_enabled),
     ))
 }
 
@@ -781,6 +850,7 @@ async fn cpan_browse_root(
     State(state): State<AppState>,
     Query(query): Query<LangQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang(
         &Query(query),
@@ -791,12 +861,12 @@ async fn cpan_browse_root(
     let entries = api::get_cpan_dir_listing(&state.storage, "").await;
     let total = entries.len();
 
-    Html(templates::render_cpan_dir(
-        "",
-        &entries,
-        total,
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
+        "cpan",
         lang,
-        auth_enabled,
+        templates::render_cpan_dir("", &entries, total, lang, auth_enabled),
     ))
 }
 
@@ -805,6 +875,7 @@ async fn cpan_browse(
     Path(path): Path<String>,
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> Response {
     let lang = {
         let lang_q = LangQuery {
@@ -824,12 +895,12 @@ async fn cpan_browse(
         0..=3 => {
             let entries = api::get_cpan_dir_listing(&state.storage, &path).await;
             let total = entries.len();
-            Html(templates::render_cpan_dir(
-                &path,
-                &entries,
-                total,
+            Html(settings::attach_upstream_controls(
+                &state,
+                role.as_ref(),
+                "cpan",
                 lang,
-                auth_enabled,
+                templates::render_cpan_dir(&path, &entries, total, lang, auth_enabled),
             ))
             .into_response()
         }
@@ -859,13 +930,19 @@ async fn cpan_browse(
             let show_all = query.all.unwrap_or(false);
             let detail =
                 api::get_cpan_detail(&state.storage, &path, show_prerelease, show_all).await;
-            Html(templates::render_package_detail(
+            Html(settings::attach_upstream_controls(
+                &state,
+                role.as_ref(),
                 "cpan",
-                &path,
-                &detail,
                 lang,
-                &base_url,
-                auth_enabled,
+                templates::render_package_detail(
+                    "cpan",
+                    &path,
+                    &detail,
+                    lang,
+                    &base_url,
+                    auth_enabled,
+                ),
             ))
             .into_response()
         }
@@ -878,6 +955,7 @@ async fn composer_detail(
     Path(name): Path<String>,
     Query(query): Query<LangQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> Response {
     let valid = name.split_once('/').is_some_and(|(vendor, package)| {
         crate::registry::composer::is_valid_package_name(vendor, package)
@@ -891,11 +969,12 @@ async fn composer_detail(
     );
     let auth_enabled = state.auth.is_some();
     let detail = api::get_composer_detail(&state.storage, &name).await;
-    Html(templates::render_composer_detail(
-        &name,
-        &detail,
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
+        "composer",
         lang,
-        auth_enabled,
+        templates::render_composer_detail(&name, &detail, lang, auth_enabled),
     ))
     .into_response()
 }
@@ -907,6 +986,7 @@ async fn hf_detail(
     Path(name): Path<String>,
     Query(query): Query<LangQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> Response {
     // An id NORA holds no file of has nothing to show or download: no page, as for an id
     // that is not one.
@@ -922,13 +1002,12 @@ async fn hf_detail(
     );
     let base_url = resolve_base_url(&state);
     let auth_enabled = state.auth.is_some();
-    Html(templates::render_package_detail(
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
         "hf",
-        &name,
-        &detail,
         lang,
-        &base_url,
-        auth_enabled,
+        templates::render_package_detail("hf", &name, &detail, lang, &base_url, auth_enabled),
     ))
     .into_response()
 }
@@ -938,6 +1017,7 @@ async fn ansible_browse_root(
     State(state): State<AppState>,
     Query(query): Query<LangQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = extract_lang(
         &Query(query),
@@ -948,12 +1028,12 @@ async fn ansible_browse_root(
     let entries = api::get_ansible_namespace_listing(&state.storage, "").await;
     let total = entries.len();
 
-    Html(templates::render_ansible_dir(
-        "",
-        &entries,
-        total,
+    Html(settings::attach_upstream_controls(
+        &state,
+        role.as_ref(),
+        "ansible",
         lang,
-        auth_enabled,
+        templates::render_ansible_dir("", &entries, total, lang, auth_enabled),
     ))
 }
 
@@ -962,6 +1042,7 @@ async fn ansible_browse(
     Path(path): Path<String>,
     Query(query): Query<DetailQuery>,
     headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
 ) -> impl IntoResponse {
     let lang = {
         let lang_q = LangQuery {
@@ -981,12 +1062,12 @@ async fn ansible_browse(
         1 => {
             let entries = api::get_ansible_namespace_listing(&state.storage, &path).await;
             let total = entries.len();
-            Html(templates::render_ansible_dir(
-                &path,
-                &entries,
-                total,
+            Html(settings::attach_upstream_controls(
+                &state,
+                role.as_ref(),
+                "ansible",
                 lang,
-                auth_enabled,
+                templates::render_ansible_dir(&path, &entries, total, lang, auth_enabled),
             ))
         }
         // /ui/ansible/community/general → version detail
@@ -1003,22 +1084,28 @@ async fn ansible_browse(
                 show_all,
             )
             .await;
-            Html(render_package_detail(
+            Html(settings::attach_upstream_controls(
+                &state,
+                role.as_ref(),
                 "ansible",
-                &full_name,
-                &detail,
                 lang,
-                &base_url,
-                auth_enabled,
+                render_package_detail(
+                    "ansible",
+                    &full_name,
+                    &detail,
+                    lang,
+                    &base_url,
+                    auth_enabled,
+                ),
             ))
         }
         // Deeper paths: 404
-        _ => Html(templates::render_ansible_dir(
-            &path,
-            &[],
-            0,
+        _ => Html(settings::attach_upstream_controls(
+            &state,
+            role.as_ref(),
+            "ansible",
             lang,
-            auth_enabled,
+            templates::render_ansible_dir(&path, &[], 0, lang, auth_enabled),
         )),
     }
 }

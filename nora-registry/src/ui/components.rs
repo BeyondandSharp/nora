@@ -379,8 +379,11 @@ pub fn sidebar_dark_with_registries(
         )
     };
 
-    // Flat sidebar items (no umbrella category)
-    let admin_section = if auth_enabled {
+    // Flat sidebar items (no umbrella category). Token management only exists
+    // with authentication on; Settings stays reachable on an auth-disabled
+    // instance (the page shows the unauthenticated warning) and a non-admin who
+    // opens it gets a 403.
+    let tokens_link = if auth_enabled {
         let tokens_active = if active == "tokens" {
             "bg-slate-700 text-white"
         } else {
@@ -388,20 +391,43 @@ pub fn sidebar_dark_with_registries(
         };
         format!(
             r##"
-                <div class="border-t border-slate-700 mt-6 pt-4">
                     <a href="/ui/tokens" class="flex items-center px-4 py-3 text-sm font-medium rounded-lg transition-colors {}">
                         <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"/>
                         </svg>
                         {}
                     </a>
-                </div>
             "##,
             tokens_active, t.nav_tokens
         )
     } else {
         String::new()
     };
+    let settings_active = if active == "settings" {
+        "bg-slate-700 text-white"
+    } else {
+        "text-slate-300 hover:bg-slate-700 hover:text-white"
+    };
+    let settings_link = format!(
+        r##"
+                    <a href="/ui/settings" class="flex items-center px-4 py-3 text-sm font-medium rounded-lg transition-colors {}">
+                        <svg class="w-5 h-5 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/>
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+                        </svg>
+                        {}
+                    </a>
+            "##,
+        settings_active, t.nav_settings
+    );
+    let admin_section = format!(
+        r##"
+                <div class="border-t border-slate-700 mt-6 pt-4">
+                    {}{}
+                </div>
+            "##,
+        tokens_link, settings_link
+    );
 
     format!(
         r#"
