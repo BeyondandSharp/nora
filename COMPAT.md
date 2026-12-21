@@ -118,7 +118,10 @@ the one source of truth.
 `rate_limit` thresholds and the `circuit_breaker` thresholds. `server.host`, `server.port`,
 `auth.htpasswd_file` and `auth.oidc.enabled` are shown read-only. The S3 access and secret
 keys are write-only: the page never shows them again, and leaving the field empty keeps the
-stored value.
+stored value. The enabled formats are listed one by one and saved as an explicit list (a
+file written with `all` or exclusions is shown expanded). A change saved but not applied
+yet (pending restart) is shown as such, and setting a field back to the running value saves
+that value again instead of being ignored.
 
 **Upstream sources** are edited where the formats live: every format page carries an
 **Add upstream source** button (all formats but raw) that opens a panel with the format's
