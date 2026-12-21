@@ -445,17 +445,50 @@ fn env_is_set(var: &str) -> bool {
 }
 
 fn registry_options() -> Vec<FieldOption> {
-    let mut options = vec![FieldOption {
-        value: "all".to_string(),
-        label: "All formats".to_string(),
-    }];
-    for rt in RegistryType::all() {
-        options.push(FieldOption {
+    RegistryType::all()
+        .iter()
+        .map(|rt| FieldOption {
             value: rt.as_str().to_string(),
             label: rt.display_name().to_string(),
-        });
-    }
-    options
+        })
+        .collect()
+}
+
+/// The concrete format names of an enabled set, in `RegistryType::all()` order.
+fn enabled_registry_names(enabled: &HashSet<RegistryType>) -> Vec<String> {
+    RegistryType::all()
+        .iter()
+        .filter(|rt| enabled.contains(rt))
+        .map(|rt| rt.as_str().to_string())
+        .collect()
+}
+
+/// Resolve an enable-list submission (accepting `all`, `-format` exclusions and format
+/// names) into concrete format names in `RegistryType::all()` order.
+///
+/// A submission that combines `all` with formats `all` already covers (the old UI offered
+/// an `all` checkbox next to the concrete formats) means every format `all` covers, so
+/// those redundant inclusions are dropped before [`EnableSpec::resolve`] validates the
+/// rest. Opt-in formats, exclusions and unknown names are kept so validation still
+/// decides them.
+fn resolve_enable_items(items: &[String]) -> Result<Vec<String>, String> {
+    let normalized: Vec<String> = if items.iter().any(|item| item == "all") {
+        items
+            .iter()
+            .filter(|item| {
+                if *item == "all" || item.starts_with('-') {
+                    true
+                } else {
+                    RegistryType::from_str_opt(item).is_none_or(|rt| !rt.in_all())
+                }
+            })
+            .cloned()
+            .collect()
+    } else {
+        items.to_vec()
+    };
+    let enabled = EnableSpec::List(normalized).resolve()?;
+    Ok(enabled_registry_names(&enabled))
 }
 
 // ── Configuration file resolution and fingerprints ──────────────────────────
@@ -583,10 +616,9 @@ fn option_text(value: &Option<String>) -> Value {
 fn field_value(cfg: &Config, enabled: &HashSet<RegistryType>, key: &str) -> Value {
     match key {
         "registries.enable" => Value::Array(
-            RegistryType::all()
-                .iter()
-                .filter(|rt| enabled.contains(rt))
-                .map(|rt| Value::String(rt.as_str().to_string()))
+            enabled_registry_names(enabled)
+                .into_iter()
+                .map(Value::String)
                 .collect(),
         ),
         "server.public_url" => option_text(&cfg.server.public_url),
@@ -1022,8 +1054,14 @@ fn parse_patch_value(spec: &FieldSpec, raw: &Value) -> Result<ParsedValue, Strin
                 _ => return Err("must be a list of strings".to_string()),
             };
             let spec_value = EnableSpec::List(items.clone());
-            spec_value.resolve()?;
-            Ok(ParsedValue::Multi(items))
+            if spec.key == "registries.enable" {
+                // Store an explicit format list even when the caller wrote `all` or
+                // `-format` exclusions.
+                Ok(ParsedValue::Multi(resolve_enable_items(&items)?))
+            } else {
+                spec_value.resolve()?;
+                Ok(ParsedValue::Multi(items))
+            }
         }
         FieldKind::Json => {
             let decoded = match raw {
@@ -1339,9 +1377,12 @@ fn write_setting(
     match key {
         "registries.enable" => {
             let items = expect_multi(value)?;
+            let resolved = resolve_enable_items(items).map_err(|error| {
+                SettingsError::Invalid(vec![format!("registries.enable: {error}")])
+            })?;
             let mut array = Array::new();
-            for item in items {
-                array.push(TomlValue::from(item.clone()));
+            for item in resolved {
+                array.push(TomlValue::from(item));
             }
             set_scalar(doc, key, TomlValue::Array(array))
         }
@@ -1516,12 +1557,9 @@ fn atomic_write_config(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp).map_err(|e| {
-        unwritable(
-            path,
-            &format!("cannot create a temporary file next to it: {e}"),
-        )
-    })?;
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| unwritable(path, &temporary_file_error_reason(parent, &e)))?;
     let written = write_temp_file(&mut file, content, original, path);
     if let Err(error) = written {
         drop(file);
@@ -1540,6 +1578,15 @@ fn atomic_write_config(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Why a temporary file could not be created in the configuration directory. The
+/// atomic rewrite needs the directory itself to be writable, not just the file.
+fn temporary_file_error_reason(parent: &Path, error: &io::Error) -> String {
+    format!(
+        "cannot create a temporary file in {parent}: {error} — the directory must be writable by the NORA process (chown/chmod {parent} to the service user, or point NORA_CONFIG_PATH into a writable directory)",
+        parent = parent.display()
+    )
 }
 
 fn write_temp_file(
@@ -4692,5 +4739,224 @@ mod tests {
         );
         assert_eq!(err.status(), 409);
         assert_eq!(fs::read_to_string(&path).expect("read"), before);
+    }
+
+    #[tokio::test]
+    async fn registry_options_omit_all_and_list_every_format() {
+        let _lock = crate::test_env::env_lock();
+        let (_dir, path) = config_dir("[registries]\nenable = [\"docker\", \"npm\"]\n");
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let view = settings_view(&ctx.state);
+        let field = find_field(&view, "registries.enable");
+        let values: Vec<&str> = field
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect();
+        let expected: Vec<&str> = RegistryType::all()
+            .iter()
+            .map(RegistryType::as_str)
+            .collect();
+        assert_eq!(values, expected);
+        assert_eq!(values.len(), 18);
+        assert!(!values.contains(&"all"), "{values:?}");
+    }
+
+    #[tokio::test]
+    async fn registry_enable_all_forms_expand_on_read() {
+        let _lock = crate::test_env::env_lock();
+        let _enable_env = EnvGuard::unset("NORA_REGISTRIES_ENABLE");
+        let all_covered: Vec<String> = RegistryType::all()
+            .iter()
+            .filter(|rt| rt.in_all())
+            .map(|rt| rt.as_str().to_string())
+            .collect();
+        let all_but_maven: Vec<String> = all_covered
+            .iter()
+            .filter(|name| name.as_str() != "maven")
+            .cloned()
+            .collect();
+        for (content, want) in [
+            ("[registries]\nenable = \"all\"\n", all_covered.clone()),
+            (
+                "[registries]\nenable = [\"all\", \"-maven\"]\n",
+                all_but_maven,
+            ),
+        ] {
+            let (_dir, path) = config_dir(content);
+            let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+            let ctx = context_for_file(&path);
+            let view = settings_view(&ctx.state);
+            let field = find_field(&view, "registries.enable");
+            let got: Vec<String> = field
+                .value
+                .as_array()
+                .expect("enable value is an array")
+                .iter()
+                .map(|value| value.as_str().expect("format name").to_string())
+                .collect();
+            assert_eq!(got, want, "{content}");
+            assert!(!got.iter().any(|name| name == "all"), "{content}");
+            assert!(!field.pending_restart, "{content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_enable_all_patch_writes_explicit_formats() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "[registries]",
+            "# keep this comment",
+            "enable = [\"docker\", \"npm\"]",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let _enable_env = EnvGuard::unset("NORA_REGISTRIES_ENABLE");
+        let ctx = context_for_file(&path);
+        let _view = settings_view(&ctx.state);
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[(
+                "registries.enable",
+                serde_json::json!(["all", "docker", "npm"]),
+            )]),
+        )
+        .await
+        .expect("combined all selection");
+        assert!(applied.restart_required);
+        let written = fs::read_to_string(&path).expect("read back");
+        assert!(written.contains("# keep this comment"), "{written}");
+        assert!(!written.contains("\"all\""), "{written}");
+        let expected: Vec<String> = RegistryType::all()
+            .iter()
+            .filter(|rt| rt.in_all())
+            .map(|rt| rt.as_str().to_string())
+            .collect();
+        let table: toml::Table = written.parse().expect("written config parses");
+        let file_items: Vec<String> = table
+            .get("registries")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("enable"))
+            .and_then(toml::Value::as_array)
+            .expect("explicit enable array")
+            .iter()
+            .map(|value| value.as_str().expect("format name").to_string())
+            .collect();
+        assert_eq!(file_items, expected);
+        let saved = saved_config(&path);
+        let enabled = saved.enabled_registries();
+        let saved_names: Vec<String> = RegistryType::all()
+            .iter()
+            .filter(|rt| enabled.contains(rt))
+            .map(|rt| rt.as_str().to_string())
+            .collect();
+        assert_eq!(saved_names, expected);
+
+        // A fresh view reads the same explicit format list without pending work.
+        let fresh = context_for_file(&path);
+        let view = settings_view(&fresh.state);
+        let field = find_field(&view, "registries.enable");
+        let reread: Vec<String> = field
+            .value
+            .as_array()
+            .expect("enable value is an array")
+            .iter()
+            .map(|value| value.as_str().expect("format name").to_string())
+            .collect();
+        assert_eq!(reread, expected);
+        assert!(!field.pending_restart);
+
+        // Exclusions from an API caller also expand into an explicit list.
+        let applied = apply_settings(
+            &fresh.state,
+            &patch(&[("registries.enable", serde_json::json!(["all", "-maven"]))]),
+        )
+        .await
+        .expect("exclusion list");
+        assert!(applied.restart_required);
+        let written = fs::read_to_string(&path).expect("read back");
+        assert!(!written.contains("\"-maven\""), "{written}");
+        assert!(!written.contains("\"all\""), "{written}");
+        let want_without_maven: Vec<String> = expected
+            .iter()
+            .filter(|name| name.as_str() != "maven")
+            .cloned()
+            .collect();
+        let saved = saved_config(&path);
+        let enabled = saved.enabled_registries();
+        let saved_names: Vec<String> = RegistryType::all()
+            .iter()
+            .filter(|rt| enabled.contains(rt))
+            .map(|rt| rt.as_str().to_string())
+            .collect();
+        assert_eq!(saved_names, want_without_maven);
+
+        // Empty, exclusion-only and unknown combinations still fail with 422.
+        let before = fs::read_to_string(&path).expect("read");
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!(["-maven"]),
+            serde_json::json!(["all", "bogus"]),
+        ] {
+            let err = apply_settings(&fresh.state, &patch(&[("registries.enable", bad.clone())]))
+                .await
+                .expect_err("invalid enable list");
+            assert_eq!(err.status(), 422, "{bad}: {err:?}");
+            assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_failure_explains_directory_must_be_writable() {
+        let _lock = crate::test_env::env_lock();
+        // The production failure: the file is writable but its directory is not.
+        let parent = Path::new("/etc/nora");
+        let permission_denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let reason = temporary_file_error_reason(parent, &permission_denied);
+        assert!(
+            reason.contains("cannot create a temporary file in /etc/nora"),
+            "{reason}"
+        );
+        assert!(reason.contains(&permission_denied.to_string()), "{reason}");
+        assert!(
+            reason.contains("the directory must be writable by the NORA process"),
+            "{reason}"
+        );
+        assert!(reason.contains("chown/chmod /etc/nora"), "{reason}");
+        assert!(reason.contains("NORA_CONFIG_PATH"), "{reason}");
+
+        // Exercise the real create-temp-file failure path even when tests run as root: a
+        // file name that fits NAME_MAX makes the longer temporary file name fail to open.
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("c".repeat(240));
+        let content = "[server]\npublic_url = \"https://keep.example\"\n";
+        fs::write(&path, content).expect("write config");
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let _view = settings_view(&ctx.state);
+        let err = apply_settings(
+            &ctx.state,
+            &patch(&[(
+                "server.public_url",
+                Value::String("https://new.example".to_string()),
+            )]),
+        )
+        .await
+        .expect_err("temporary file cannot be created");
+        assert!(matches!(err, SettingsError::Unwritable(_)), "{err:?}");
+        let message = err.message();
+        assert!(
+            message.contains("cannot create a temporary file in"),
+            "{message}"
+        );
+        assert!(message.contains(&path_string(dir.path())), "{message}");
+        assert!(
+            message.contains("the directory must be writable by the NORA process"),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), content);
+        assert!(!message.contains("https://new.example"), "{message}");
     }
 }
