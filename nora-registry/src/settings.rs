@@ -721,6 +721,12 @@ fn table_key_present(table: &toml::Table, key: &str) -> bool {
     false
 }
 
+/// Whether the settings view shows the value saved in the file for `spec` rather than the
+/// running configuration: the file names the key explicitly and no env var overrides it.
+fn displays_saved_value(saved: &SavedFile, spec: &FieldSpec, overridden: bool) -> bool {
+    !overridden && table_key_present(&saved.table, spec.key)
+}
+
 fn build_field(spec: &FieldSpec, state: &AppState, saved: Option<&SavedFile>) -> Field {
     let options = if spec.key == "registries.enable" {
         registry_options()
@@ -739,7 +745,7 @@ fn build_field(spec: &FieldSpec, state: &AppState, saved: Option<&SavedFile>) ->
     // a value saved in the file is shown (so an edit is visible before a restart), and a
     // key the file does not name shows the running value.
     let saved_value = match saved {
-        Some(file) if !overridden && table_key_present(&file.table, spec.key) => {
+        Some(file) if displays_saved_value(file, spec, overridden) => {
             Some(field_value(&file.cfg, &file.enabled, spec.key))
         }
         _ => None,
@@ -1109,19 +1115,32 @@ fn secret_field_value<'a>(cfg: &'a Config, key: &str) -> Option<&'a str> {
     }
 }
 
-fn value_changed(state: &AppState, spec: &FieldSpec, value: &ParsedValue) -> bool {
+fn value_changed(
+    state: &AppState,
+    spec: &FieldSpec,
+    saved: Option<&SavedFile>,
+    value: &ParsedValue,
+) -> bool {
+    // Compare against the value the settings page shows for this field (the saved file's
+    // value when it names the key and no env var overrides it, else the running value), so
+    // a pending restart can be reverted back to the running configuration.
+    let overridden = spec.env.iter().any(|name| env_is_set(name));
+    let saved_shown = saved.filter(|file| displays_saved_value(file, spec, overridden));
+    let base_cfg: &Config = saved_shown.map_or_else(|| state.config.as_ref(), |file| &file.cfg);
+    let base_enabled: &HashSet<RegistryType> =
+        saved_shown.map_or_else(|| state.enabled_registries.as_ref(), |file| &file.enabled);
     if spec.secret {
         // An empty or null submission keeps the stored credential and never counts as a
         // change; a non-empty value replaces it (or is no change when already equal).
         return match value {
             ParsedValue::Text(None) => false,
             ParsedValue::Text(Some(text)) => {
-                secret_field_value(&state.config, spec.key) != Some(text.as_str())
+                secret_field_value(base_cfg, spec.key) != Some(text.as_str())
             }
             _ => true,
         };
     }
-    let current = field_value(&state.config, &state.enabled_registries, spec.key);
+    let current = field_value(base_cfg, base_enabled, spec.key);
     match value {
         ParsedValue::Bool(new_value) => current.as_bool() != Some(*new_value),
         ParsedValue::Number(new_value) => current.as_u64() != Some(*new_value),
@@ -1134,7 +1153,7 @@ fn value_changed(state: &AppState, spec: &FieldSpec, value: &ParsedValue) -> boo
         ParsedValue::Multi(items) => {
             if spec.key == "registries.enable" {
                 match EnableSpec::List(items.clone()).resolve() {
-                    Ok(resolved) => resolved != *state.enabled_registries,
+                    Ok(resolved) => resolved != *base_enabled,
                     Err(_) => true,
                 }
             } else {
@@ -1729,9 +1748,10 @@ pub(crate) async fn apply_settings(
         }
     }
     let path = resolve_config_path().ok_or(SettingsError::NoConfigFile)?;
+    let saved = load_saved_file();
     let changes: Vec<(&'static FieldSpec, ParsedValue)> = parsed
         .into_iter()
-        .filter(|(spec, value)| value_changed(state, spec, value))
+        .filter(|(spec, value)| value_changed(state, spec, saved.as_ref(), value))
         .collect();
     if changes.is_empty() {
         return Ok(no_changes());
@@ -3250,8 +3270,17 @@ pub(crate) async fn set_selection(
     }
     let _guard = write_lock();
     let selection_vars: Vec<&'static str> = selection_env_var(format).into_iter().collect();
-    reject_env_override(upstream_selection_key(format), &selection_vars)?;
-    if state.config.upstream_selection_of(format) == mode {
+    let selection_key = upstream_selection_key(format);
+    reject_env_override(selection_key.clone(), &selection_vars)?;
+    // Compare against the value the upstream panel shows: the saved file's selection when
+    // it names the key, else the running selection.
+    let shown = match load_saved_file() {
+        Some(file) if table_key_present(&file.table, &selection_key) => {
+            file.cfg.upstream_selection_of(format)
+        }
+        _ => state.config.upstream_selection_of(format),
+    };
+    if shown == mode {
         return Ok(no_changes());
     }
     let (path, existing, mut doc) = read_for_upstream_write(format)?;
@@ -4958,5 +4987,116 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).expect("read"), content);
         assert!(!message.contains("https://new.example"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn pending_registries_enable_can_revert_to_running_value() {
+        let _lock = crate::test_env::env_lock();
+        let _enable_env = EnvGuard::unset("NORA_REGISTRIES_ENABLE");
+        let content = "[registries]\nenable = [\"docker\", \"npm\", \"gems\"]\n";
+        let (_dir, path) = config_dir(content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.registries = Some(crate::config::RegistriesSection {
+                enable: Some(EnableSpec::List(vec![
+                    "docker".to_string(),
+                    "npm".to_string(),
+                ])),
+            });
+        });
+        let view = settings_view(&ctx.state);
+        let field = find_field(&view, "registries.enable");
+        assert_eq!(field.value, serde_json::json!(["docker", "npm", "gems"]));
+        assert!(field.pending_restart);
+
+        // Saving the value already shown on the page is a no-op.
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[(
+                "registries.enable",
+                serde_json::json!(["docker", "npm", "gems"]),
+            )]),
+        )
+        .await
+        .expect("same as displayed");
+        assert!(!applied.restart_required);
+        assert_eq!(applied.message, "No changes.");
+        assert_eq!(fs::read_to_string(&path).expect("read"), content);
+
+        // Reverting to the running set must rewrite the file instead of no-op.
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[("registries.enable", serde_json::json!(["docker", "npm"]))]),
+        )
+        .await
+        .expect("revert to running set");
+        assert!(applied.restart_required);
+        let saved = saved_config(&path);
+        let enabled = saved.enabled_registries();
+        let saved_names: Vec<String> = RegistryType::all()
+            .iter()
+            .filter(|rt| enabled.contains(rt))
+            .map(|rt| rt.as_str().to_string())
+            .collect();
+        assert_eq!(saved_names, vec!["docker", "npm"]);
+        let view = settings_view(&ctx.state);
+        let field = find_field(&view, "registries.enable");
+        assert_eq!(field.value, serde_json::json!(["docker", "npm"]));
+        assert!(!field.pending_restart);
+    }
+
+    #[tokio::test]
+    async fn pending_upstream_selection_can_revert_to_running_value() {
+        let _lock = crate::test_env::env_lock();
+        let _selection_env = EnvGuard::unset("NORA_CARGO_UPSTREAM_SELECTION");
+        let _proxies_env = EnvGuard::unset("NORA_CARGO_PROXIES");
+        let content = "[cargo]\nupstream_selection = \"highest_version\"\n";
+        let (_dir, path) = config_dir(content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        // Match the file's default crates.io upstream so only the selection is pending.
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.cargo.proxy = Some("https://crates.io".to_string());
+        });
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.selection, "highest_version");
+        assert!(view.pending_restart);
+
+        // Selecting the mode already shown is a no-op.
+        let applied = set_selection(
+            &ctx.state,
+            RegistryType::Cargo,
+            UpstreamSelection::HighestVersion,
+        )
+        .await
+        .expect("same selection");
+        assert!(!applied.restart_required);
+        assert_eq!(applied.message, "No changes.");
+        assert_eq!(fs::read_to_string(&path).expect("read"), content);
+
+        // Reverting to the running order mode writes the file and clears pending_restart.
+        let applied = set_selection(&ctx.state, RegistryType::Cargo, UpstreamSelection::Order)
+            .await
+            .expect("revert selection");
+        assert!(applied.restart_required);
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.selection, "order");
+        assert!(!view.pending_restart);
+        let saved = saved_config(&path);
+        assert_eq!(
+            saved.upstream_selection_of(RegistryType::Cargo),
+            UpstreamSelection::Order
+        );
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(
+            written.contains("upstream_selection = \"order\""),
+            "{written}"
+        );
+
+        // Re-selecting the now-saved order mode is a no-op again.
+        let applied = set_selection(&ctx.state, RegistryType::Cargo, UpstreamSelection::Order)
+            .await
+            .expect("same order selection");
+        assert!(!applied.restart_required);
+        assert_eq!(fs::read_to_string(&path).expect("read"), written);
     }
 }
