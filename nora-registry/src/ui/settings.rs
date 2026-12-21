@@ -45,6 +45,68 @@ if (!window.noraHtmlErrorSwap) {
         }
     });
 }
+(function () {
+    function snapshot(form) {
+        var data = new FormData(form);
+        var pairs = [];
+        data.forEach(function (value, key) {
+            pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(String(value)));
+        });
+        pairs.sort();
+        return pairs.join('&');
+    }
+    function applyDirtyState(form) {
+        var bar = form.querySelector('[data-settings-save-bar]');
+        if (!bar) { return; }
+        if (typeof form.__noraInitialSnapshot !== 'string') {
+            form.__noraInitialSnapshot = snapshot(form);
+        }
+        var dirty = snapshot(form) !== form.__noraInitialSnapshot;
+        bar.dataset.dirty = dirty ? 'true' : 'false';
+        if (dirty) {
+            bar.classList.remove('translate-y-full', 'opacity-0', 'pointer-events-none');
+            bar.classList.add('translate-y-0', 'opacity-100');
+        } else {
+            bar.classList.remove('translate-y-0', 'opacity-100');
+            bar.classList.add('translate-y-full', 'opacity-0', 'pointer-events-none');
+        }
+    }
+    window.noraUpdateSettingsDirty = function (target) {
+        if (!target || !target.closest) { return; }
+        var form = target.closest('#settings-form');
+        if (form) { applyDirtyState(form); }
+    };
+    window.noraInitSettingsForm = function () {
+        var form = document.getElementById('settings-form');
+        if (!form) { return; }
+        form.__noraInitialSnapshot = snapshot(form);
+        applyDirtyState(form);
+    };
+    window.noraUndoSettings = function (target) {
+        var form = target && target.closest ? target.closest('#settings-form') : null;
+        if (!form) { form = document.getElementById('settings-form'); }
+        if (!form) { return; }
+        form.reset();
+        applyDirtyState(form);
+    };
+    if (!window.noraSettingsDirtyBound) {
+        window.noraSettingsDirtyBound = true;
+        document.addEventListener('input', function (evt) {
+            window.noraUpdateSettingsDirty(evt.target);
+        });
+        document.addEventListener('change', function (evt) {
+            window.noraUpdateSettingsDirty(evt.target);
+        });
+        document.addEventListener('click', function (evt) {
+            var target = evt.target;
+            if (!target || !target.closest) { return; }
+            if (!target.closest('[data-settings-undo]')) { return; }
+            evt.preventDefault();
+            window.noraUndoSettings(target);
+        });
+    }
+    window.noraInitSettingsForm();
+})();
 </script>"##;
 
 /// Query shared by the settings page, the save endpoint and the upstream panel.
@@ -1226,7 +1288,7 @@ fn render_settings_content(
     if let Some(applied) = applied {
         html.push_str(&render_applied_banner(applied, lang, "settings-flash"));
     }
-    html.push_str(r##"<form id="settings-form" method="post" action="/api/ui/settings" hx-post="/api/ui/settings" hx-target="#settings-page" hx-swap="outerHTML" onsubmit="return noraConfirmEnableAuth(this)" class="space-y-6">"##);
+    html.push_str(r##"<form id="settings-form" method="post" action="/api/ui/settings" hx-post="/api/ui/settings" hx-target="#settings-page" hx-swap="outerHTML" onsubmit="return noraConfirmEnableAuth(this)" class="space-y-6 pb-24">"##);
     let _ = write!(
         html,
         r##"<input type="hidden" name="lang" value="{}">"##,
@@ -1252,15 +1314,28 @@ fn render_settings_content(
     }
     let can_save = view.config_path.is_some() && view.writable;
     let disabled = if can_save { "" } else { " disabled" };
+    // The save bar floats above the page bottom while the form has unsaved
+    // changes; the script below toggles the transform/opacity classes.
+    let save_bar = format!(
+        r##"<div id="settings-save-bar" data-settings-save-bar data-dirty="false" class="fixed bottom-0 inset-x-0 z-50 px-4 pb-4 translate-y-full opacity-0 pointer-events-none transition-transform duration-200">
+            <div class="mx-auto max-w-3xl flex flex-wrap items-center justify-between gap-3 bg-[#1e293b] border border-slate-600 rounded-lg shadow-lg p-4">
+                <span class="text-sm text-slate-300">{hint}</span>
+                <div class="flex items-center gap-3 ml-auto">
+                    <button type="button" id="settings-undo-button" data-settings-undo class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-slate-200 font-medium rounded-lg transition-colors">{undo}</button>
+                    <button type="submit" id="settings-save-button"{disabled} class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-lg transition-colors">{save}</button>
+                </div>
+            </div>
+        </div>"##,
+        hint = html_escape(t.settings_unsaved_hint),
+        undo = html_escape(t.settings_undo),
+        save = html_escape(t.settings_save),
+    );
     let _ = write!(
         html,
-        r##"<div class="flex items-center gap-3">
-            <button type="submit"{disabled} class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-lg transition-colors">{}</button>
-        </div>
+        r##"{save_bar}
         </form>
-        {}</div>"##,
-        html_escape(t.settings_save),
-        CONFIRM_ENABLE_AUTH_SCRIPT
+        {script}</div>"##,
+        script = CONFIRM_ENABLE_AUTH_SCRIPT
     );
     html
 }
@@ -2383,6 +2458,20 @@ mod tests {
             ".whitespace-nowrap",
             ".break-all",
             ".min-w-0",
+            ".fixed",
+            ".bottom-0",
+            ".inset-x-0",
+            ".z-50",
+            ".translate-y-full",
+            ".translate-y-0",
+            ".opacity-0",
+            ".opacity-100",
+            ".transition-transform",
+            ".duration-200",
+            ".pointer-events-none",
+            ".pb-24",
+            ".shadow-lg",
+            ".max-w-3xl",
         ];
         for selector in required {
             assert!(css.contains(selector), "tailwind.css is missing {selector}");
@@ -2545,6 +2634,165 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn settings_content_view(writable: bool, config_path: Option<&str>) -> SettingsView {
+        SettingsView {
+            config_path: config_path.map(str::to_string),
+            writable,
+            auth_enabled: true,
+            sections: vec![Section {
+                id: "storage",
+                fields: vec![
+                    make_field(
+                        "storage.path",
+                        FieldKind::Text,
+                        Value::String("data".to_string()),
+                        Vec::new(),
+                    ),
+                    make_field(
+                        "storage.s3_virtual_hosted",
+                        FieldKind::Bool,
+                        Value::Bool(false),
+                        Vec::new(),
+                    ),
+                ],
+            }],
+        }
+    }
+
+    fn save_bar_markup(html: &str) -> &str {
+        let start = html
+            .find(r#"<div id="settings-save-bar""#)
+            .expect("save bar start");
+        let end = html[start..]
+            .find("</form>")
+            .map(|i| start + i)
+            .expect("save bar end");
+        &html[start..end]
+    }
+
+    #[test]
+    fn save_bar_is_hidden_by_default_and_holds_the_only_submit_button() {
+        let view = settings_content_view(true, Some("/etc/nora/config.toml"));
+        let html = render_settings_content(&view, Lang::En, None, None);
+        let bar = save_bar_markup(&html);
+        assert!(
+            bar.starts_with(
+                r#"<div id="settings-save-bar" data-settings-save-bar data-dirty="false" class="fixed bottom-0 inset-x-0 z-50 px-4 pb-4 translate-y-full opacity-0 pointer-events-none transition-transform duration-200">"#
+            ),
+            "bar must start hidden with a dirty marker: {bar}"
+        );
+        assert!(
+            html.contains(r#"class="space-y-6 pb-24""#),
+            "form leaves room for the floating bar"
+        );
+        assert_eq!(
+            html.matches(r#"type="submit""#).count(),
+            1,
+            "the settings page has exactly one submit button"
+        );
+        assert!(
+            bar.contains(r#"type="submit""#),
+            "submit button is inside the save bar"
+        );
+        assert!(bar.contains(r#"id="settings-save-button""#));
+        assert!(bar.contains(">Save</button>"));
+        assert!(bar.contains(r#"id="settings-undo-button""#));
+        assert!(bar.contains(r#"type="button""#));
+        assert!(bar.contains(">Undo</button>"));
+        assert!(bar.contains("Unsaved changes"));
+        assert!(
+            !bar.contains(r#"id="settings-save-button" disabled"#),
+            "writable config keeps save enabled: {bar}"
+        );
+        assert!(
+            !html.contains(r#"<div class="flex items-center gap-3">"#),
+            "the old inline save button is gone"
+        );
+
+        let view = settings_content_view(false, Some("/etc/nora/config.toml"));
+        let html = render_settings_content(&view, Lang::En, None, None);
+        let bar = save_bar_markup(&html);
+        assert!(
+            bar.contains(r#"id="settings-save-button" disabled"#),
+            "save stays disabled when the config is not writable: {bar}"
+        );
+        assert!(
+            !bar.contains(r#"id="settings-undo-button" disabled"#),
+            "undo stays available when saving is disabled: {bar}"
+        );
+    }
+
+    #[test]
+    fn save_bar_labels_follow_language() {
+        let view = settings_content_view(true, Some("/etc/nora/config.toml"));
+        let expectations = [
+            (Lang::En, "Save", "Undo", "Unsaved changes"),
+            (
+                Lang::Ru,
+                "Сохранить",
+                "Отменить",
+                "Есть несохранённые изменения",
+            ),
+            (Lang::Zh, "保存", "撤销", "有未保存的修改"),
+        ];
+        for (lang, save, undo, hint) in expectations {
+            let html = render_settings_content(&view, lang, None, None);
+            let bar = save_bar_markup(&html);
+            assert!(
+                bar.contains(&format!(">{save}</button>")),
+                "{lang:?}: save label missing: {bar}"
+            );
+            assert!(
+                bar.contains(&format!(">{undo}</button>")),
+                "{lang:?}: undo label missing: {bar}"
+            );
+            assert!(bar.contains(hint), "{lang:?}: unsaved hint missing: {bar}");
+            assert!(
+                html.contains(&format!(
+                    r#"<input type="hidden" name="lang" value="{}">"#,
+                    lang.code()
+                )),
+                "{lang:?}: language input stays in the form"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_dirty_script_has_dirty_undo_and_reinit_handlers() {
+        let view = settings_content_view(true, Some("/etc/nora/config.toml"));
+        let html = render_settings_content(&view, Lang::En, None, None);
+        assert!(
+            html.contains(CONFIRM_ENABLE_AUTH_SCRIPT),
+            "the script is part of the HTMX swap target"
+        );
+        for needle in [
+            "new FormData(form)",
+            "window.noraInitSettingsForm",
+            "window.noraUpdateSettingsDirty",
+            "window.noraUndoSettings",
+            "addEventListener('input'",
+            "addEventListener('change'",
+            "addEventListener('click'",
+            "form.reset()",
+            "data-settings-save-bar",
+            "data-settings-undo",
+            "bar.dataset.dirty",
+            "translate-y-full",
+            "translate-y-0",
+            "opacity-0",
+            "opacity-100",
+            "pointer-events-none",
+            "htmx:beforeSwap",
+            "window.noraSettingsDirtyBound",
+            "window.noraInitSettingsForm();",
+        ] {
+            assert!(
+                CONFIRM_ENABLE_AUTH_SCRIPT.contains(needle),
+                "settings script missing {needle}"
+            );
         }
     }
 }
