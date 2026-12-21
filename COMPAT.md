@@ -140,6 +140,20 @@ format-specific fields are there too: npm `scopes` and `auth_bearer_env`, Docker
 | `/api/v1/admin/upstreams/{format}/{index}?group=…` | DELETE | — |
 | `/api/v1/admin/upstreams/{format}/order` | PUT | `{"group"?, "order": [index…]}` |
 | `/api/v1/admin/upstreams/{format}/selection` | PUT | `{"mode": "order"\|"highest_version"}` |
+| `/api/v1/admin/restart` | POST | — (restarts the process) |
+
+**Restarting from the UI.** The header's **Restart** button (on every page; the same
+endpoint is `POST /api/ui/restart` and `POST /api/v1/admin/restart`, admin role) asks the
+server to shut down gracefully — draining in-flight requests, finishing background writes
+and flushing the audit log — and then replaces itself with a fresh process (`execve`, so
+the PID the service manager watches stays the same). The restarted process reads
+`config.toml` again, which is how a change marked **restart required** takes effect. The
+button confirms first, shows a restarting overlay, polls `/health` until the new process
+answers twice and reloads the page (or reports a timeout after a minute). On platforms
+without `execve` the process exits instead and the service manager must restart it.
+
+The language selector in the header is a drop-down (EN / RU / 中文) that writes the
+`nora_lang` cookie and reloads the page.
 
 **What a write does.** The new contents are validated the way startup validates them
 (`Config` parse, `validate_with_config_path`, unknown keys — refused when

@@ -506,6 +506,7 @@ fn build_context_full(
         maintenance,
         cache_writes: crate::cache_writes::CacheWrites::default(),
         nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
+        control: Arc::new(crate::restart::ProcessControl::new()),
     };
 
     // Build router identical to run_server() but without TcpListener / rate-limiting

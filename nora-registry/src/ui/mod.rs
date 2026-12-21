@@ -175,6 +175,7 @@ pub fn routes() -> Router<AppState> {
             Router::new()
                 .route("/ui/settings", get(settings::settings_page))
                 .route("/api/ui/settings", post(settings::settings_save))
+                .route("/api/ui/restart", post(settings::ui_restart))
                 .route(
                     "/api/ui/upstreams/{format}",
                     get(settings::upstreams_get).post(settings::upstreams_add),

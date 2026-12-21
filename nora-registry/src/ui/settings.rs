@@ -294,6 +294,27 @@ pub(super) async fn settings_save(
     }
 }
 
+/// POST /api/ui/restart — restart the NORA process from the header button.
+/// Admin-only when authentication is on; the open instance (auth off) is
+/// allowed, like the settings surface.
+pub(super) async fn ui_restart(
+    State(state): State<AppState>,
+    Query(query): Query<UiSettingsQuery>,
+    headers: HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
+) -> Response {
+    let lang = lang_from_parts(query.lang.as_deref(), None, &headers);
+    if let Some(resp) = admin_error(&state, role.as_ref(), lang) {
+        return resp;
+    }
+    let _requested = crate::restart::request_restart(&state);
+    (
+        StatusCode::OK,
+        axum::Json(serde_json::json!({ "status": "restarting" })),
+    )
+        .into_response()
+}
+
 /// Turn the submitted form into the JSON patch `apply_settings` takes. Only
 /// writable, non-overridden, present fields are forwarded; values are sent as
 /// strings (plus JSON for multi-select) because the service layer accepts and
@@ -1921,6 +1942,48 @@ mod tests {
             "unauthenticated warning: {html}"
         );
         assert!(html.contains("/ui/settings"), "nav has settings link");
+    }
+
+    #[tokio::test]
+    async fn restart_endpoint_is_allowed_without_auth_and_requests_restart() {
+        let _lock = crate::test_env::env_lock();
+        let _no_config = no_config_env();
+        let ctx = create_test_context_with_config(|_| {});
+        let (status, body) = request(&ctx, Method::POST, "/api/ui/restart", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("restarting"), "{body}");
+        assert!(
+            ctx.state.control.restart_requested(),
+            "the restart flag is set"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_endpoint_is_forbidden_for_non_admin() {
+        let _lock = crate::test_env::env_lock();
+        let _no_config = no_config_env();
+        let ctx = create_test_context_with_auth_and_config(&[], |_| {});
+        let auth = admin_token(&ctx, Role::Write);
+        let (status, _) = request(&ctx, Method::POST, "/api/ui/restart", Some(&auth), "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            !ctx.state.control.restart_requested(),
+            "a non-admin must not request a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_endpoint_succeeds_for_admin_with_auth_on() {
+        let _lock = crate::test_env::env_lock();
+        let _no_config = no_config_env();
+        let ctx = create_test_context_with_auth_and_config(&[], |_| {});
+        let auth = admin_token(&ctx, Role::Admin);
+        let (status, body) = request(&ctx, Method::POST, "/api/ui/restart", Some(&auth), "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            ctx.state.control.restart_requested(),
+            "the restart flag is set"
+        );
     }
 
     #[tokio::test]

@@ -56,6 +56,14 @@ pub fn layout_dark_filtered(
     enabled_registries: Option<&std::collections::HashSet<crate::registry_type::RegistryType>>,
 ) -> String {
     let t = get_translations(lang);
+    let restart_messages = format!(
+        "{{confirm:{},restarting:{},forbidden:{},failed:{},timeout:{}}}",
+        js_string(t.restart_confirm),
+        js_string(t.restarting),
+        js_string(t.restart_forbidden),
+        js_string(t.restart_failed),
+        js_string(t.restart_timeout),
+    );
     format!(
         r##"<!DOCTYPE html>
 <html lang="{}">
@@ -90,7 +98,82 @@ pub fn layout_dark_filtered(
         </div>
     </div>
 
+    <div id="nora-restart-overlay" class="hidden fixed inset-0 z-50 bg-black/70" role="alertdialog" aria-modal="true" aria-live="assertive">
+        <div class="flex h-full w-full items-center justify-center p-4">
+            <div class="flex items-center gap-3 rounded-lg border border-slate-600 bg-[#1e293b] px-6 py-4 text-slate-200">
+                <svg class="h-5 w-5 animate-spin text-blue-400" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                </svg>
+                <span id="nora-restart-message">{}</span>
+            </div>
+        </div>
+    </div>
+
     <script>
+        var noraRestartInProgress = false;
+        var noraI18n = {};
+        function noraShowRestarting() {{
+            var overlay = document.getElementById('nora-restart-overlay');
+            if (overlay) {{ overlay.classList.remove('hidden'); }}
+            var msg = document.getElementById('nora-restart-message');
+            if (msg) {{ msg.textContent = noraI18n.restarting; }}
+        }}
+        function noraShowRestartTimeout() {{
+            var msg = document.getElementById('nora-restart-message');
+            if (msg) {{ msg.textContent = noraI18n.timeout; }}
+        }}
+        function noraRestartPollHealth() {{
+            var deadline = Date.now() + 60000;
+            var consecutiveSuccesses = 0;
+            function poll() {{
+                if (Date.now() > deadline) {{
+                    noraShowRestartTimeout();
+                    return;
+                }}
+                fetch('/health', {{ cache: 'no-store' }})
+                    .then(function (resp) {{
+                        if (resp.ok) {{ consecutiveSuccesses += 1; }} else {{ consecutiveSuccesses = 0; }}
+                    }})
+                    .catch(function () {{ consecutiveSuccesses = 0; }})
+                    .then(function () {{
+                        if (consecutiveSuccesses >= 2) {{
+                            window.location.reload();
+                            return;
+                        }}
+                        if (Date.now() > deadline) {{
+                            noraShowRestartTimeout();
+                            return;
+                        }}
+                        setTimeout(poll, 1000);
+                    }});
+            }}
+            setTimeout(poll, 1000);
+        }}
+        function noraRestart() {{
+            if (noraRestartInProgress) {{ return; }}
+            if (!window.confirm(noraI18n.confirm)) {{ return; }}
+            noraRestartInProgress = true;
+            fetch('/api/ui/restart', {{ method: 'POST', keepalive: false }})
+                .then(function (resp) {{
+                    if (!resp.ok) {{
+                        noraRestartInProgress = false;
+                        if (resp.status === 401 || resp.status === 403) {{
+                            window.alert(noraI18n.forbidden);
+                        }} else {{
+                            window.alert(noraI18n.failed);
+                        }}
+                        return;
+                    }}
+                    noraShowRestarting();
+                    noraRestartPollHealth();
+                }})
+                .catch(function () {{
+                    noraRestartInProgress = false;
+                    window.alert(noraI18n.failed);
+                }});
+        }}
+
         function toggleSidebar() {{
             const sidebar = document.getElementById('sidebar');
             const overlay = document.getElementById('sidebar-overlay');
@@ -120,8 +203,15 @@ pub fn layout_dark_filtered(
         sidebar_dark_with_registries(active_page, t, auth_enabled, enabled_registries),
         header_dark(lang),
         content,
+        html_escape(t.restarting),
+        restart_messages,
         extra_scripts
     )
+}
+
+/// JSON-encode a string as a JS string literal for the inline layout script.
+fn js_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// Dark theme sidebar with optional registry filter
@@ -458,25 +548,14 @@ pub fn sidebar_dark_with_registries(
     )
 }
 
-/// Dark theme header with language switcher
+/// Dark theme header with language selector and restart button
 fn header_dark(lang: Lang) -> String {
-    let (en_class, ru_class, zh_class) = match lang {
-        Lang::En => (
-            "text-white font-semibold",
-            "text-slate-400 hover:text-slate-200",
-            "text-slate-400 hover:text-slate-200",
-        ),
-        Lang::Ru => (
-            "text-slate-400 hover:text-slate-200",
-            "text-white font-semibold",
-            "text-slate-400 hover:text-slate-200",
-        ),
-        Lang::Zh => (
-            "text-slate-400 hover:text-slate-200",
-            "text-slate-400 hover:text-slate-200",
-            "text-white font-semibold",
-        ),
-    };
+    let t = get_translations(lang);
+    let en_selected = if lang == Lang::En { " selected" } else { "" };
+    let ru_selected = if lang == Lang::Ru { " selected" } else { "" };
+    let zh_selected = if lang == Lang::Zh { " selected" } else { "" };
+    let lang_label = html_escape(t.lang_label);
+    let restart_label = html_escape(t.restart);
 
     format!(
         r##"
@@ -493,13 +572,11 @@ fn header_dark(lang: Lang) -> String {
             </div>
             <div class="flex items-center space-x-2 md:space-x-4">
                 <!-- Language switcher -->
-                <div class="flex items-center border border-slate-600 rounded-lg overflow-hidden text-sm">
-                    <button onclick="setLang('en')" class="px-3 py-1.5 {} transition-colors">EN</button>
-                    <span class="text-slate-600">|</span>
-                    <button onclick="setLang('ru')" class="px-3 py-1.5 {} transition-colors">RU</button>
-                    <span class="text-slate-600">|</span>
-                    <button onclick="setLang('zh')" class="px-3 py-1.5 {} transition-colors">中文</button>
-                </div>
+                <select onchange="setLang(this.value)" aria-label="{}" class="bg-[#1e293b] border border-slate-600 rounded-lg px-3 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                    <option value="en"{}>EN</option>
+                    <option value="ru"{}>RU</option>
+                    <option value="zh"{}>中文</option>
+                </select>
                 <a href="https://github.com/getnora-io/nora" target="_blank" class="p-2 text-slate-400 hover:text-slate-200 hover:bg-slate-700 rounded-lg">
                     <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
                         <path fill-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" clip-rule="evenodd"/>
@@ -510,10 +587,22 @@ fn header_dark(lang: Lang) -> String {
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
                     </svg>
                 </a>
+                <button type="button" onclick="noraRestart()" title="{}" aria-label="{}" class="flex items-center gap-1.5 px-3 py-1.5 text-sm text-slate-200 bg-[#0f172a] border border-slate-600 rounded-lg hover:bg-slate-700 hover:text-white transition-colors">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+                    </svg>
+                    <span>{}</span>
+                </button>
             </div>
         </header>
     "##,
-        en_class, ru_class, zh_class
+        lang_label,
+        en_selected,
+        ru_selected,
+        zh_selected,
+        restart_label,
+        restart_label,
+        restart_label
     )
 }
 
@@ -1161,6 +1250,134 @@ mod tests {
     // pollution.
     fn enabled_set(regs: &[RegistryType]) -> HashSet<RegistryType> {
         regs.iter().copied().collect()
+    }
+
+    #[test]
+    fn header_renders_language_select_and_restart_button() {
+        for (lang, selected_option) in [
+            (Lang::En, r#"<option value="en" selected>EN</option>"#),
+            (Lang::Ru, r#"<option value="ru" selected>RU</option>"#),
+            (Lang::Zh, r#"<option value="zh" selected>中文</option>"#),
+        ] {
+            let html = header_dark(lang);
+            assert!(
+                html.contains("<select"),
+                "{lang:?}: language select present"
+            );
+            assert!(
+                html.contains(r#"onchange="setLang(this.value)""#),
+                "{lang:?}: select calls setLang"
+            );
+            assert!(
+                html.contains(selected_option),
+                "{lang:?}: current language option selected: {html}"
+            );
+            assert_eq!(
+                html.matches(" selected>").count(),
+                1,
+                "{lang:?}: exactly one language option selected"
+            );
+            for option in [
+                r#"<option value="en""#,
+                r#"<option value="ru""#,
+                r#"<option value="zh""#,
+            ] {
+                assert!(html.contains(option), "{lang:?}: missing {option}");
+            }
+            for old in ["setLang('en')", "setLang('ru')", "setLang('zh')"] {
+                assert!(
+                    !html.contains(old),
+                    "{lang:?}: old language button {old} gone"
+                );
+            }
+            assert!(
+                html.contains(r#"onclick="noraRestart()""#),
+                "{lang:?}: restart button calls noraRestart"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_script_contains_restart_confirmation_and_health_polling() {
+        let html = layout_dark("Page", "<p>body</p>", None, "", Lang::En, false);
+        for needle in [
+            "function noraRestart()",
+            "/api/ui/restart",
+            "method: 'POST'",
+            "keepalive: false",
+            "window.confirm(noraI18n.confirm)",
+            "function noraRestartPollHealth()",
+            "fetch('/health'",
+            "cache: 'no-store'",
+            "setTimeout(poll, 1000)",
+            "consecutiveSuccesses >= 2",
+            "window.location.reload()",
+            "60000",
+            "resp.status === 401 || resp.status === 403",
+            "nora-restart-overlay",
+            "nora-restart-message",
+            "function setLang(lang)",
+        ] {
+            assert!(html.contains(needle), "layout script missing {needle}");
+        }
+    }
+
+    #[test]
+    fn header_restart_and_language_texts_exist_in_all_languages() {
+        let cases = [
+            (
+                Lang::En,
+                "Language",
+                "Restart",
+                "Restart NORA? Unsaved settings changes will be lost.",
+                "Restarting…",
+                "Only administrators can restart NORA.",
+                "Failed to request a restart. Please try again.",
+                "Restart timed out, please refresh the page manually.",
+            ),
+            (
+                Lang::Ru,
+                "Язык",
+                "Перезапустить",
+                "Перезапустить NORA? Несохранённые изменения настроек будут потеряны.",
+                "Перезапуск…",
+                "Перезапускать NORA могут только администраторы.",
+                "Не удалось запросить перезапуск. Попробуйте ещё раз.",
+                "Время перезапуска истекло, обновите страницу вручную.",
+            ),
+            (
+                Lang::Zh,
+                "语言",
+                "重启",
+                "确定要重启 NORA 吗？未保存的设置修改会丢失。",
+                "正在重启…",
+                "只有管理员可以重启 NORA。",
+                "重启请求失败，请重试。",
+                "重启超时，请手动刷新",
+            ),
+        ];
+        for (lang, lang_label, restart, confirm, restarting, forbidden, failed, timeout) in cases {
+            let header = header_dark(lang);
+            assert!(
+                header.contains(&format!(r#"aria-label="{lang_label}""#)),
+                "{lang:?}: language label"
+            );
+            assert!(
+                header.contains(&format!(r#"title="{restart}""#)),
+                "{lang:?}: restart title"
+            );
+            assert!(
+                header.contains(&format!("<span>{restart}</span>")),
+                "{lang:?}: restart button text"
+            );
+            let layout = layout_dark("Page", "<p>body</p>", None, "", lang, false);
+            for text in [confirm, restarting, forbidden, failed, timeout] {
+                assert!(
+                    layout.contains(text),
+                    "{lang:?}: layout script missing localized text {text:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ const REINDEX_MIN_INTERVAL_SECS: u64 = 10;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/admin/reindex", post(reindex))
+        .route("/api/v1/admin/restart", post(admin_restart))
         .route("/api/v1/admin/tokens", post(admin_create_token))
         .route(
             "/api/v1/admin/settings",
@@ -175,6 +176,35 @@ async fn reindex(
         Json(ReindexResponse {
             status: "reindexing",
             scope: scope.unwrap_or_else(|| "all".to_string()),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct RestartResponse {
+    status: &'static str,
+}
+
+/// Restart NORA in place, so saved configuration changes take effect.
+///
+/// Admin-only (enforced in middleware). The handler only sets the restart flag and
+/// answers; the serve loop drains in-flight requests — this response included — and
+/// then `run_server` re-execs the binary. Tests that call the router directly never
+/// run that loop, so the process stays alive.
+async fn admin_restart(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> Response {
+    state
+        .audit
+        .log(AuditEntry::new("restart", &user.0, "", "server", ""));
+    tracing::info!(actor = %user.0, "admin restart requested");
+    crate::restart::request_restart(&state);
+    (
+        StatusCode::OK,
+        Json(RestartResponse {
+            status: "restarting",
         }),
     )
         .into_response()
@@ -901,5 +931,68 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
         assert_eq!(json["supported"], serde_json::Value::Bool(false));
+    }
+
+    // ── in-process restart (POST /api/v1/admin/restart) ──────────────────
+
+    const RESTART_URI: &str = "/api/v1/admin/restart";
+
+    async fn post_restart_bearer(ctx: &TestContext, token: &str) -> axum::response::Response {
+        let auth = format!("Bearer {token}");
+        send_with_headers(
+            &ctx.app,
+            Method::POST,
+            RESTART_URI,
+            vec![("Authorization", &auth)],
+            "",
+        )
+        .await
+    }
+
+    /// The restart route sits under the admin gate: non-admin tokens get 403, no
+    /// credential gets 401, and only an admin reaches the handler (which marks the
+    /// process for restart and answers 200).
+    #[tokio::test]
+    async fn restart_endpoint_requires_admin_and_marks_restart() {
+        let ctx = create_test_context_with_auth(&[]);
+        let admin = mint(&ctx, Role::Admin);
+        let write = mint(&ctx, Role::Write);
+        let read = mint(&ctx, Role::Read);
+        assert!(!ctx.state.control.restart_requested());
+
+        assert_eq!(
+            post_restart_bearer(&ctx, &write).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_restart_bearer(&ctx, &read).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&ctx.app, Method::POST, RESTART_URI, "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            !ctx.state.control.restart_requested(),
+            "refused requests do not request a restart"
+        );
+
+        let resp = post_restart_bearer(&ctx, &admin).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+        assert_eq!(json["status"], "restarting");
+        assert!(ctx.state.control.restart_requested());
+    }
+
+    /// Without auth configured the admin route is open (the middleware inserts the
+    /// anonymous identity) and still requests the restart.
+    #[tokio::test]
+    async fn restart_endpoint_allowed_without_auth() {
+        let ctx = crate::test_helpers::create_test_context();
+        assert!(!ctx.state.control.restart_requested());
+        let resp = send(&ctx.app, Method::POST, RESTART_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(ctx.state.control.restart_requested());
     }
 }

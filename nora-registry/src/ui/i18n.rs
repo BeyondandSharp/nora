@@ -284,6 +284,15 @@ pub struct Translations {
     pub no_more_items: &'static str,
     pub one_file: &'static str,
     pub items: &'static str,
+
+    // Header controls (language selector and restart button)
+    pub lang_label: &'static str,
+    pub restart: &'static str,
+    pub restart_confirm: &'static str,
+    pub restarting: &'static str,
+    pub restart_forbidden: &'static str,
+    pub restart_failed: &'static str,
+    pub restart_timeout: &'static str,
 }
 
 pub fn get_translations(lang: Lang) -> &'static Translations {
@@ -533,6 +542,15 @@ pub static TRANSLATIONS_EN: Translations = Translations {
     no_more_items: "No more items on this page",
     one_file: "1 file",
     items: "Files",
+
+    // Header controls
+    lang_label: "Language",
+    restart: "Restart",
+    restart_confirm: "Restart NORA? Unsaved settings changes will be lost.",
+    restarting: "Restarting…",
+    restart_forbidden: "Only administrators can restart NORA.",
+    restart_failed: "Failed to request a restart. Please try again.",
+    restart_timeout: "Restart timed out, please refresh the page manually.",
 };
 
 pub static TRANSLATIONS_RU: Translations = Translations {
@@ -774,6 +792,15 @@ pub static TRANSLATIONS_RU: Translations = Translations {
     no_more_items: "На этой странице больше нет элементов",
     one_file: "1 файл",
     items: "Файлы",
+
+    // Header controls
+    lang_label: "Язык",
+    restart: "Перезапустить",
+    restart_confirm: "Перезапустить NORA? Несохранённые изменения настроек будут потеряны.",
+    restarting: "Перезапуск…",
+    restart_forbidden: "Перезапускать NORA могут только администраторы.",
+    restart_failed: "Не удалось запросить перезапуск. Попробуйте ещё раз.",
+    restart_timeout: "Время перезапуска истекло, обновите страницу вручную.",
 };
 
 pub static TRANSLATIONS_ZH: Translations = Translations {
@@ -1015,6 +1042,15 @@ pub static TRANSLATIONS_ZH: Translations = Translations {
     no_more_items: "此页没有更多项目了",
     one_file: "1 个文件",
     items: "文件",
+
+    // Header controls
+    lang_label: "语言",
+    restart: "重启",
+    restart_confirm: "确定要重启 NORA 吗？未保存的设置修改会丢失。",
+    restarting: "正在重启…",
+    restart_forbidden: "只有管理员可以重启 NORA。",
+    restart_failed: "重启请求失败，请重试。",
+    restart_timeout: "重启超时，请手动刷新",
 };
 
 #[cfg(test)]

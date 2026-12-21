@@ -68,6 +68,7 @@ mod registry;
 mod registry_type;
 mod repo_index;
 mod request_id;
+mod restart;
 mod retention;
 mod secrets;
 mod server_conn;
@@ -564,6 +565,10 @@ pub struct AppState {
     pub(crate) cache_writes: cache_writes::CacheWrites,
     /// Pushes of NuGet packages received at once (`nuget.push_limits.slots`).
     pub(crate) nuget_push_slots: Arc<tokio::sync::Semaphore>,
+    /// In-process restart control: the serve loop selects on its shutdown signal
+    /// beside SIGTERM/SIGINT, and after the graceful shutdown `run_server` re-execs
+    /// this process when a restart was requested.
+    pub(crate) control: Arc<restart::ProcessControl>,
 }
 
 /// Whether a proxied answer is left uncached: the object store left the current request
@@ -1890,6 +1895,59 @@ mod shutdown_drain_tests {
         let body_bytes = response.iter().filter(|b| matches!(b, 0..=2)).count();
         assert!(response.starts_with(b"HTTP/1.1 200"));
         assert!(body_bytes >= 3 * 1024, "the whole body arrived");
+    }
+
+    /// A restart requested by a handler drains like a signal: the handler's own
+    /// response is still delivered before serving ends, so the caller sees the answer
+    /// that asked for the restart.
+    #[tokio::test]
+    async fn restart_request_drains_and_delivers_its_own_response() {
+        use crate::restart::ProcessControl;
+        use axum::extract::State;
+        use axum::routing::post;
+        use std::sync::Arc;
+
+        async fn restart(State(control): State<Arc<ProcessControl>>) -> &'static str {
+            control.request();
+            "restarting"
+        }
+
+        let control = Arc::new(ProcessControl::new());
+        let app = Router::new()
+            .route("/restart", post(restart))
+            .with_state(Arc::clone(&control));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown_control = Arc::clone(&control);
+        let server = tokio::spawn(serve_with_drain(
+            listener,
+            app,
+            async move { shutdown_control.wait_for_shutdown().await },
+            Duration::from_secs(5),
+            super::ConnLimits {
+                header_read_timeout: Duration::from_secs(30),
+                keep_alive_timeout: Duration::from_secs(120),
+                max_connections: 64,
+            },
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"POST /restart HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+        assert!(response.ends_with("restarting"), "response: {response}");
+        let end = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serving ends on the restart request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(end, ServeEnd::Drained);
     }
 }
 
@@ -3935,6 +3993,7 @@ async fn run_server(
         maintenance,
         cache_writes: cache_writes::CacheWrites::default(),
         nuget_push_slots: Arc::new(tokio::sync::Semaphore::new(nuget_push_slots)),
+        control: Arc::new(restart::ProcessControl::new()),
     };
 
     // Initialize circuit breaker gauge to 0 (Closed) for every breaker key (#441)
@@ -4220,7 +4279,19 @@ async fn run_server(
         "Connection limits"
     );
     process_limits::log_outcome(&open_files, state.config.server.max_connections);
-    match serve_with_drain(listener, app, shutdown_signal(), drain, limits)
+    // SIGTERM/SIGINT, or an in-process restart requested through the admin API. Both
+    // take the same graceful path; the restart is applied after the shutdown finishes.
+    let control = Arc::clone(&state.control);
+    let shutdown = async move {
+        // CANCEL-SAFETY: `shutdown_signal` drops its signal listeners without losing a
+        // signal the process is about to act on; `wait_for_shutdown` registers afresh on
+        // every poll and drops cleanly.
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = control.wait_for_shutdown() => {}
+        }
+    };
+    match serve_with_drain(listener, app, shutdown, drain, limits)
         .await
         .expect("Server error")
     {
@@ -4255,6 +4326,14 @@ async fn run_server(
         uptime_seconds = state.start_time.elapsed().as_secs(),
         "Nora shutdown complete"
     );
+
+    if state.control.restart_requested() {
+        info!("Restarting Nora");
+        if let Err(e) = restart::restart_self() {
+            error!(error = %e, "Failed to restart Nora; exiting with an error");
+            return Err(Exit(1));
+        }
+    }
     Ok(())
 }
 

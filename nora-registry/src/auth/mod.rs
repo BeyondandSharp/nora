@@ -3861,6 +3861,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             maintenance: ctx.state.maintenance.clone(),
             cache_writes: ctx.state.cache_writes.clone(),
             nuget_push_slots: ctx.state.nuget_push_slots.clone(),
+            control: Arc::new(crate::restart::ProcessControl::new()),
         };
 
         // Rebuild router with new state
