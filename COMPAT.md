@@ -110,11 +110,15 @@ with (`NORA_CONFIG_PATH`, else `config.toml` of the working directory), so the f
 the one source of truth.
 
 **`/ui/settings`** (admin role; open with a warning while `auth.enabled` is false) edits
-`registries.enable`, `server.public_url`, `storage.path`, `auth.enabled`,
+`registries.enable`, `server.public_url`, the whole `storage` section (`mode`, `path`,
+`bucket`, `s3_url`, `s3_region`, `s3_virtual_hosted`, `s3_access_key`, `s3_secret_key`,
+`gcs_service_account_path`, `gcs_base_url`, `answer_timeout_secs`), `auth.enabled`,
 `auth.anonymous_read`, `auth.docker_anon_pull`, `curation.mode`, `curation.min_release_age`,
 `curation.quarantine`, the `retention` and `gc` settings (retention rules as JSON), the
 `rate_limit` thresholds and the `circuit_breaker` thresholds. `server.host`, `server.port`,
-`storage.mode`, `auth.htpasswd_file` and `auth.oidc.enabled` are shown read-only.
+`auth.htpasswd_file` and `auth.oidc.enabled` are shown read-only. The S3 access and secret
+keys are write-only: the page never shows them again, and leaving the field empty keeps the
+stored value.
 
 **Upstream sources** are edited where the formats live: every format page carries an
 **Add upstream source** button (all formats but raw) that opens a panel with the format's

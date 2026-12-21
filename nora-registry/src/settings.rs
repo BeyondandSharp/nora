@@ -308,6 +308,11 @@ impl FieldSpec {
         self.read_only = true;
         self
     }
+
+    const fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
 }
 
 const ALL_FIELD_SPECS: &[FieldSpec] = &[
@@ -322,11 +327,34 @@ const ALL_FIELD_SPECS: &[FieldSpec] = &[
     FieldSpec::new("server.port", "server", FieldKind::Number)
         .env(&["NORA_PORT"])
         .read_only(),
-    FieldSpec::new("storage.path", "storage", FieldKind::Text).env(&["NORA_STORAGE_PATH"]),
     FieldSpec::new("storage.mode", "storage", FieldKind::Select)
         .options(STORAGE_MODE_OPTIONS)
-        .env(&["NORA_STORAGE_MODE"])
-        .read_only(),
+        .env(&["NORA_STORAGE_MODE"]),
+    FieldSpec::new("storage.path", "storage", FieldKind::Text).env(&["NORA_STORAGE_PATH"]),
+    FieldSpec::new("storage.bucket", "storage", FieldKind::Text).env(&["NORA_STORAGE_BUCKET"]),
+    FieldSpec::new("storage.s3_url", "storage", FieldKind::Text).env(&["NORA_STORAGE_S3_URL"]),
+    FieldSpec::new("storage.s3_region", "storage", FieldKind::Text)
+        .env(&["NORA_STORAGE_S3_REGION"]),
+    FieldSpec::new("storage.s3_virtual_hosted", "storage", FieldKind::Bool)
+        .env(&["NORA_STORAGE_S3_VIRTUAL_HOSTED"]),
+    FieldSpec::new("storage.s3_access_key", "storage", FieldKind::Text)
+        .env(&["NORA_STORAGE_S3_ACCESS_KEY"])
+        .secret(),
+    FieldSpec::new("storage.s3_secret_key", "storage", FieldKind::Text)
+        .env(&["NORA_STORAGE_S3_SECRET_KEY"])
+        .secret(),
+    FieldSpec::new(
+        "storage.gcs_service_account_path",
+        "storage",
+        FieldKind::Text,
+    )
+    .nullable()
+    .env(&["NORA_STORAGE_GCS_SERVICE_ACCOUNT_PATH"]),
+    FieldSpec::new("storage.gcs_base_url", "storage", FieldKind::Text)
+        .nullable()
+        .env(&["NORA_STORAGE_GCS_BASE_URL"]),
+    FieldSpec::new("storage.answer_timeout_secs", "storage", FieldKind::Number)
+        .env(&["NORA_STORAGE_ANSWER_TIMEOUT_SECS"]),
     FieldSpec::new("auth.enabled", "auth", FieldKind::Bool).env(&["NORA_AUTH_ENABLED"]),
     FieldSpec::new("auth.anonymous_read", "auth", FieldKind::Bool)
         .env(&["NORA_AUTH_ANONYMOUS_READ"]),
@@ -573,6 +601,15 @@ fn field_value(cfg: &Config, enabled: &HashSet<RegistryType>, key: &str) -> Valu
             }
             .to_string(),
         ),
+        "storage.bucket" => Value::String(cfg.storage.bucket.clone()),
+        "storage.s3_url" => Value::String(cfg.storage.s3_url.clone()),
+        "storage.s3_region" => Value::String(cfg.storage.s3_region.clone()),
+        "storage.s3_virtual_hosted" => Value::Bool(cfg.storage.s3_virtual_hosted),
+        // Credentials are write-only: never echo the configured value back to the UI.
+        "storage.s3_access_key" | "storage.s3_secret_key" => Value::Null,
+        "storage.gcs_service_account_path" => option_text(&cfg.storage.gcs_service_account_path),
+        "storage.gcs_base_url" => option_text(&cfg.storage.gcs_base_url),
+        "storage.answer_timeout_secs" => Value::from(cfg.storage.answer_timeout_secs),
         "auth.enabled" => Value::Bool(cfg.auth.enabled),
         "auth.anonymous_read" => Value::Bool(cfg.auth.anonymous_read),
         "auth.docker_anon_pull" => Value::Bool(cfg.auth.docker_anon_pull),
@@ -939,9 +976,9 @@ fn parse_patch_value(spec: &FieldSpec, raw: &Value) -> Result<ParsedValue, Strin
         FieldKind::Bool => parse_bool_value(raw).map(ParsedValue::Bool),
         FieldKind::Number => parse_number_value(spec, raw).map(ParsedValue::Number),
         FieldKind::Text => match raw {
-            Value::Null if spec.nullable => Ok(ParsedValue::Text(None)),
+            Value::Null if spec.nullable || spec.secret => Ok(ParsedValue::Text(None)),
             Value::String(text) => {
-                if spec.nullable && text.is_empty() {
+                if (spec.nullable || spec.secret) && text.is_empty() {
                     Ok(ParsedValue::Text(None))
                 } else {
                     Ok(ParsedValue::Text(Some(text.clone())))
@@ -1025,7 +1062,27 @@ fn normalize_json_for_compare(value: &Value) -> Value {
     }
 }
 
+/// The configured credential of a secret field, or `None` when it is unset.
+fn secret_field_value<'a>(cfg: &'a Config, key: &str) -> Option<&'a str> {
+    match key {
+        "storage.s3_access_key" => crate::secrets::expose_opt(&cfg.storage.s3_access_key),
+        "storage.s3_secret_key" => crate::secrets::expose_opt(&cfg.storage.s3_secret_key),
+        _ => None,
+    }
+}
+
 fn value_changed(state: &AppState, spec: &FieldSpec, value: &ParsedValue) -> bool {
+    if spec.secret {
+        // An empty or null submission keeps the stored credential and never counts as a
+        // change; a non-empty value replaces it (or is no change when already equal).
+        return match value {
+            ParsedValue::Text(None) => false,
+            ParsedValue::Text(Some(text)) => {
+                secret_field_value(&state.config, spec.key) != Some(text.as_str())
+            }
+            _ => true,
+        };
+    }
     let current = field_value(&state.config, &state.enabled_registries, spec.key);
     match value {
         ParsedValue::Bool(new_value) => current.as_bool() != Some(*new_value),
@@ -1288,14 +1345,25 @@ fn write_setting(
             }
             set_scalar(doc, key, TomlValue::Array(array))
         }
-        "server.public_url" | "curation.min_release_age" => {
+        "server.public_url"
+        | "curation.min_release_age"
+        | "storage.gcs_service_account_path"
+        | "storage.gcs_base_url" => {
             let text = expect_text(value)?;
             match text {
                 Some(inner) => set_scalar(doc, key, TomlValue::from(inner.clone())),
                 None => remove_key(doc, key),
             }
         }
-        "storage.path" => {
+        "storage.s3_access_key" | "storage.s3_secret_key" => {
+            let text = expect_text(value)?;
+            match text {
+                Some(inner) => set_scalar(doc, key, TomlValue::from(inner.clone())),
+                // Empty/null leaves the stored credential untouched.
+                None => Ok(()),
+            }
+        }
+        "storage.path" | "storage.bucket" | "storage.s3_url" | "storage.s3_region" => {
             let text = expect_text(value)?;
             let Some(inner) = text else {
                 return Err(SettingsError::Invalid(vec![format!(
@@ -1307,6 +1375,7 @@ fn write_setting(
         "auth.enabled"
         | "auth.anonymous_read"
         | "auth.docker_anon_pull"
+        | "storage.s3_virtual_hosted"
         | "retention.enabled"
         | "retention.dry_run"
         | "gc.enabled"
@@ -1317,6 +1386,7 @@ fn write_setting(
             set_scalar(doc, key, TomlValue::from(inner))
         }
         "retention.interval"
+        | "storage.answer_timeout_secs"
         | "gc.interval"
         | "gc.grace_secs"
         | "gc.proxy_cache_max_bytes"
@@ -1333,7 +1403,7 @@ fn write_setting(
                 .map_err(|_| SettingsError::Invalid(vec![format!("{key} is too large")]))?;
             set_scalar(doc, key, TomlValue::from(number))
         }
-        "curation.mode" | "curation.quarantine" => {
+        "storage.mode" | "curation.mode" | "curation.quarantine" => {
             let inner = expect_select(value)?;
             set_scalar(doc, key, TomlValue::from(inner.to_string()))
         }
@@ -3228,7 +3298,19 @@ mod tests {
         match key {
             "registries.enable" => serde_json::json!(["docker", "npm"]),
             "server.public_url" => Value::String("https://registry.example.com".to_string()),
+            "storage.mode" => Value::String("s3".to_string()),
             "storage.path" => Value::String("/var/lib/nora/storage".to_string()),
+            "storage.bucket" => Value::String("artifacts-bucket".to_string()),
+            "storage.s3_url" => Value::String("http://s3.example.com:9000".to_string()),
+            "storage.s3_region" => Value::String("eu-west-1".to_string()),
+            "storage.s3_virtual_hosted" => Value::Bool(true),
+            "storage.s3_access_key" => Value::String("test-access-key".to_string()),
+            "storage.s3_secret_key" => Value::String("test-secret-key".to_string()),
+            "storage.gcs_service_account_path" => {
+                Value::String("/etc/nora/gcs-sa.json".to_string())
+            }
+            "storage.gcs_base_url" => Value::String("http://127.0.0.1:4443".to_string()),
+            "storage.answer_timeout_secs" => Value::from(25u64),
             "auth.enabled" | "auth.anonymous_read" | "auth.docker_anon_pull" => Value::Bool(true),
             "curation.mode" => Value::String("audit".to_string()),
             "curation.min_release_age" => Value::String("7d".to_string()),
@@ -3323,7 +3405,7 @@ mod tests {
             Apply::Restart
         );
         assert_eq!(find_field(&view, "retention.rules").kind, FieldKind::Json);
-        assert!(find_field(&view, "storage.mode").read_only);
+        assert!(!find_field(&view, "storage.mode").read_only);
 
         let _override = EnvGuard::set("NORA_HOST", "0.0.0.0");
         let view = settings_view(&ctx.state);
@@ -3438,7 +3520,10 @@ mod tests {
                 assert!(applied.restart_required, "{}", spec.key);
                 assert!(!applied.curation_reloaded, "{}", spec.key);
             }
-            expected.push((spec.key, value));
+            // Secret fields never echo their value back through field_value, so compare
+            // the write-only view (null) rather than the submitted credential.
+            let expected_value = if spec.secret { Value::Null } else { value };
+            expected.push((spec.key, expected_value));
         }
         let saved = saved_config(&path);
         let enabled = saved.enabled_registries();
@@ -4196,5 +4281,416 @@ mod tests {
         let saved = saved_config(&path);
         let urls: Vec<&str> = saved.npm.proxies.iter().map(|entry| entry.url()).collect();
         assert_eq!(urls, vec!["https://b.example/npm", "https://a.example/npm"]);
+    }
+
+    #[tokio::test]
+    async fn storage_fields_are_exposed_and_editable() {
+        let _lock = crate::test_env::env_lock();
+        let (_dir, path) = config_dir("[storage]\nmode = \"local\"\npath = \"/data/storage\"\n");
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = create_test_context();
+        let view = settings_view(&ctx.state);
+        let storage = view
+            .sections
+            .iter()
+            .find(|section| section.id == "storage")
+            .expect("storage section");
+        let keys: Vec<&str> = storage
+            .fields
+            .iter()
+            .map(|field| field.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "storage.mode",
+                "storage.path",
+                "storage.bucket",
+                "storage.s3_url",
+                "storage.s3_region",
+                "storage.s3_virtual_hosted",
+                "storage.s3_access_key",
+                "storage.s3_secret_key",
+                "storage.gcs_service_account_path",
+                "storage.gcs_base_url",
+                "storage.answer_timeout_secs",
+            ]
+        );
+        for key in [
+            "storage.mode",
+            "storage.path",
+            "storage.bucket",
+            "storage.s3_url",
+            "storage.s3_region",
+            "storage.s3_virtual_hosted",
+            "storage.s3_access_key",
+            "storage.s3_secret_key",
+            "storage.gcs_service_account_path",
+            "storage.gcs_base_url",
+            "storage.answer_timeout_secs",
+        ] {
+            let field = find_field(&view, key);
+            assert!(!field.read_only, "{key} must be editable");
+            assert_eq!(field.apply, Apply::Restart, "{key}");
+        }
+        let mode = find_field(&view, "storage.mode");
+        assert_eq!(mode.kind, FieldKind::Select);
+        assert_eq!(mode.env, vec!["NORA_STORAGE_MODE"]);
+        let option_values: Vec<&str> = mode
+            .options
+            .iter()
+            .map(|option| option.value.as_str())
+            .collect();
+        assert_eq!(option_values, vec!["local", "s3", "gcs"]);
+        assert_eq!(
+            find_field(&view, "storage.bucket").env,
+            vec!["NORA_STORAGE_BUCKET"]
+        );
+        assert_eq!(
+            find_field(&view, "storage.s3_url").env,
+            vec!["NORA_STORAGE_S3_URL"]
+        );
+        assert_eq!(
+            find_field(&view, "storage.s3_region").env,
+            vec!["NORA_STORAGE_S3_REGION"]
+        );
+        assert_eq!(
+            find_field(&view, "storage.s3_virtual_hosted").env,
+            vec!["NORA_STORAGE_S3_VIRTUAL_HOSTED"]
+        );
+        assert_eq!(
+            find_field(&view, "storage.answer_timeout_secs").env,
+            vec!["NORA_STORAGE_ANSWER_TIMEOUT_SECS"]
+        );
+        assert_eq!(
+            find_field(&view, "storage.s3_virtual_hosted").kind,
+            FieldKind::Bool
+        );
+        assert_eq!(
+            find_field(&view, "storage.answer_timeout_secs").kind,
+            FieldKind::Number
+        );
+        for (key, env) in [
+            ("storage.s3_access_key", "NORA_STORAGE_S3_ACCESS_KEY"),
+            ("storage.s3_secret_key", "NORA_STORAGE_S3_SECRET_KEY"),
+        ] {
+            let field = find_field(&view, key);
+            assert_eq!(field.kind, FieldKind::Text, "{key}");
+            assert!(field.secret, "{key}");
+            assert!(field.value.is_null(), "{key} value must not be exposed");
+            assert_eq!(field.env, vec![env]);
+        }
+        for (key, env) in [
+            (
+                "storage.gcs_service_account_path",
+                "NORA_STORAGE_GCS_SERVICE_ACCOUNT_PATH",
+            ),
+            ("storage.gcs_base_url", "NORA_STORAGE_GCS_BASE_URL"),
+        ] {
+            let field = find_field(&view, key);
+            assert_eq!(field.kind, FieldKind::Text, "{key}");
+            assert!(!field.secret, "{key}");
+            assert_eq!(field.env, vec![env]);
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_fields_write_round_trip_and_clear_nullable_keys() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "# storage comment",
+            "[storage]",
+            "# mode comment",
+            "mode = \"local\"",
+            "path = \"/data/storage\"",
+            "# trailing storage comment",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let _view = settings_view(&ctx.state);
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[
+                ("storage.mode", Value::String("s3".to_string())),
+                ("storage.bucket", Value::String("artifacts".to_string())),
+                (
+                    "storage.s3_url",
+                    Value::String("http://s3.example.com:9000".to_string()),
+                ),
+                ("storage.s3_region", Value::String("eu-west-1".to_string())),
+                ("storage.s3_virtual_hosted", Value::Bool(true)),
+                (
+                    "storage.gcs_service_account_path",
+                    Value::String("/etc/nora/sa.json".to_string()),
+                ),
+                (
+                    "storage.gcs_base_url",
+                    Value::String("http://127.0.0.1:4443".to_string()),
+                ),
+                ("storage.answer_timeout_secs", Value::from(30u64)),
+            ]),
+        )
+        .await
+        .expect("write storage settings");
+        assert!(applied.restart_required);
+        let written = fs::read_to_string(&path).expect("read back");
+        for marker in [
+            "# storage comment",
+            "# mode comment",
+            "# trailing storage comment",
+        ] {
+            assert!(written.contains(marker), "missing {marker}: {written}");
+        }
+        for expected in [
+            "mode = \"s3\"",
+            "bucket = \"artifacts\"",
+            "s3_url = \"http://s3.example.com:9000\"",
+            "s3_region = \"eu-west-1\"",
+            "s3_virtual_hosted = true",
+            "gcs_service_account_path = \"/etc/nora/sa.json\"",
+            "gcs_base_url = \"http://127.0.0.1:4443\"",
+            "answer_timeout_secs = 30",
+        ] {
+            assert!(written.contains(expected), "missing {expected}: {written}");
+        }
+        let saved = saved_config(&path);
+        assert_eq!(saved.storage.mode, crate::config::StorageMode::S3);
+        assert_eq!(saved.storage.bucket, "artifacts");
+        assert_eq!(saved.storage.s3_url, "http://s3.example.com:9000");
+        assert_eq!(saved.storage.s3_region, "eu-west-1");
+        assert!(saved.storage.s3_virtual_hosted);
+        assert_eq!(
+            saved.storage.gcs_service_account_path.as_deref(),
+            Some("/etc/nora/sa.json")
+        );
+        assert_eq!(
+            saved.storage.gcs_base_url.as_deref(),
+            Some("http://127.0.0.1:4443")
+        );
+        assert_eq!(saved.storage.answer_timeout_secs, 30);
+
+        // Reload so the running configuration carries the nullable values, then clear them
+        // with empty strings: each key is removed from the file.
+        let ctx = context_for_file(&path);
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[
+                (
+                    "storage.gcs_service_account_path",
+                    Value::String(String::new()),
+                ),
+                ("storage.gcs_base_url", Value::String(String::new())),
+            ]),
+        )
+        .await
+        .expect("clear nullable storage keys");
+        assert!(applied.restart_required);
+        let written = fs::read_to_string(&path).expect("read back");
+        assert!(!written.contains("gcs_service_account_path"), "{written}");
+        assert!(!written.contains("gcs_base_url"), "{written}");
+        assert!(written.contains("# trailing storage comment"), "{written}");
+        let saved = saved_config(&path);
+        assert_eq!(saved.storage.gcs_service_account_path, None);
+        assert_eq!(saved.storage.gcs_base_url, None);
+    }
+
+    #[tokio::test]
+    async fn storage_secret_fields_are_write_only_and_blank_is_a_noop() {
+        let _lock = crate::test_env::env_lock();
+        let (_dir, path) = config_dir("[storage]\nmode = \"s3\"\nbucket = \"artifacts\"\n");
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let view = settings_view(&ctx.state);
+        for key in ["storage.s3_access_key", "storage.s3_secret_key"] {
+            let field = find_field(&view, key);
+            assert!(field.secret, "{key}");
+            assert!(field.value.is_null(), "{key}");
+            assert!(!field.read_only, "{key}");
+            assert_eq!(field.kind, FieldKind::Text, "{key}");
+        }
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[
+                (
+                    "storage.s3_access_key",
+                    Value::String("access-key-123".to_string()),
+                ),
+                (
+                    "storage.s3_secret_key",
+                    Value::String("secret-key-456".to_string()),
+                ),
+            ]),
+        )
+        .await
+        .expect("write secrets");
+        assert!(applied.restart_required);
+        let written = fs::read_to_string(&path).expect("read back");
+        assert!(
+            written.contains("s3_access_key = \"access-key-123\""),
+            "{written}"
+        );
+        assert!(
+            written.contains("s3_secret_key = \"secret-key-456\""),
+            "{written}"
+        );
+
+        // Reload so the running configuration carries the credentials, then check that the
+        // view, its serialization and field_value never expose them.
+        let ctx = context_for_file(&path);
+        let saved = saved_config(&path);
+        assert_eq!(
+            crate::secrets::expose_opt(&saved.storage.s3_access_key),
+            Some("access-key-123")
+        );
+        assert_eq!(
+            crate::secrets::expose_opt(&saved.storage.s3_secret_key),
+            Some("secret-key-456")
+        );
+        let view = settings_view(&ctx.state);
+        let serialized = serde_json::to_string(&view).expect("serialize view");
+        for secret in ["access-key-123", "secret-key-456"] {
+            assert!(
+                !serialized.contains(secret),
+                "{secret} leaked: {serialized}"
+            );
+        }
+        for key in ["storage.s3_access_key", "storage.s3_secret_key"] {
+            assert!(find_field(&view, key).value.is_null(), "{key}");
+            assert!(
+                field_value(&saved, &saved.enabled_registries(), key).is_null(),
+                "{key}"
+            );
+        }
+
+        // Empty strings and null keep the file untouched and never report a change.
+        let before = fs::read_to_string(&path).expect("read");
+        for value in [Value::String(String::new()), Value::Null] {
+            let applied = apply_settings(
+                &ctx.state,
+                &patch(&[
+                    ("storage.s3_access_key", value.clone()),
+                    ("storage.s3_secret_key", value),
+                ]),
+            )
+            .await
+            .expect("blank secret");
+            assert!(!applied.restart_required);
+            assert_eq!(applied.message, "No changes.");
+            assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        }
+        // Re-submitting the stored credential is also a no-op.
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[(
+                "storage.s3_access_key",
+                Value::String("access-key-123".to_string()),
+            )]),
+        )
+        .await
+        .expect("unchanged secret");
+        assert!(!applied.restart_required);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+    }
+
+    #[tokio::test]
+    async fn storage_s3_mode_requires_a_bucket() {
+        let _lock = crate::test_env::env_lock();
+        let (_dir, path) = config_dir("[storage]\nmode = \"local\"\npath = \"/data/storage\"\n");
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let before = fs::read_to_string(&path).expect("read");
+        let err = apply_settings(
+            &ctx.state,
+            &patch(&[
+                ("storage.mode", Value::String("s3".to_string())),
+                ("storage.bucket", Value::String(String::new())),
+            ]),
+        )
+        .await
+        .expect_err("s3 mode without bucket");
+        assert_eq!(err.status(), 422);
+        assert!(
+            err.errors()
+                .iter()
+                .any(|error| error.contains("storage.bucket")),
+            "{:?}",
+            err.errors()
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+
+        let applied = apply_settings(
+            &ctx.state,
+            &patch(&[
+                ("storage.mode", Value::String("s3".to_string())),
+                ("storage.bucket", Value::String("artifacts".to_string())),
+            ]),
+        )
+        .await
+        .expect("s3 mode with bucket");
+        assert!(applied.restart_required);
+        let saved = saved_config(&path);
+        assert_eq!(saved.storage.mode, crate::config::StorageMode::S3);
+        assert_eq!(saved.storage.bucket, "artifacts");
+    }
+
+    #[tokio::test]
+    async fn storage_env_overrides_are_read_only_and_reject_writes() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "[storage]",
+            "mode = \"local\"",
+            "path = \"/data/storage\"",
+            "s3_url = \"http://127.0.0.1:9000\"",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let before = fs::read_to_string(&path).expect("read");
+
+        let _mode_env = EnvGuard::set("NORA_STORAGE_MODE", "s3");
+        let view = settings_view(&ctx.state);
+        assert!(find_field(&view, "storage.mode").overridden);
+        let err = apply_settings(
+            &ctx.state,
+            &patch(&[("storage.mode", Value::String("s3".to_string()))]),
+        )
+        .await
+        .expect_err("storage.mode env override");
+        assert!(
+            matches!(
+                err,
+                SettingsError::EnvOverridden { ref key, ref env }
+                    if key == "storage.mode" && env == "NORA_STORAGE_MODE"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.status(), 409);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+
+        let _url_env = EnvGuard::set("NORA_STORAGE_S3_URL", "http://env-s3.example:9000");
+        let view = settings_view(&ctx.state);
+        assert!(find_field(&view, "storage.s3_url").overridden);
+        let err = apply_settings(
+            &ctx.state,
+            &patch(&[(
+                "storage.s3_url",
+                Value::String("http://file-s3.example:9000".to_string()),
+            )]),
+        )
+        .await
+        .expect_err("storage.s3_url env override");
+        assert!(
+            matches!(
+                err,
+                SettingsError::EnvOverridden { ref key, ref env }
+                    if key == "storage.s3_url" && env == "NORA_STORAGE_S3_URL"
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.status(), 409);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
     }
 }

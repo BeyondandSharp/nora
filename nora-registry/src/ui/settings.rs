@@ -792,6 +792,15 @@ fn field_label(key: &str, t: &Translations) -> String {
         "server.port" => t.settings_label_port,
         "storage.path" => t.settings_label_storage_path,
         "storage.mode" => t.settings_label_storage_mode,
+        "storage.bucket" => t.settings_label_storage_bucket,
+        "storage.s3_url" => t.settings_label_storage_s3_url,
+        "storage.s3_region" => t.settings_label_storage_s3_region,
+        "storage.s3_virtual_hosted" => t.settings_label_storage_s3_virtual_hosted,
+        "storage.s3_access_key" => t.settings_label_storage_s3_access_key,
+        "storage.s3_secret_key" => t.settings_label_storage_s3_secret_key,
+        "storage.gcs_service_account_path" => t.settings_label_storage_gcs_service_account_path,
+        "storage.gcs_base_url" => t.settings_label_storage_gcs_base_url,
+        "storage.answer_timeout_secs" => t.settings_label_storage_answer_timeout_secs,
         "auth.enabled" => t.settings_label_auth_enabled,
         "auth.anonymous_read" => t.settings_label_auth_anonymous_read,
         "auth.docker_anon_pull" => t.settings_label_auth_docker_anon_pull,
@@ -1008,7 +1017,7 @@ fn render_field_input(field: &Field, t: &Translations, attrs: &str) -> String {
                 };
                 let _ = write!(
                     inner,
-                    r##"<label class="flex items-center gap-2 text-sm text-slate-300"><input type="checkbox" name="{name}" value="{}"{checked}{attrs} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{}</span></label>"##,
+                    r##"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300"><input type="checkbox" name="{name}" value="{}"{checked}{attrs} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{}</span></label>"##,
                     html_escape(&opt.value),
                     html_escape(&option_label(
                         &opt.value,
@@ -1020,7 +1029,7 @@ fn render_field_input(field: &Field, t: &Translations, attrs: &str) -> String {
                     ))
                 );
             }
-            format!(r##"<div class="flex flex-wrap gap-3">{inner}</div>"##)
+            format!(r##"<div class="flex flex-wrap gap-x-4 gap-y-2">{inner}</div>"##)
         }
         FieldKind::Json => {
             let pretty =
@@ -1061,11 +1070,28 @@ fn render_field(field: &Field, lang: Lang, show_markers: bool) -> String {
         String::new()
     };
     let key = html_escape(&field.key);
+    if field.kind == FieldKind::Bool {
+        // The checkbox comes before its label on the same line; the hidden
+        // "false" input rendered by `render_field_input` stays before the
+        // checkbox so form submission semantics do not change.
+        return format!(
+            r##"<div class="settings-field min-w-0" data-field-key="{key}">
+            <div class="flex flex-wrap items-center gap-2">
+                {input}
+                <label for="field-{key}" class="text-sm font-medium text-slate-300">{}</label>
+                <code class="text-xs text-slate-500 break-all">{key}</code>
+                {markers}
+            </div>
+            {warning}
+        </div>"##,
+            html_escape(&label)
+        );
+    }
     format!(
-        r##"<div class="settings-field" data-field-key="{key}">
+        r##"<div class="settings-field min-w-0" data-field-key="{key}">
             <div class="flex flex-wrap items-center gap-2 mb-1">
                 <label for="field-{key}" class="text-sm font-medium text-slate-300">{}</label>
-                <code class="text-xs text-slate-500">{key}</code>
+                <code class="text-xs text-slate-500 break-all">{key}</code>
                 {markers}
             </div>
             {input}
@@ -1635,6 +1661,8 @@ fn render_upstream_panel(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::await_holding_lock)]
 mod tests {
+    use super::*;
+    use crate::settings::{FieldOption, Section};
     use crate::test_helpers::{
         body_bytes, create_test_context_with_auth_and_config, create_test_context_with_config,
         send, send_with_headers, TestContext,
@@ -2186,6 +2214,337 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{lang}");
             assert!(panel.contains(panel_title), "{lang}: panel title");
             assert!(panel.contains(restart), "{lang}: panel restart marker");
+        }
+    }
+
+    fn make_field(key: &str, kind: FieldKind, value: Value, options: Vec<FieldOption>) -> Field {
+        Field {
+            key: key.to_string(),
+            kind,
+            value,
+            options,
+            env: Vec::new(),
+            overridden: false,
+            pending_restart: false,
+            apply: Apply::Restart,
+            read_only: false,
+            secret: false,
+        }
+    }
+
+    #[test]
+    fn bool_field_renders_checkbox_before_label_on_same_line() {
+        let field = make_field(
+            "auth.enabled",
+            FieldKind::Bool,
+            Value::Bool(false),
+            Vec::new(),
+        );
+        let html = render_field(&field, Lang::En, true);
+        let hidden = html
+            .find(r#"<input type="hidden" name="auth.enabled" value="false">"#)
+            .expect("hidden false input");
+        let checkbox = html
+            .find(r#"<input type="checkbox" id="field-auth.enabled" name="auth.enabled""#)
+            .expect("checkbox input");
+        let label = html
+            .find(r#"<label for="field-auth.enabled" class="text-sm font-medium text-slate-300">Authentication enabled</label>"#)
+            .expect("label");
+        assert!(
+            hidden < checkbox,
+            "hidden false input must precede the checkbox: {html}"
+        );
+        assert!(
+            checkbox < label,
+            "checkbox must precede the label text: {html}"
+        );
+        let row_start = html
+            .find(r#"<div class="flex flex-wrap items-center gap-2">"#)
+            .expect("inline flex row");
+        let row_end = row_start + html[row_start..].find("</div>").expect("row closing tag");
+        assert!(
+            hidden > row_start && hidden < row_end,
+            "hidden false input belongs to the inline row: {html}"
+        );
+        assert!(
+            checkbox > row_start && checkbox < row_end,
+            "checkbox belongs to the inline row: {html}"
+        );
+        assert!(
+            label > row_start && label < row_end,
+            "label shares the checkbox row: {html}"
+        );
+        let warning = html.find("lock you out").expect("lockout warning");
+        assert!(
+            warning > row_end,
+            "auth.enabled warning stays on the next line: {html}"
+        );
+
+        // Read-only booleans drop the hidden false input and keep the checkbox
+        // disabled, still before the label.
+        let mut read_only = make_field(
+            "auth.enabled",
+            FieldKind::Bool,
+            Value::Bool(true),
+            Vec::new(),
+        );
+        read_only.read_only = true;
+        let html = render_field(&read_only, Lang::En, true);
+        assert!(
+            !html.contains(r#"type="hidden""#),
+            "read-only field has no hidden input: {html}"
+        );
+        let checkbox = html.find(r#"<input type="checkbox""#).expect("checkbox");
+        let disabled = html.find(" disabled").expect("disabled attribute");
+        let label = html
+            .find(r#"<label for="field-auth.enabled""#)
+            .expect("label");
+        assert!(
+            checkbox < disabled && disabled < label,
+            "checkbox stays disabled before label: {html}"
+        );
+    }
+
+    #[test]
+    fn multiselect_formats_wrap_without_overflow() {
+        let mut options = vec![FieldOption {
+            value: "all".to_string(),
+            label: "All formats".to_string(),
+        }];
+        for rt in RegistryType::all() {
+            options.push(FieldOption {
+                value: rt.as_str().to_string(),
+                label: rt.display_name().to_string(),
+            });
+        }
+        assert_eq!(options.len(), 19, "all formats plus the all option");
+        let field = make_field(
+            "registries.enable",
+            FieldKind::MultiSelect,
+            Value::Array(vec![Value::String("docker".to_string())]),
+            options,
+        );
+        let html = render_field(&field, Lang::En, true);
+        assert!(
+            html.contains(r#"<div class="flex flex-wrap gap-x-4 gap-y-2">"#),
+            "options container must wrap: {html}"
+        );
+        assert_eq!(
+            html.matches(
+                r#"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300">"#
+            )
+            .count(),
+            19,
+            "every option label stays on one line inside the wrapping row: {html}"
+        );
+        assert_eq!(html.matches(r#"type="checkbox""#).count(), 19);
+        assert!(
+            html.contains(r#"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300"><input type="checkbox" name="registries.enable" value="all""#),
+            "checkbox precedes option text: {html}"
+        );
+        assert!(
+            html.contains(r#"value="docker" checked"#),
+            "selected format stays checked: {html}"
+        );
+        assert!(
+            html.contains(r#"class="settings-field min-w-0""#),
+            "field container can shrink: {html}"
+        );
+        assert!(
+            html.contains(r#"class="text-xs text-slate-500 break-all">registries.enable</code>"#),
+            "long keys wrap: {html}"
+        );
+    }
+
+    #[test]
+    fn tailwind_css_contains_required_utilities() {
+        let css = include_str!("static/tailwind.css");
+        let required = [
+            ".flex-wrap",
+            ".max-w-xs",
+            ".space-y-2",
+            ".space-y-3",
+            ".space-y-6",
+            ".items-end",
+            ".justify-end",
+            ".list-disc",
+            ".list-inside",
+            ".text-amber-400",
+            ".text-orange-400",
+            r".bg-amber-900\/20",
+            r".bg-orange-900\/30",
+            r".bg-slate-800\/60",
+            ".border-amber-700",
+            ".border-orange-800",
+            r".disabled\:opacity-40",
+            r".disabled\:opacity-50",
+            ".gap-x-4",
+            ".gap-y-2",
+            ".whitespace-nowrap",
+            ".break-all",
+            ".min-w-0",
+        ];
+        for selector in required {
+            assert!(css.contains(selector), "tailwind.css is missing {selector}");
+        }
+    }
+
+    #[test]
+    fn storage_field_labels_are_localized_in_all_languages() {
+        let specs: [(&str, FieldKind, Value, bool); 9] = [
+            (
+                "storage.bucket",
+                FieldKind::Text,
+                Value::String("artifacts".to_string()),
+                false,
+            ),
+            (
+                "storage.s3_url",
+                FieldKind::Text,
+                Value::String("https://s3.example.com".to_string()),
+                false,
+            ),
+            (
+                "storage.s3_region",
+                FieldKind::Text,
+                Value::String("us-east-1".to_string()),
+                false,
+            ),
+            (
+                "storage.s3_virtual_hosted",
+                FieldKind::Bool,
+                Value::Bool(true),
+                false,
+            ),
+            (
+                "storage.s3_access_key",
+                FieldKind::Text,
+                Value::String(String::new()),
+                true,
+            ),
+            (
+                "storage.s3_secret_key",
+                FieldKind::Text,
+                Value::String(String::new()),
+                true,
+            ),
+            (
+                "storage.gcs_service_account_path",
+                FieldKind::Text,
+                Value::String("/etc/nora/gcs.json".to_string()),
+                false,
+            ),
+            (
+                "storage.gcs_base_url",
+                FieldKind::Text,
+                Value::String("https://storage.googleapis.com".to_string()),
+                false,
+            ),
+            (
+                "storage.answer_timeout_secs",
+                FieldKind::Number,
+                Value::from(30_u64),
+                false,
+            ),
+        ];
+        let fields: Vec<Field> = specs
+            .iter()
+            .map(|(key, kind, value, secret)| {
+                let mut field = make_field(key, *kind, value.clone(), Vec::new());
+                field.secret = *secret;
+                field
+            })
+            .collect();
+        let view = SettingsView {
+            config_path: Some("/etc/nora/config.toml".to_string()),
+            writable: true,
+            auth_enabled: true,
+            sections: vec![Section {
+                id: "storage",
+                fields,
+            }],
+        };
+        let expectations: [(Lang, &str, [&str; 9]); 3] = [
+            (
+                Lang::En,
+                "Storage",
+                [
+                    "Bucket",
+                    "S3 endpoint URL",
+                    "S3 region",
+                    "S3 virtual-hosted-style addressing",
+                    "S3 access key (not shown after saving)",
+                    "S3 secret key (not shown after saving)",
+                    "GCS service account key file path",
+                    "GCS endpoint URL",
+                    "Storage answer timeout (seconds)",
+                ],
+            ),
+            (
+                Lang::Ru,
+                "Хранилище",
+                [
+                    "Бакет",
+                    "URL конечной точки S3",
+                    "Регион S3",
+                    "Виртуальная адресация S3 (virtual-hosted-style)",
+                    "Ключ доступа S3 (не отображается после сохранения)",
+                    "Секретный ключ S3 (не отображается после сохранения)",
+                    "Путь к файлу ключа сервисного аккаунта GCS",
+                    "URL конечной точки GCS",
+                    "Таймаут ответа хранилища (секунды)",
+                ],
+            ),
+            (
+                Lang::Zh,
+                "存储",
+                [
+                    "存储桶",
+                    "S3 端点 URL",
+                    "S3 区域",
+                    "S3 虚拟主机风格寻址",
+                    "S3 Access Key（写入后不回显）",
+                    "S3 Secret Key（写入后不回显）",
+                    "GCS 服务账号密钥文件路径",
+                    "GCS 端点 URL",
+                    "存储应答超时（秒）",
+                ],
+            ),
+        ];
+        for (lang, section_title, labels) in expectations {
+            let html = render_settings_content(&view, lang, None, None);
+            assert!(
+                html.contains(r#"data-section="storage""#),
+                "{lang:?}: storage section missing"
+            );
+            assert!(
+                html.contains(&format!(
+                    r#"<h2 class="text-lg font-semibold text-slate-200 mb-4">{section_title}</h2>"#
+                )),
+                "{lang:?}: localized section title missing: {html}"
+            );
+            for ((key, _, _, secret), label) in specs.iter().zip(labels) {
+                let expected = format!(
+                    r#"<label for="field-{key}" class="text-sm font-medium text-slate-300">{label}</label>"#
+                );
+                assert!(
+                    html.contains(&expected),
+                    "{lang:?}: {key} should render as {label}: {html}"
+                );
+                let fallback = humanize_key(key);
+                assert!(
+                    !html.contains(&format!(">{fallback}<")),
+                    "{lang:?}: {key} fell back to humanize_key ({fallback})"
+                );
+                if *secret {
+                    assert!(
+                        html.contains(&format!(
+                            r#"<input type="password" id="field-{key}" name="{key}""#
+                        )),
+                        "{lang:?}: {key} must stay a password input"
+                    );
+                }
+            }
         }
     }
 }
