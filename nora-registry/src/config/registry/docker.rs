@@ -85,7 +85,8 @@ pub struct DockerUpstream {
     #[serde(default)]
     pub namespace: Option<String>,
     /// First path segment that selects this upstream and is stripped from the name
-    /// (`nora.example/ghcr/cilium/cilium` asks it for `cilium/cilium`).
+    /// (`nora.example/ghcr/cilium/cilium` asks it for `cilium/cilium`). Every entry sharing
+    /// one `prefix` is a source of the same named repository.
     #[serde(default)]
     pub prefix: Option<String>,
     /// First path segments this upstream owns (#1188): `"team-a"` or `"team-*"`. A name

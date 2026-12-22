@@ -5486,6 +5486,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_repository_groups_are_added_and_read_back() {
+        let _lock = crate::test_env::env_lock();
+        let (_dir, path) = config_dir("");
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let cases = [
+            (
+                RegistryType::Rpm,
+                "kubernetes",
+                "https://k8s.example/rpm",
+                "ubuntu",
+                "https://ubuntu.example/rpm",
+            ),
+            (
+                RegistryType::Deb,
+                "kubernetes",
+                "https://k8s.example/deb",
+                "ubuntu",
+                "https://ubuntu.example/deb",
+            ),
+        ];
+        for (format, repo, url, second_repo, second_url) in cases {
+            let body = patch(&[
+                ("group", Value::String(repo.to_string())),
+                ("url", Value::String(url.to_string())),
+            ]);
+            add_upstream(&ctx.state, format, None, &body)
+                .await
+                .expect("new repository from a body group");
+            let body = patch(&[
+                ("group", Value::String(second_repo.to_string())),
+                ("url", Value::String(second_url.to_string())),
+            ]);
+            add_upstream(&ctx.state, format, Some(second_repo), &body)
+                .await
+                .expect("second new repository from a group parameter");
+            let body = patch(&[
+                ("group", Value::String(repo.to_string())),
+                ("url", Value::String(format!("{url}/mirror"))),
+            ]);
+            add_upstream(&ctx.state, format, Some(repo), &body)
+                .await
+                .expect("second source in the new repository");
+
+            let view = upstreams_view(&ctx.state, format).expect("view");
+            let names: Vec<&str> = view
+                .groups
+                .iter()
+                .filter_map(|group| group.name.as_deref())
+                .collect();
+            assert!(names.contains(&repo), "{format:?}: {names:?}");
+            assert!(names.contains(&second_repo), "{format:?}: {names:?}");
+            let group = view
+                .groups
+                .iter()
+                .find(|group| group.name.as_deref() == Some(repo))
+                .expect("new repository group");
+            assert_eq!(group.entries.len(), 2);
+            let saved = saved_config(&path);
+            match format {
+                RegistryType::Rpm => {
+                    assert_eq!(
+                        saved
+                            .rpm
+                            .proxies
+                            .get(repo)
+                            .expect("rpm repo")
+                            .entries()
+                            .len(),
+                        2
+                    );
+                    assert!(saved.rpm.proxies.contains_key(second_repo));
+                }
+                RegistryType::Deb => {
+                    assert_eq!(
+                        saved
+                            .deb
+                            .proxies
+                            .get(repo)
+                            .expect("deb repo")
+                            .entries()
+                            .len(),
+                        2
+                    );
+                    assert!(saved.deb.proxies.contains_key(second_repo));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn no_config_file_is_reported() {
         let _lock = crate::test_env::env_lock();
         let _path_env = EnvGuard::unset("NORA_CONFIG_PATH");

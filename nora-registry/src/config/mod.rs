@@ -1684,7 +1684,6 @@ impl Config {
         // 9. Docker upstream prefix validation
         {
             use registry::RESERVED_DOCKER_SEGMENTS as RESERVED_PREFIXES;
-            let mut seen_prefixes = std::collections::HashSet::new();
             for (i, upstream) in self.docker.upstreams.iter().enumerate() {
                 if let Some(ref prefix) = upstream.prefix {
                     if prefix.is_empty() {
@@ -1705,11 +1704,6 @@ impl Config {
                     } else if RESERVED_PREFIXES.contains(&prefix.as_str()) {
                         errors.push(format!(
                             "docker.upstreams[{}]: prefix \"{}\" is a reserved Docker API path segment",
-                            i, prefix
-                        ));
-                    } else if !seen_prefixes.insert(prefix.clone()) {
-                        errors.push(format!(
-                            "docker.upstreams[{}]: duplicate prefix \"{}\"",
                             i, prefix
                         ));
                     }
@@ -4455,6 +4449,37 @@ proxies = [
             let (_, errors) = docker_problems(entries, allow, &[]);
             assert!(errors.is_empty(), "{entries:?}: {errors:?}");
         }
+    }
+
+    /// Several `[[docker.upstreams]]` entries sharing a `prefix` are one named repository: the
+    /// repository's official registry and its mirrors route `/v2/{prefix}/…` together. Every
+    /// entry is still validated, and a prefix may not collide with any `namespaces` entry.
+    #[test]
+    fn docker_duplicate_prefix_forms_one_named_repository() {
+        let allow = DefaultAction::Allow;
+        let (_, errors) = docker_problems(
+            &[(Some("k8s"), &[]), (Some("ghcr"), &[]), (Some("k8s"), &[])],
+            allow,
+            &[],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+
+        // A namespaces entry still may not hold for any prefix, including a repeated one.
+        let (_, errors) = docker_problems(&[(Some("k8s"), &[]), (None, &["k8s"])], allow, &[]);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("holds for prefix \"k8s\"")),
+            "{errors:?}"
+        );
+        let (_, errors) =
+            docker_problems(&[(Some("k8s"), &[]), (Some("k8s"), &["k8s"])], allow, &[]);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("holds for prefix \"k8s\"")),
+            "{errors:?}"
+        );
     }
 
     /// `_` holds the images pushed under a registry host or prefix: an upstream's copies may not

@@ -254,6 +254,13 @@ pub struct Translations {
 
     // Upstream source panel
     pub add_upstream: &'static str,
+    pub add_repository: &'static str,
+    pub add_source: &'static str,
+    pub upstream_repository_name: &'static str,
+    pub upstream_add_repository_title: &'static str,
+    pub upstream_add_source_title: &'static str,
+    pub upstream_docker_default_title: &'static str,
+    pub upstream_docker_default_hint: &'static str,
     pub upstream_panel_title: &'static str,
     pub upstream_no_entries: &'static str,
     pub upstream_has_credentials: &'static str,
@@ -528,6 +535,13 @@ pub static TRANSLATIONS_EN: Translations = Translations {
 
     // Upstream source panel
     add_upstream: "Add Upstream",
+    add_repository: "Add Repository",
+    add_source: "Add Source",
+    upstream_repository_name: "Repository name",
+    upstream_add_repository_title: "Add repository",
+    upstream_add_source_title: "Add source",
+    upstream_docker_default_title: "Docker Hub",
+    upstream_docker_default_hint: "Default repository: sources without a repository name and local hosting; this is the fallback chain.",
     upstream_panel_title: "Upstream sources",
     upstream_no_entries: "No upstream sources configured.",
     upstream_has_credentials: "Credentials configured",
@@ -794,6 +808,13 @@ pub static TRANSLATIONS_RU: Translations = Translations {
 
     // Upstream source panel
     add_upstream: "Добавить upstream",
+    add_repository: "Добавить репозиторий",
+    add_source: "Добавить источник",
+    upstream_repository_name: "Имя репозитория",
+    upstream_add_repository_title: "Добавить репозиторий",
+    upstream_add_source_title: "Добавить источник",
+    upstream_docker_default_title: "Docker Hub",
+    upstream_docker_default_hint: "Репозиторий по умолчанию: источники без имени репозитория и локальное хранилище; это резервная цепочка.",
     upstream_panel_title: "Источники upstream",
     upstream_no_entries: "Источники upstream не настроены.",
     upstream_has_credentials: "Учётные данные заданы",
@@ -1060,6 +1081,13 @@ pub static TRANSLATIONS_ZH: Translations = Translations {
 
     // Upstream source panel
     add_upstream: "添加上游源",
+    add_repository: "添加仓库",
+    add_source: "添加源",
+    upstream_repository_name: "仓库名",
+    upstream_add_repository_title: "添加仓库",
+    upstream_add_source_title: "添加源",
+    upstream_docker_default_title: "Docker Hub",
+    upstream_docker_default_hint: "默认仓库：未指定仓库名的源与本地托管，作为回退链使用。",
     upstream_panel_title: "上游源",
     upstream_no_entries: "尚未配置上游源。",
     upstream_has_credentials: "已配置凭据",

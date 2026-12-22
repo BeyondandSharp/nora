@@ -131,7 +131,8 @@ pub(crate) struct Canonical {
     /// behind one is kept under [`QUALIFIED_ROOT`], where neither an image name nor an upstream's
     /// namespace can be; Docker Hub's hosts are a bare name's synonyms and are dropped.
     pub local: String,
-    /// Namespace for storage key construction (e.g. `"docker.io"`).
+    /// Namespace for storage key construction (e.g. `"docker.io"`); a prefix-named repository
+    /// with several upstreams uses its first member's namespace.
     pub namespace: Option<String>,
     /// Which upstreams are asked for the name.
     route: Route,
@@ -142,9 +143,12 @@ pub(crate) struct Canonical {
 /// Which upstreams a canonical name is asked of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Route {
-    /// The upstream at this index in the config, matched by prefix, namespaces or host.
-    Upstream(usize),
-    /// The fallback chain: every upstream that owns no namespaces, in config order.
+    /// The upstreams at these indices in the config, matched by prefix, namespaces or host.
+    /// Several entries sharing a `prefix` form one named repository, and all of them are asked;
+    /// a `namespaces` or host match selects one.
+    Upstreams(Vec<usize>),
+    /// The fallback chain: every upstream that owns no namespaces and has no prefix, in
+    /// config order.
     Chain,
     /// None: the name is behind this registry host, which no upstream serves (#1195).
     UnknownHost(String),
@@ -190,17 +194,18 @@ pub(crate) fn repository_of_local(local: &str) -> &str {
 impl Canonical {
     /// Get the list of upstreams to try for fetching this image.
     ///
-    /// If a specific upstream was matched (prefix, namespaces or hostname), returns only
-    /// that one. A name behind a registry host that no upstream serves gets none: it is
+    /// If a specific upstream or prefix-named repository was matched, returns its upstreams in
+    /// config order (one for namespaces or a hostname, every entry sharing the prefix). A name
+    /// behind a registry host that no upstream serves gets none: it is
     /// answered from local storage only, never by another registry (#1195). Otherwise returns
-    /// the fallback chain: every upstream that does not own namespaces, in config order — a
-    /// private registry is never asked for a public name.
+    /// the fallback chain: every upstream that neither owns namespaces nor carries a prefix,
+    /// in config order — a private registry is never asked for a public name.
     pub fn upstreams_to_try<'a>(
         &self,
         upstreams: &'a [crate::config::DockerUpstream],
     ) -> Vec<&'a crate::config::DockerUpstream> {
         match &self.route {
-            Route::Upstream(idx) => vec![&upstreams[*idx]],
+            Route::Upstreams(indices) => indices.iter().map(|&idx| &upstreams[idx]).collect(),
             Route::Chain => upstreams.iter().filter(|u| u.in_fallback_chain()).collect(),
             Route::UnknownHost(host) => {
                 tracing::info!(
@@ -270,27 +275,32 @@ pub(crate) fn canonicalize(
             .map(|u| u.resolved_namespace())
     };
 
-    // Step 1: Check for prefix-based routing
+    // Step 1: Check for prefix-based routing. Every entry sharing a prefix is part of that
+    // named repository (e.g. `k8s` = official registry + mirror).
     if let Some((first_segment, rest)) = raw_name.split_once('/') {
-        for (idx, upstream) in upstreams.iter().enumerate() {
-            if let Some(ref prefix) = upstream.prefix {
-                if first_segment == prefix {
-                    tracing::debug!(
-                        prefix = %prefix,
-                        upstream = %upstream.url,
-                        stripped_name = %rest,
-                        routing = "prefix",
-                        "Docker path-based upstream routing"
-                    );
-                    return Canonical {
-                        name: rest.to_string(),
-                        local: qualified_local(raw_name),
-                        namespace: Some(upstream.resolved_namespace()),
-                        route: Route::Upstream(idx),
-                        denied: false,
-                    };
-                }
-            }
+        let matched: Vec<usize> = upstreams
+            .iter()
+            .enumerate()
+            .filter(|(_, upstream)| upstream.prefix.as_deref() == Some(first_segment))
+            .map(|(idx, _)| idx)
+            .collect();
+        if let Some(&first_idx) = matched.first() {
+            let first = &upstreams[first_idx];
+            tracing::debug!(
+                prefix = %first_segment,
+                upstream = %first.url,
+                upstreams = matched.len(),
+                stripped_name = %rest,
+                routing = "prefix",
+                "Docker path-based upstream routing"
+            );
+            return Canonical {
+                name: rest.to_string(),
+                local: qualified_local(raw_name),
+                namespace: Some(first.resolved_namespace()),
+                route: Route::Upstreams(matched),
+                denied: false,
+            };
         }
 
         // Step 2: Namespace binding — the owner gets the whole name; its answer is final
@@ -305,7 +315,7 @@ pub(crate) fn canonicalize(
                 name: raw_name.to_string(),
                 local: raw_name.to_string(),
                 namespace: Some(upstreams[idx].resolved_namespace()),
-                route: Route::Upstream(idx),
+                route: Route::Upstreams(vec![idx]),
                 denied: false,
             };
         }
@@ -323,7 +333,7 @@ pub(crate) fn canonicalize(
                     name: rest.to_string(),
                     local,
                     namespace: Some(upstreams[idx].resolved_namespace()),
-                    route: Route::Upstream(idx),
+                    route: Route::Upstreams(vec![idx]),
                     denied: false,
                 };
             }
@@ -417,7 +427,7 @@ fn docker_plan_sources<'a>(state: &'a AppState, c: &Canonical) -> Vec<DockerPlan
         }
         let index = source.upstream_index?;
         let allowed = match &c.route {
-            Route::Upstream(owner) => index == *owner,
+            Route::Upstreams(owners) => owners.contains(&index),
             Route::Chain => state
                 .config
                 .docker
@@ -466,8 +476,9 @@ impl<'a> DockerPlan<'a> {
     }
 }
 
-/// Build the ranked source plan of `c`. Bound routes keep their single owning upstream without
-/// ranking; the fallback chain is ranked through `rank_candidates` from each upstream's tags.
+/// Build the ranked source plan of `c`. A single-source route (one prefix entry, namespaces or
+/// host) and an unknown host are not ranked; the fallback chain and a prefix-named repository
+/// with several upstreams are ranked through `rank_candidates` from each upstream's tags.
 /// When `local` is the first candidate and `local_present` is true, no upstream is probed.
 async fn docker_plan<'a>(
     state: &'a AppState,
@@ -487,17 +498,9 @@ async fn docker_plan<'a>(
             order: vec![0],
         });
     }
-    if !matches!(c.route, Route::Chain) {
-        let order = sources
-            .iter()
-            .enumerate()
-            .filter(|(_, source)| !source.local || local_present)
-            .map(|(index, _)| index)
-            .collect();
-        return Ok(DockerPlan { sources, order });
-    }
-    // A single upstream has no version to rank against: the default (one unbound upstream)
-    // keeps its old behavior and asks no tags-list probe.
+    // A single upstream source has no version to rank against: a default chain of one or a
+    // single-source route (and an unknown host, which has no upstream at all) keeps its old
+    // behavior and asks no tags-list probe.
     if sources.iter().filter(|source| !source.local).count() <= 1 {
         let order = sources
             .iter()
@@ -579,7 +582,7 @@ async fn docker_local_blob_present(state: &AppState, c: &Canonical, digest: &str
 }
 
 /// The storage namespaces a request may find a cached copy under before asking any upstream:
-/// every chain upstream's namespace (a ranking winner's copy can live under any of them).
+/// every routed upstream's namespace (a ranking winner's copy can live under any of them).
 fn local_namespace_candidates(
     c: &Canonical,
     config: &crate::config::DockerConfig,
@@ -14910,6 +14913,48 @@ mod integration_tests {
         assert_eq!(tried, vec!["https://ghcr.io"]);
     }
 
+    /// Entries sharing one `prefix` are one named repository: `/v2/k8s/…` asks all of them for
+    /// the name without the prefix, in config order, and asks no other upstream.
+    #[test]
+    fn test_canonicalize_prefix_groups_multiple_upstreams() {
+        let entry = |url: &str, ns: &str, prefix: &str| crate::config::DockerUpstream {
+            url: url.to_string(),
+            namespace: Some(ns.to_string()),
+            prefix: Some(prefix.to_string()),
+            ..Default::default()
+        };
+        let upstreams = vec![
+            entry("https://registry.k8s.io", "registry.k8s.io", "k8s"),
+            entry("https://ghcr.io", "ghcr.io", "ghcr"),
+            entry("https://mirror.example/k8s", "mirror.example", "k8s"),
+        ];
+        let cfg = docker_config_allow(upstreams.clone());
+
+        let c = super::canonicalize("k8s/pause", &cfg);
+        assert_eq!(c.name, "pause");
+        assert_eq!(c.local, super::qualified_local("k8s/pause"));
+        assert_eq!(c.namespace.as_deref(), Some("registry.k8s.io"));
+        assert!(!c.denied);
+        let tried: Vec<_> = c
+            .upstreams_to_try(&upstreams)
+            .into_iter()
+            .map(|u| u.url.as_str())
+            .collect();
+        assert_eq!(
+            tried,
+            vec!["https://registry.k8s.io", "https://mirror.example/k8s"]
+        );
+        // Cache lookups search every member's namespace, not only the first one's.
+        let namespaces = super::local_namespace_candidates(&c, &cfg);
+        assert_eq!(
+            namespaces,
+            vec![
+                Some("registry.k8s.io".to_string()),
+                Some("mirror.example".to_string())
+            ]
+        );
+    }
+
     #[test]
     fn test_canonicalize_hostname_detection() {
         let upstreams = vec![crate::config::DockerUpstream {
@@ -17121,6 +17166,312 @@ mod integration_tests {
                 .count(),
             0
         );
+    }
+
+    /// A named repository of several upstreams: `/v2/k8s/…` asks every entry sharing `prefix`
+    /// for the image without the prefix (never another repository's upstream).
+    fn repo_upstream(
+        url: String,
+        namespace: &str,
+        prefix: &str,
+        name: &str,
+        ignore_version: bool,
+    ) -> crate::config::DockerUpstream {
+        crate::config::DockerUpstream {
+            name: Some(name.to_string()),
+            ignore_version,
+            prefix: Some(prefix.to_string()),
+            ..chain_upstream(url, namespace, None)
+        }
+    }
+
+    /// The tags listing of a prefix-named repository is the ranking winner's tags only, and the
+    /// probe asks every member for the stripped image name.
+    #[tokio::test]
+    async fn docker_prefix_repository_tags_list_returns_the_winner() {
+        use wiremock::MockServer;
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let image = "org/image";
+        mount_multi_tags(&a, image, &["1.0.0", "1.5.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0", "2.1.0"]).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                repo_upstream(a_url, "ns-a", "k8s", "official", false),
+                repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/k8s/org/image/tags/list",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_bytes(resp).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("2.1.0") && text.contains("2.0.0"), "{text}");
+        assert!(!text.contains("1.5.0") && !text.contains("1.0.0"), "{text}");
+        for server in [&a, &b] {
+            for request in server.received_requests().await.unwrap() {
+                assert_eq!(request.url.path(), "/v2/org/image/tags/list");
+            }
+        }
+    }
+
+    /// A prefix-named repository ranks its upstreams like the fallback chain: the highest tag
+    /// wins the manifest, its copy stays under its own namespace with provenance, and a winner
+    /// that misses or fails falls back to the next member.
+    #[tokio::test]
+    async fn docker_prefix_repository_ranks_and_falls_back() {
+        use wiremock::MockServer;
+        let image = "org/image";
+        // The higher-version upstream wins the manifest.
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        let loser = multi_manifest("loser-a");
+        let winner = multi_manifest("winner-b");
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0"]).await;
+        mount_multi_manifest(&a, image, "latest", 200, &loser).await;
+        mount_multi_manifest(&b, image, "latest", 200, &winner).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let expected_origin = b_url.trim_end_matches('/').to_string();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                repo_upstream(a_url, "ns-a", "k8s", "official", false),
+                repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/k8s/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), winner.as_slice());
+        let key = super::manifest_key(Some("ns-b"), image, "latest");
+        wait_for_key(&ctx, &key).await;
+        assert_eq!(
+            wait_for_origin(&ctx, &key).await.as_deref(),
+            Some(expected_origin.as_str())
+        );
+        assert_eq!(
+            a.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().contains("/manifests/"))
+                .count(),
+            0
+        );
+
+        // The winner lacking the requested tag (404) or failing it (500) falls back to the
+        // other member.
+        for winner_status in [404u16, 500u16] {
+            let (a, b) = (MockServer::start().await, MockServer::start().await);
+            let fallback = multi_manifest("fallback-a");
+            mount_multi_tags(&a, image, &["1.0.0"]).await;
+            mount_multi_tags(&b, image, &["2.0.0"]).await;
+            mount_multi_manifest(&a, image, "1.0.0", 200, &fallback).await;
+            mount_multi_manifest(&b, image, "1.0.0", winner_status, &[]).await;
+            let (a_url, b_url) = (a.uri(), b.uri());
+            let ctx = create_test_context_with_config(move |cfg| {
+                cfg.docker.serve_stale = false;
+                cfg.docker.upstreams = vec![
+                    repo_upstream(a_url, "ns-a", "k8s", "official", false),
+                    repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+                ];
+            });
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/v2/k8s/org/image/manifests/1.0.0",
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "winner {winner_status}");
+            assert_eq!(
+                body_bytes(resp).await.as_ref(),
+                fallback.as_slice(),
+                "winner {winner_status}"
+            );
+        }
+    }
+
+    /// `package_sources` restricts a prefix-named repository to the named member without
+    /// probing the excluded one; `source_order` and `ignore_version` order its members.
+    #[tokio::test]
+    async fn docker_prefix_repository_honors_package_sources_order_and_anchor() {
+        use crate::config::PackageSourceRule;
+        use wiremock::MockServer;
+        let image = "org/image";
+
+        // A rule naming one member keeps the other unasked, even with the higher version.
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["9.0.0"]).await;
+        let alpha = multi_manifest("official");
+        mount_multi_manifest(&a, image, "latest", 200, &alpha).await;
+        mount_multi_manifest(&b, image, "latest", 200, &multi_manifest("mirror")).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                repo_upstream(a_url, "ns-a", "k8s", "official", false),
+                repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+            ];
+            cfg.docker.package_sources = vec![PackageSourceRule {
+                pattern: image.to_string(),
+                sources: vec!["official".to_string()],
+            }];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/k8s/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), alpha.as_slice());
+        assert!(b.received_requests().await.unwrap().is_empty());
+
+        // `source_order` moves the mirror first; equal versions keep that order.
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["1.0.0"]).await;
+        let mirror = multi_manifest("mirror");
+        mount_multi_manifest(&a, image, "latest", 200, &multi_manifest("official")).await;
+        mount_multi_manifest(&b, image, "latest", 200, &mirror).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                repo_upstream(a_url, "ns-a", "k8s", "official", false),
+                repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+            ];
+            cfg.docker.source_order = Some(vec![
+                "mirror".to_string(),
+                "official".to_string(),
+                "local".to_string(),
+            ]);
+        });
+        // `local` behind the repository's upstreams: an upstream overrides the pushed tag,
+        // and a tag no upstream has falls back to the push.
+        let local_v2 = multi_manifest("local-v2");
+        let local_repo = super::qualified_local(&format!("k8s/{image}"));
+        let local_key = super::manifest_key(None, &local_repo, "v2");
+        let local_latest = super::manifest_key(None, &local_repo, "latest");
+        ctx.state
+            .storage
+            .put(&local_latest, &multi_manifest("local-latest"))
+            .await
+            .unwrap();
+        ctx.state.storage.put(&local_key, &local_v2).await.unwrap();
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/k8s/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), mirror.as_slice());
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/k8s/org/image/manifests/v2",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), local_v2.as_slice());
+        assert_eq!(
+            a.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().ends_with("/manifests/latest"))
+                .count(),
+            0
+        );
+
+        // `ignore_version` anchors a member at its source-order position: the official source
+        // wins despite the mirror's higher tag.
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_multi_tags(&a, image, &["1.0.0"]).await;
+        mount_multi_tags(&b, image, &["2.0.0"]).await;
+        let official = multi_manifest("official");
+        mount_multi_manifest(&a, image, "latest", 200, &official).await;
+        mount_multi_manifest(&b, image, "latest", 200, &multi_manifest("mirror")).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                repo_upstream(a_url, "ns-a", "k8s", "official", true),
+                repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+            ];
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/k8s/org/image/manifests/latest",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), official.as_slice());
+        assert_eq!(
+            b.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path().contains("/manifests/"))
+                .count(),
+            0
+        );
+    }
+
+    /// A push to a prefix-named repository keeps its qualified repository name: it is stored
+    /// under `_/<raw>`, answers only that name, and asks no member upstream.
+    #[tokio::test]
+    async fn docker_prefix_repository_push_stays_qualified_local() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a, &b] {
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(404))
+                .mount(server)
+                .await;
+        }
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.docker.upstreams = vec![
+                repo_upstream(a_url, "ns-a", "k8s", "official", false),
+                repo_upstream(b_url, "ns-b", "k8s", "mirror", false),
+            ];
+        });
+        let (manifest, _) = push_salted_image(&ctx.app, "k8s/app", "v1", "local").await;
+        let (status, body) = get_bytes(&ctx.app, "/v2/k8s/app/manifests/v1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, manifest);
+        let local = super::qualified_local("k8s/app");
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::manifest_key(None, &local, "v1"))
+            .await
+            .is_some());
+        assert!(ctx
+            .state
+            .storage
+            .stat(&super::manifest_key(None, "app", "v1"))
+            .await
+            .is_none());
+        let (status, _) = get_bytes(&ctx.app, "/v2/app/manifests/v1").await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(a.received_requests().await.unwrap().is_empty());
+        assert!(b.received_requests().await.unwrap().is_empty());
     }
 }
 

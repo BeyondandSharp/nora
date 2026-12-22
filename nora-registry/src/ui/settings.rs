@@ -1103,7 +1103,7 @@ fn field_label(key: &str, t: &Translations) -> String {
         "explicit" => t.upstream_explicit,
         "scopes" => t.settings_label_upstream_scopes,
         "auth_bearer_env" => t.settings_label_upstream_auth_bearer_env,
-        "prefix" => t.settings_label_upstream_prefix,
+        "prefix" => t.upstream_repository_name,
         "namespace" => t.settings_label_upstream_namespace,
         "namespaces" => t.settings_label_upstream_namespaces,
         "metadata_ttl" => t.settings_label_upstream_metadata_ttl,
@@ -1787,24 +1787,15 @@ const PRIMARY_BUTTON_CLASS: &str = "px-3 py-1.5 bg-blue-600 hover:bg-blue-700 te
 const ADD_BUTTON_CLASS: &str = "px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors";
 const SECONDARY_BUTTON_CLASS: &str = "px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-medium rounded-lg transition-colors";
 
-fn source_order_button(
+fn source_order_form(
     format: &str,
-    names: &[String],
-    pos: usize,
+    order: &[String],
     up: bool,
     disabled: bool,
     lang: Lang,
 ) -> String {
     let t = get_translations(lang);
     let url = panel_action_url(format, "/sources/order", None, lang);
-    let mut order = names.to_vec();
-    if !disabled {
-        if up {
-            order.swap(pos, pos - 1);
-        } else {
-            order.swap(pos, pos + 1);
-        }
-    }
     let names_value = order.join(",");
     let label = if up {
         t.upstream_move_up
@@ -1826,6 +1817,44 @@ fn source_order_button(
         html_escape(label),
         html_escape(label),
     )
+}
+
+fn source_order_button(
+    format: &str,
+    names: &[String],
+    pos: usize,
+    up: bool,
+    disabled: bool,
+    lang: Lang,
+) -> String {
+    let mut order = names.to_vec();
+    if !disabled {
+        if up {
+            order.swap(pos, pos - 1);
+        } else {
+            order.swap(pos, pos + 1);
+        }
+    }
+    source_order_form(format, &order, up, disabled, lang)
+}
+
+/// Reorder one source within a repository group of a flat format (docker): the
+/// complete source list is submitted, with only the two positions swapped, so
+/// other repositories keep their relative order.
+fn source_order_swap_button(
+    format: &str,
+    names: &[String],
+    from: usize,
+    to: usize,
+    up: bool,
+    disabled: bool,
+    lang: Lang,
+) -> String {
+    let mut order = names.to_vec();
+    if !disabled {
+        order.swap(from, to);
+    }
+    source_order_form(format, &order, up, disabled, lang)
 }
 
 fn source_delete_button(format: &str, index: usize, lang: Lang, t: &Translations) -> String {
@@ -2005,45 +2034,55 @@ fn render_source_edit_modal(modal: &SourceEditModal<'_>, lang: Lang, t: &Transla
 fn render_add_modal(
     view: &UpstreamsView,
     format: &str,
-    group: Option<&str>,
+    hidden: Option<(&str, &str)>,
     modal_id: &str,
+    title: &str,
+    submit_label: &str,
     lang: Lang,
-    t: &Translations,
 ) -> String {
+    let t = get_translations(lang);
     let mut fields = String::new();
     for field in &view.add_fields {
-        if group.is_some() && field.key == "group" {
+        if hidden.is_some_and(|(key, _)| field.key == key) {
             continue;
         }
-        let required = if field.key == "url" || (field.key == "group" && group.is_none()) {
+        let required = if field.key == "url"
+            || (hidden.is_none() && (field.key == "group" || field.key == "prefix"))
+        {
             " required"
         } else {
             ""
         };
         fields.push_str(&render_field_with_attrs(field, lang, false, required));
     }
-    let group_input = group
-        .map(|group| {
+    let hidden_input = hidden
+        .map(|(key, value)| {
             format!(
-                r##"<input type="hidden" name="group" value="{}">"##,
-                html_escape(group)
+                r##"<input type="hidden" name="{}" value="{}">"##,
+                html_escape(key),
+                html_escape(value)
             )
         })
         .unwrap_or_default();
-    let group_info = group
-        .map(|group| {
+    let hidden_info = hidden
+        .map(|(key, value)| {
+            let shown = if value.is_empty() {
+                t.upstream_docker_default_title
+            } else {
+                value
+            };
             format!(
                 r##"<p class="mb-3 text-xs text-slate-400"><span class="text-slate-500">{}:</span> <span class="font-mono text-slate-300">{}</span></p>"##,
-                html_escape(t.upstream_group),
-                html_escape(group)
+                html_escape(&field_label(key, t)),
+                html_escape(shown)
             )
         })
         .unwrap_or_default();
     let body = format!(
         r##"<form hx-post="/api/ui/upstreams/{fmt}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
             <input type="hidden" name="lang" value="{lang}">
-            {group_input}
-            {group_info}
+            {hidden_input}
+            {hidden_info}
             {fields}
             <div class="flex flex-wrap items-center gap-2 pt-1">
                 <button type="submit" class="{primary}">{submit}</button>
@@ -2052,15 +2091,15 @@ fn render_add_modal(
         </form>"##,
         fmt = html_escape(format),
         lang = lang.code(),
-        group_input = group_input,
-        group_info = group_info,
+        hidden_input = hidden_input,
+        hidden_info = hidden_info,
         fields = fields,
         primary = PRIMARY_BUTTON_CLASS,
-        submit = html_escape(t.add_upstream),
+        submit = html_escape(submit_label),
         secondary = SECONDARY_BUTTON_CLASS,
         cancel = html_escape(t.upstream_cancel),
     );
-    modal_shell(modal_id, t.upstream_add_title, t.upstream_close, &body)
+    modal_shell(modal_id, title, t.upstream_close, &body)
 }
 
 fn render_rule_fields(
@@ -2320,6 +2359,13 @@ const UPSTREAM_MODAL_SCRIPT: &str = r##"<script>
 })();
 </script>"##;
 
+/// One repository group of the docker source list: a non-empty prefix, or the
+/// default repository (no prefix) holding the local source and unprefixed sources.
+struct DockerRepoGroup {
+    prefix: Option<String>,
+    sources: Vec<usize>,
+}
+
 fn render_upstream_panel(
     view: &UpstreamsView,
     lang: Lang,
@@ -2388,30 +2434,37 @@ fn render_upstream_panel(
         );
     }
     if is_repo_format(&view.format) {
+        if !view.overridden {
+            let modal_id = format!("upstream-add-repo-modal-{}", view.format);
+            let _ = write!(
+                html,
+                r##"<div class="mb-4 flex items-center justify-end">{}</div>"##,
+                modal_open_button(&modal_id, t.add_repository, ADD_BUTTON_CLASS)
+            );
+            modals.push_str(&render_add_modal(
+                view,
+                &view.format,
+                None,
+                &modal_id,
+                t.upstream_add_repository_title,
+                t.add_repository,
+                lang,
+            ));
+        }
         if view.groups.is_empty() {
             let _ = write!(
                 html,
                 r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
                 html_escape(t.upstream_no_entries)
             );
-            if !view.overridden {
-                let modal_id = format!("upstream-add-modal-{}", view.format);
-                let _ = write!(
-                    html,
-                    r##"<div class="mt-2 mb-3 flex items-center justify-end">{}</div>"##,
-                    modal_open_button(&modal_id, t.add_upstream, ADD_BUTTON_CLASS)
-                );
-                modals.push_str(&render_add_modal(
-                    view,
-                    &view.format,
-                    None,
-                    &modal_id,
-                    lang,
-                    t,
-                ));
-            }
         }
         for (group_idx, group) in view.groups.iter().enumerate() {
+            let repo_name = group.name.as_deref().unwrap_or("");
+            let _ = write!(
+                html,
+                r##"<div class="upstream-repo-group mb-4" data-repo-name="{}" data-repo-default="false">"##,
+                html_escape(repo_name)
+            );
             if let Some(name) = &group.name {
                 let _ = write!(
                     html,
@@ -2489,18 +2542,246 @@ fn render_upstream_panel(
                 let _ = write!(
                     html,
                     r##"<div class="mt-2 mb-3 flex items-center justify-end">{}</div>"##,
-                    modal_open_button(&modal_id, t.add_upstream, ADD_BUTTON_CLASS)
+                    modal_open_button(&modal_id, t.add_source, ADD_BUTTON_CLASS)
                 );
                 modals.push_str(&render_add_modal(
                     view,
                     &view.format,
-                    group.name.as_deref(),
+                    Some(("group", repo_name)),
                     &modal_id,
+                    t.upstream_add_source_title,
+                    t.add_source,
                     lang,
-                    t,
                 ));
             }
+            html.push_str("</div>");
         }
+    } else if view.format == "docker" {
+        // Docker sources are grouped into repositories by their prefix. Sources
+        // without a prefix (and the built-in local source) belong to the default
+        // repository, which is the fallback chain.
+        let names: Vec<String> = view.source_names.clone();
+        let mut groups: Vec<DockerRepoGroup> = vec![DockerRepoGroup {
+            prefix: None,
+            sources: Vec::new(),
+        }];
+        for (source_idx, source) in view.sources.iter().enumerate() {
+            let prefix = if source.local {
+                None
+            } else {
+                source
+                    .extra
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|prefix| !prefix.is_empty())
+                    .map(str::to_string)
+            };
+            match prefix {
+                None => groups[0].sources.push(source_idx),
+                Some(prefix) => {
+                    if let Some(group) = groups
+                        .iter_mut()
+                        .find(|group| group.prefix.as_deref() == Some(prefix.as_str()))
+                    {
+                        group.sources.push(source_idx);
+                    } else {
+                        groups.push(DockerRepoGroup {
+                            prefix: Some(prefix),
+                            sources: vec![source_idx],
+                        });
+                    }
+                }
+            }
+        }
+        if !view.overridden {
+            let modal_id = format!("upstream-add-repo-modal-{}", view.format);
+            let _ = write!(
+                html,
+                r##"<div class="mb-4 flex items-center justify-end">{}</div>"##,
+                modal_open_button(&modal_id, t.add_repository, ADD_BUTTON_CLASS)
+            );
+            modals.push_str(&render_add_modal(
+                view,
+                &view.format,
+                None,
+                &modal_id,
+                t.upstream_add_repository_title,
+                t.add_repository,
+                lang,
+            ));
+        }
+        for (group_idx, group) in groups.iter().enumerate() {
+            let repo_name = group.prefix.as_deref().unwrap_or("");
+            let _ = write!(
+                html,
+                r##"<div class="upstream-repo-group mb-4" data-repo-name="{}" data-repo-default="{}">"##,
+                html_escape(repo_name),
+                group.prefix.is_none()
+            );
+            if group.prefix.is_some() {
+                let _ = write!(
+                    html,
+                    r##"<h3 class="text-sm font-semibold text-slate-300 mb-2">{}</h3>"##,
+                    html_escape(repo_name)
+                );
+            } else {
+                let _ = write!(
+                    html,
+                    r##"<h3 class="text-sm font-semibold text-slate-300 mb-1">{}</h3>
+                    <p class="text-xs text-slate-500 mb-2">{}</p>"##,
+                    html_escape(t.upstream_docker_default_title),
+                    html_escape(t.upstream_docker_default_hint)
+                );
+            }
+            if group.sources.is_empty() {
+                let _ = write!(
+                    html,
+                    r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
+                    html_escape(t.upstream_no_entries)
+                );
+            } else {
+                html.push_str(r##"<div class="space-y-2 mb-3">"##);
+                for (pos, source_idx) in group.sources.iter().enumerate() {
+                    let source = &view.sources[*source_idx];
+                    let local_badge = if source.local {
+                        compact_badge(
+                            "text-cyan-400 bg-cyan-900/30 border-cyan-800",
+                            t.upstream_local,
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let url_html = match (&source.url, source.local) {
+                        (Some(url), false) => format!(
+                            r##"<span class="min-w-0 truncate font-mono text-xs text-slate-400" title="{url}">{url}</span>"##,
+                            url = html_escape(url)
+                        ),
+                        _ => format!(
+                            r##"<span class="min-w-0 truncate font-mono text-xs text-slate-500" title="{local}">—</span>"##,
+                            local = html_escape(t.upstream_local)
+                        ),
+                    };
+                    let credential = credential_badge(source.auth.is_some(), t);
+                    let flags = flag_badges(source.ignore_version, source.explicit, t);
+                    let edit_button = if view.overridden {
+                        String::new()
+                    } else {
+                        let modal_id = match source.upstream_index {
+                            Some(index) => format!("upstream-edit-modal-{}-{}", view.format, index),
+                            None => format!("upstream-edit-modal-{}-local", view.format),
+                        };
+                        let current = names
+                            .iter()
+                            .position(|name| name == &source.name)
+                            .unwrap_or(0);
+                        let mut footer_actions = String::new();
+                        let up_disabled = pos == 0;
+                        let up_target = if up_disabled {
+                            current
+                        } else {
+                            let previous = &view.sources[group.sources[pos - 1]].name;
+                            names
+                                .iter()
+                                .position(|name| name == previous)
+                                .unwrap_or(current)
+                        };
+                        footer_actions.push_str(&source_order_swap_button(
+                            &view.format,
+                            &names,
+                            current,
+                            up_target,
+                            true,
+                            up_disabled,
+                            lang,
+                        ));
+                        let down_disabled = pos + 1 >= group.sources.len();
+                        let down_target = if down_disabled {
+                            current
+                        } else {
+                            let next = &view.sources[group.sources[pos + 1]].name;
+                            names
+                                .iter()
+                                .position(|name| name == next)
+                                .unwrap_or(current)
+                        };
+                        footer_actions.push_str(&source_order_swap_button(
+                            &view.format,
+                            &names,
+                            current,
+                            down_target,
+                            false,
+                            down_disabled,
+                            lang,
+                        ));
+                        if let Some(index) = source.upstream_index {
+                            footer_actions.push_str(&source_delete_button(
+                                &view.format,
+                                index,
+                                lang,
+                                t,
+                            ));
+                        }
+                        modals.push_str(&render_source_edit_modal(
+                            &SourceEditModal {
+                                modal_id: &modal_id,
+                                format: &view.format,
+                                group: None,
+                                index: source.upstream_index,
+                                name: &source.name,
+                                url: source.url.as_deref(),
+                                extra: &source.extra,
+                                ignore_version: source.ignore_version,
+                                explicit: source.explicit,
+                                footer_actions: &footer_actions,
+                            },
+                            lang,
+                            t,
+                        ));
+                        modal_open_button(&modal_id, t.upstream_edit, EDIT_BUTTON_CLASS)
+                    };
+                    let _ = write!(
+                        html,
+                        r##"<div class="upstream-entry source-entry flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-source-name="{name}" data-local="{local}">
+                            <div class="flex min-w-0 flex-1 items-center gap-2">
+                                <span class="shrink-0 text-sm font-semibold text-slate-200">{name}</span>
+                                {local_badge}
+                                {url_html}
+                                <span class="flex shrink-0 items-center gap-1">{credential}{flags}</span>
+                            </div>
+                            <div class="flex shrink-0 items-center gap-1">{edit_button}</div>
+                        </div>"##,
+                        name = html_escape(&source.name),
+                        local = source.local,
+                        local_badge = local_badge,
+                        url_html = url_html,
+                        credential = credential,
+                        flags = flags,
+                        edit_button = edit_button,
+                    );
+                }
+                html.push_str("</div>");
+            }
+            if !view.overridden {
+                let modal_id = format!("upstream-add-modal-{}-g{}", view.format, group_idx);
+                let _ = write!(
+                    html,
+                    r##"<div class="mt-2 mb-3 flex items-center justify-end">{}</div>"##,
+                    modal_open_button(&modal_id, t.add_source, ADD_BUTTON_CLASS)
+                );
+                modals.push_str(&render_add_modal(
+                    view,
+                    &view.format,
+                    Some(("prefix", repo_name)),
+                    &modal_id,
+                    t.upstream_add_source_title,
+                    t.add_source,
+                    lang,
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str(&render_rules_section(view, lang, t, &mut modals));
     } else {
         if view.sources.is_empty() {
             let _ = write!(
@@ -2625,8 +2906,9 @@ fn render_upstream_panel(
                 &view.format,
                 None,
                 &modal_id,
+                t.upstream_add_title,
+                t.add_upstream,
                 lang,
-                t,
             ));
         }
         html.push_str(&render_rules_section(view, lang, t, &mut modals));
@@ -2925,10 +3207,21 @@ mod tests {
                 html.contains(&format!(r#"id="upstream-panel-{format}""#)),
                 "{format}: missing server-rendered upstream panel"
             );
+            let add_label = if matches!(format, "docker" | "rpm" | "deb") {
+                "Add Repository"
+            } else {
+                "Add Upstream"
+            };
             assert!(
-                html.contains("Add Upstream"),
-                "{format}: missing Add Upstream button"
+                html.contains(add_label),
+                "{format}: missing {add_label} button"
             );
+            if matches!(format, "docker" | "rpm" | "deb") {
+                assert!(
+                    html.contains("Add Source"),
+                    "{format}: missing Add Source button"
+                );
+            }
             assert!(
                 html.contains(&format!("/api/ui/upstreams/{format}")),
                 "{format}: missing panel endpoint"
@@ -2994,6 +3287,11 @@ mod tests {
         let (status, html) = get(&ctx, "/ui/raw").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!html.contains("Add Upstream"), "raw has no upstream button");
+        assert!(
+            !html.contains("Add Repository"),
+            "raw has no repository button"
+        );
+        assert!(!html.contains("Add Source"), "raw has no source button");
         assert!(!html.contains("upstream-panel-raw"), "raw has no panel");
         assert!(
             !html.contains("data-source-name="),
@@ -3063,7 +3361,12 @@ mod tests {
         let write_auth = admin_token(&ctx, Role::Write);
         let (status, html) = request(&ctx, Method::GET, "/ui/docker", Some(&write_auth), "").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(!html.contains("Add Upstream"), "write token sees no button");
+        assert!(
+            !html.contains("Add Upstream")
+                && !html.contains("Add Repository")
+                && !html.contains("Add Source"),
+            "write token sees no button"
+        );
         assert!(
             !html.contains("upstream-panel-docker"),
             "write token sees no panel"
@@ -3071,7 +3374,8 @@ mod tests {
         let admin_auth = admin_token(&ctx, Role::Admin);
         let (status, html) = request(&ctx, Method::GET, "/ui/docker", Some(&admin_auth), "").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(html.contains("Add Upstream"), "admin sees the button");
+        assert!(html.contains("Add Repository"), "admin sees the button");
+        assert!(html.contains("Add Source"), "admin sees the source button");
         assert!(
             html.contains("upstream-panel-docker"),
             "admin sees the panel"
@@ -3105,6 +3409,33 @@ mod tests {
             .map(|offset| after + offset)
             .unwrap_or(html.len());
         &html[start..end]
+    }
+
+    fn repo_group_slice<'a>(panel: &'a str, repo: &str) -> &'a str {
+        let marker = if repo.is_empty() {
+            r#"<div class="upstream-repo-group mb-4" data-repo-name="" data-repo-default="true">"#
+                .to_string()
+        } else {
+            format!(
+                r#"<div class="upstream-repo-group mb-4" data-repo-name="{repo}" data-repo-default="false">"#
+            )
+        };
+        let start = panel
+            .find(&marker)
+            .unwrap_or_else(|| panic!("repository group {repo:?} missing from panel: {panel}"));
+        let after = start + marker.len();
+        let mut end = panel.len();
+        for needle in [
+            r#"<div class="upstream-repo-group"#,
+            r#"class="upstream-rules"#,
+            r#"<div id="upstream-"#,
+            "<script>",
+        ] {
+            if let Some(offset) = panel[after..].find(needle) {
+                end = end.min(after + offset);
+            }
+        }
+        &panel[start..end]
     }
 
     fn source_row<'a>(panel: &'a str, name: &str) -> &'a str {
@@ -3665,7 +3996,9 @@ mod tests {
             "group add modal carries the hidden group field: {add_modal}"
         );
         assert!(add_modal.contains(r#"name="url""#));
-        assert!(add_modal.contains("Add upstream source"));
+        assert!(!add_modal.contains(r#"id="field-group""#));
+        assert!(add_modal.contains("Add source"));
+        assert!(add_modal.contains("Add Source"));
         assert!(
             !panel.contains("Package source rules"),
             "rpm has no package rules section"
@@ -3747,6 +4080,386 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_panel_creates_new_deb_and_rpm_repositories() {
+        let _lock = crate::test_env::env_lock();
+        let file = config_file(
+            "[rpm]\n[rpm.proxies]\nfedora = \"https://rpm.example/fedora\"\n\
+             [deb]\n[deb.proxies]\ndebian = \"https://deb.example/debian\"\n",
+        );
+        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
+        let ctx = create_test_context_with_config(|_| {});
+        let cases = [
+            (
+                "rpm",
+                "fedora",
+                "ubuntu",
+                "https%3A%2F%2Fubuntu.example%2Frpm",
+                "https://ubuntu.example/rpm",
+                "https%3A%2F%2Fmirror.example%2Frpm",
+                "https://mirror.example/rpm",
+            ),
+            (
+                "deb",
+                "debian",
+                "ubuntu",
+                "https%3A%2F%2Fubuntu.example%2Fdeb",
+                "https://ubuntu.example/deb",
+                "https%3A%2F%2Fmirror.example%2Fdeb",
+                "https://mirror.example/deb",
+            ),
+        ];
+        for (format, existing_repo, new_repo, encoded_url, url, encoded_source_url, source_url) in
+            cases
+        {
+            let (status, panel) = get(&ctx, &format!("/api/ui/upstreams/{format}?lang=en")).await;
+            assert_eq!(status, StatusCode::OK, "{panel}");
+            let repo_button = format!(r#"data-open-modal="upstream-add-repo-modal-{format}""#);
+            assert!(
+                panel.contains(&repo_button),
+                "{format}: missing Add Repository button: {panel}"
+            );
+            let repo_modal = modal_slice(&panel, &format!("upstream-add-repo-modal-{format}"));
+            assert!(repo_modal.contains("Add repository"));
+            assert!(repo_modal.contains("Add Repository"));
+            assert!(
+                repo_modal.contains(
+                    r#"<input type="text" id="field-group" name="group" value="" placeholder="Repository name" required"#
+                ),
+                "{format}: repository modal group must be required: {repo_modal}"
+            );
+            assert!(repo_modal.contains(">Repository</label>"));
+            for field in [
+                r#"name="url""#,
+                r#"name="auth""#,
+                r#"name="name""#,
+                r#"name="ignore_version""#,
+                r#"name="explicit""#,
+            ] {
+                assert!(
+                    repo_modal.contains(field),
+                    "{format}: repository modal missing {field}: {repo_modal}"
+                );
+            }
+            assert!(
+                !repo_modal.contains(r#"type="hidden" name="group""#),
+                "{format}: repository modal must not hide group"
+            );
+            assert!(repo_modal.contains(&format!("/api/ui/upstreams/{format}")));
+            let add_source_modal = modal_slice(&panel, &format!("upstream-add-modal-{format}-g0"));
+            assert!(add_source_modal.contains("Add source"));
+            assert!(add_source_modal.contains("Add Source"));
+            assert!(add_source_modal.contains(&format!(
+                r#"<input type="hidden" name="group" value="{existing_repo}">"#
+            )));
+            assert!(!add_source_modal.contains(r#"id="field-group""#));
+            assert!(add_source_modal.contains(r#"name="url""#));
+
+            let (status, panel) = request(
+                &ctx,
+                Method::POST,
+                &format!("/api/ui/upstreams/{format}"),
+                None,
+                &format!("lang=en&group={new_repo}&url={encoded_url}&name={new_repo}-official"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{panel}");
+            assert!(
+                panel.contains(&format!(r#"data-repo-name="{new_repo}""#)),
+                "{format}: new repository group missing: {panel}"
+            );
+            let group = repo_group_slice(&panel, new_repo);
+            assert!(group.contains(&format!(r#"data-source-name="{new_repo}-official""#)));
+            assert!(group.contains(url));
+            assert!(group.contains("Add Source"));
+
+            let second_url = format!("{encoded_url}2");
+            let second_plain = format!("{url}2");
+            let (status, panel) = request(
+                &ctx,
+                Method::POST,
+                &format!("/api/ui/upstreams/{format}"),
+                None,
+                &format!("lang=en&group=kubernetes&url={second_url}&name=kubernetes-official"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{panel}");
+            assert!(panel.contains(r#"data-repo-name="kubernetes""#));
+            assert!(panel.contains(&second_plain));
+
+            let (status, panel) = request(
+                &ctx,
+                Method::POST,
+                &format!("/api/ui/upstreams/{format}"),
+                None,
+                &format!(
+                    "lang=en&group={new_repo}&url={encoded_source_url}&name={new_repo}-mirror"
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{panel}");
+            let group = repo_group_slice(&panel, new_repo);
+            assert!(group.contains(&format!(r#"data-source-name="{new_repo}-official""#)));
+            assert!(group.contains(&format!(r#"data-source-name="{new_repo}-mirror""#)));
+            assert!(group.contains(source_url));
+            assert!(
+                panel.contains(&format!(
+                    r#"<input type="hidden" name="group" value="{new_repo}">"#
+                )),
+                "{format}: per-group add source modal hides the new repository name: {panel}"
+            );
+            let cfg = parse_config(&file.path);
+            match format {
+                "rpm" => {
+                    assert_eq!(cfg.rpm.proxies["fedora"].entries().len(), 1);
+                    assert_eq!(
+                        cfg.rpm
+                            .proxies
+                            .get(new_repo)
+                            .expect("new rpm repository")
+                            .entries()
+                            .len(),
+                        2
+                    );
+                    assert!(cfg.rpm.proxies.contains_key("kubernetes"));
+                }
+                "deb" => {
+                    assert_eq!(cfg.deb.proxies["debian"].entries().len(), 1);
+                    assert_eq!(
+                        cfg.deb
+                            .proxies
+                            .get(new_repo)
+                            .expect("new deb repository")
+                            .entries()
+                            .len(),
+                        2
+                    );
+                    assert!(cfg.deb.proxies.contains_key("kubernetes"));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_panel_groups_docker_sources_by_prefix() {
+        let _lock = crate::test_env::env_lock();
+        let file = config_file(
+            "[docker]\nupstreams = [\n\
+             { url = \"https://k8s.example/\", prefix = \"k8s\", name = \"k8s-official\" },\n\
+             { url = \"https://daocloud.example/\", name = \"daocloud\" },\n\
+             { url = \"https://official.example/\", name = \"official\" },\n\
+             ]\n",
+        );
+        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
+        let ctx = create_test_context_with_config(|_| {});
+        let (status, panel) = get(&ctx, "/api/ui/upstreams/docker?lang=en").await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+
+        assert!(
+            panel.contains(r#"data-open-modal="upstream-add-repo-modal-docker""#),
+            "top Add Repository button: {panel}"
+        );
+        assert!(panel.contains("Add Repository"));
+        let repo_modal = modal_slice(&panel, "upstream-add-repo-modal-docker");
+        assert!(repo_modal.contains("Add repository"));
+        assert!(repo_modal.contains("Add Repository"));
+        assert!(repo_modal.contains(">Repository name</label>"));
+        assert!(
+            repo_modal.contains(
+                r#"<input type="text" id="field-prefix" name="prefix" value="" required"#
+            ),
+            "prefix must be required in the Add Repository modal: {repo_modal}"
+        );
+        assert!(
+            !repo_modal.contains(r#"type="hidden" name="prefix""#),
+            "Add Repository modal has no hidden prefix: {repo_modal}"
+        );
+        for field in [
+            r#"name="url""#,
+            r#"name="auth""#,
+            r#"name="name""#,
+            r#"name="ignore_version""#,
+            r#"name="explicit""#,
+            r#"name="namespace""#,
+            r#"name="namespaces""#,
+            r#"name="metadata_ttl""#,
+        ] {
+            assert!(
+                repo_modal.contains(field),
+                "docker repository modal missing {field}: {repo_modal}"
+            );
+        }
+        assert!(repo_modal.contains("/api/ui/upstreams/docker"));
+
+        let default_group = repo_group_slice(&panel, "");
+        assert!(default_group.contains("Docker Hub"));
+        assert!(default_group.contains("fallback chain"));
+        for source in ["local", "daocloud", "official"] {
+            assert!(
+                default_group.contains(&format!(r#"data-source-name="{source}""#)),
+                "default docker repository missing {source}: {default_group}"
+            );
+        }
+        assert!(
+            !default_group.contains(r#"data-source-name="k8s-official""#),
+            "prefixed source must not be in the default repository: {default_group}"
+        );
+        assert!(default_group.contains(r#"data-open-modal="upstream-add-modal-docker-g0""#));
+        assert!(default_group.contains("Add Source"));
+
+        let k8s_group = repo_group_slice(&panel, "k8s");
+        assert!(k8s_group.contains(">k8s</h3>"));
+        assert!(k8s_group.contains(r#"data-source-name="k8s-official""#));
+        assert!(!k8s_group.contains(r#"data-source-name="daocloud""#));
+        assert!(!k8s_group.contains(r#"data-source-name="local""#));
+        assert!(k8s_group.contains(r#"data-open-modal="upstream-add-modal-docker-g1""#));
+        assert!(k8s_group.contains("Add Source"));
+
+        for name in ["local", "daocloud", "official", "k8s-official"] {
+            let row = source_row(&panel, name);
+            assert!(
+                row.contains("flex items-center justify-between gap-2 px-3 py-1.5"),
+                "docker row {name} is compact single-line: {row}"
+            );
+            assert_eq!(
+                row.matches("<button").count(),
+                1,
+                "docker row {name} has only the edit button: {row}"
+            );
+            assert!(row.contains(">Edit</button>"));
+            assert!(
+                !row.contains("<form"),
+                "docker row {name} has no inline form"
+            );
+        }
+
+        let default_modal = modal_slice(&panel, "upstream-add-modal-docker-g0");
+        assert!(default_modal.contains("Add source"));
+        assert!(default_modal.contains("Add Source"));
+        assert!(default_modal.contains(r#"<input type="hidden" name="prefix" value="">"#));
+        assert!(!default_modal.contains(r#"id="field-prefix""#));
+        assert!(default_modal.contains("/api/ui/upstreams/docker"));
+        for field in [
+            r#"name="url""#,
+            r#"name="auth""#,
+            r#"name="name""#,
+            r#"name="ignore_version""#,
+            r#"name="explicit""#,
+            r#"name="namespace""#,
+            r#"name="namespaces""#,
+            r#"name="metadata_ttl""#,
+        ] {
+            assert!(
+                default_modal.contains(field),
+                "default repository add source modal missing {field}: {default_modal}"
+            );
+        }
+
+        let k8s_modal = modal_slice(&panel, "upstream-add-modal-docker-g1");
+        assert!(k8s_modal.contains("Add source"));
+        assert!(k8s_modal.contains("Add Source"));
+        assert!(k8s_modal.contains(r#"<input type="hidden" name="prefix" value="k8s">"#));
+        assert!(!k8s_modal.contains(r#"id="field-prefix""#));
+
+        let local_modal = modal_slice(&panel, "upstream-edit-modal-docker-local");
+        assert!(local_modal.contains("/api/ui/upstreams/docker/sources/order"));
+        assert!(
+            local_modal.contains(r#"name="names" value="daocloud,k8s-official,local,official""#),
+            "local move down swaps only its group neighbour in the full order: {local_modal}"
+        );
+        assert!(local_modal.contains("Move up") && local_modal.contains("Move down"));
+
+        let k8s_edit = modal_slice(&panel, "upstream-edit-modal-docker-0");
+        assert!(k8s_edit.contains("/api/ui/upstreams/docker/0/update"));
+        assert!(k8s_edit.contains("/api/ui/upstreams/docker/0/delete"));
+        assert!(k8s_edit.contains("/api/ui/upstreams/docker/sources/order"));
+        assert!(
+            k8s_edit.contains(r#"name="names" value="local,k8s-official,daocloud,official""#),
+            "single-source group keeps the full source order: {k8s_edit}"
+        );
+
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/docker/sources/order",
+            None,
+            "lang=en&names=daocloud%2Ck8s-official%2Clocal%2Cofficial",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        let cfg = parse_config(&file.path);
+        assert_eq!(
+            cfg.docker.source_order.as_deref(),
+            Some(
+                [
+                    "daocloud".to_string(),
+                    "k8s-official".to_string(),
+                    "local".to_string(),
+                    "official".to_string()
+                ]
+                .as_slice()
+            ),
+            "group move writes the complete source order"
+        );
+        assert!(
+            panel.contains(r#"data-repo-name="k8s""#),
+            "k8s repository survives a default-repository move: {panel}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_panel_adds_docker_repository_and_prefix_sources() {
+        let _lock = crate::test_env::env_lock();
+        let file = config_file("[server]\nport = 4000\n");
+        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
+        let ctx = create_test_context_with_config(|_| {});
+
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/docker",
+            None,
+            "lang=en&prefix=quay&url=https%3A%2F%2Fquay.example%2F&name=quay-official&metadata_ttl=120",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        let quay_group = repo_group_slice(&panel, "quay");
+        assert!(quay_group.contains(r#"data-source-name="quay-official""#));
+        assert!(quay_group.contains("https://quay.example/"));
+
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/docker",
+            None,
+            "lang=en&prefix=quay&url=https%3A%2F%2Fquay-mirror.example%2F&name=quay-mirror",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        let quay_group = repo_group_slice(&panel, "quay");
+        assert!(quay_group.contains(r#"data-source-name="quay-official""#));
+        assert!(quay_group.contains(r#"data-source-name="quay-mirror""#));
+        let default_group = repo_group_slice(&panel, "");
+        assert!(default_group.contains(r#"data-source-name="local""#));
+        assert!(!default_group.contains(r#"data-source-name="quay-official""#));
+        let quay_modal = modal_slice(&panel, "upstream-add-modal-docker-g1");
+        assert!(quay_modal.contains(r#"<input type="hidden" name="prefix" value="quay">"#));
+        assert!(!quay_modal.contains(r#"id="field-prefix""#));
+        let cfg = parse_config(&file.path);
+        let prefixes: Vec<Option<String>> = cfg
+            .docker
+            .upstreams
+            .iter()
+            .map(|upstream| upstream.prefix.clone())
+            .collect();
+        assert_eq!(
+            prefixes,
+            vec![Some("quay".to_string()), Some("quay".to_string())],
+            "both sources share the quay repository prefix"
+        );
+    }
+
+    #[tokio::test]
     async fn upstream_panel_is_read_only_when_env_overrides_the_list() {
         let _lock = crate::test_env::env_lock();
         let file = config_file("[server]\nport = 4000\n");
@@ -3803,7 +4516,7 @@ mod tests {
                 "Restart required",
                 "Applies on SIGHUP",
                 "Read-only",
-                "Add Upstream",
+                "Add Repository",
                 "Upstream sources",
                 "Local hosting",
                 "Package source rules",
@@ -3822,7 +4535,7 @@ mod tests {
                 "Требуется перезапуск",
                 "Применяется по SIGHUP",
                 "Только чтение",
-                "Добавить upstream",
+                "Добавить репозиторий",
                 "Источники upstream",
                 "Локальное хранилище",
                 "Правила источников пакетов",
@@ -3841,7 +4554,7 @@ mod tests {
                 "需重启",
                 "SIGHUP 生效",
                 "只读",
-                "添加上游源",
+                "添加仓库",
                 "上游源",
                 "本地托管",
                 "包源规则",
@@ -3883,7 +4596,7 @@ mod tests {
             assert!(settings.contains(readonly), "{lang}: readonly marker");
             let (status, page) = get(&ctx, &format!("/ui/docker?lang={lang}")).await;
             assert_eq!(status, StatusCode::OK, "{lang}");
-            assert!(page.contains(add), "{lang}: add upstream button");
+            assert!(page.contains(add), "{lang}: add repository button");
             assert!(
                 page.contains(local_label),
                 "{lang}: local label on format page"
@@ -3901,6 +4614,18 @@ mod tests {
                 _ => Lang::En,
             };
             let t = get_translations(parsed);
+            assert!(
+                page.contains(t.add_source),
+                "{lang}: add source button on docker page"
+            );
+            assert!(
+                page.contains(t.upstream_docker_default_title),
+                "{lang}: docker default repository title"
+            );
+            assert!(
+                page.contains(t.upstream_docker_default_hint),
+                "{lang}: docker default repository hint"
+            );
             assert!(
                 panel.contains(t.upstream_edit_title),
                 "{lang}: edit modal title"
@@ -3969,6 +4694,78 @@ mod tests {
                 "{lang:?}: rule add title"
             );
             assert_eq!(t.upstream_close, close, "{lang:?}: close label");
+        }
+    }
+
+    #[test]
+    fn repository_and_source_labels_exist_in_all_languages() {
+        let expectations = [
+            (
+                Lang::En,
+                "Add Repository",
+                "Add repository",
+                "Repository name",
+                "Add Source",
+                "Add source",
+                "Docker Hub",
+                "fallback chain",
+            ),
+            (
+                Lang::Ru,
+                "Добавить репозиторий",
+                "Добавить репозиторий",
+                "Имя репозитория",
+                "Добавить источник",
+                "Добавить источник",
+                "Docker Hub",
+                "резервная цепочка",
+            ),
+            (
+                Lang::Zh,
+                "添加仓库",
+                "添加仓库",
+                "仓库名",
+                "添加源",
+                "添加源",
+                "Docker Hub",
+                "默认仓库",
+            ),
+        ];
+        for (
+            lang,
+            add_repository,
+            add_repository_title,
+            repository_name,
+            add_source,
+            add_source_title,
+            docker_default_title,
+            docker_default_hint,
+        ) in expectations
+        {
+            let t = get_translations(lang);
+            assert_eq!(t.add_repository, add_repository, "{lang:?}: add repository");
+            assert_eq!(
+                t.upstream_add_repository_title, add_repository_title,
+                "{lang:?}: add repository modal title"
+            );
+            assert_eq!(
+                t.upstream_repository_name, repository_name,
+                "{lang:?}: repository name label"
+            );
+            assert_eq!(t.add_source, add_source, "{lang:?}: add source");
+            assert_eq!(
+                t.upstream_add_source_title, add_source_title,
+                "{lang:?}: add source modal title"
+            );
+            assert_eq!(
+                t.upstream_docker_default_title, docker_default_title,
+                "{lang:?}: docker default repository title"
+            );
+            assert!(
+                t.upstream_docker_default_hint.contains(docker_default_hint),
+                "{lang:?}: docker default repository hint: {}",
+                t.upstream_docker_default_hint
+            );
         }
     }
 

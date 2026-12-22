@@ -165,12 +165,18 @@ that value again instead of being ignored.
 **Upstream sources** are edited where the formats live: every format page always shows
 its source list (all formats but raw), with add, edit, delete and move controls for
 each source — including the built-in `local` source — and an editor for the
-`package_sources` rules (add and delete rules, ordered by declaration). Editing a
-source sets its `name`, `ignore_version` and `explicit` flags and its credential; there
-is no mode drop-down. The format-specific fields are there too: npm `scopes`
-and `auth_bearer_env`, Docker `prefix`, `namespace`, `namespaces` and `metadata_ttl`,
-and the rpm/deb repository groups. Upstream edits are written to the configuration
-file and marked restart required.
+`package_sources` rules (add, edit and delete rules, ordered by declaration). Rows are
+compact and single-line; their Edit button opens a dialog that also carries move and
+delete, and an Add button below each list (and below the rules) opens the add form in a
+dialog. Editing a source sets its `name`, `ignore_version` and `explicit` flags and its
+credential; there is no mode drop-down. The format-specific fields are there too: npm
+`scopes` and `auth_bearer_env`, Docker `prefix`, `namespace`, `namespaces` and
+`metadata_ttl`, and the rpm/deb repository groups. rpm, deb and Docker have an Add
+Repository action at the top of the panel: rpm/deb take a repository name and its first
+source (`/rpm/{repo}/`, `/deb/{repo}/`); Docker groups sources by `prefix` into named
+repositories (each group has its own Add Source, and the sources without a prefix plus
+`local` form the default Docker Hub repository). Upstream edits are written to the
+configuration file and marked restart required.
 
 **The admin API** (admin token, same gate as the other `/api/v1/admin/*` routes):
 
@@ -270,21 +276,34 @@ default); the formats that had only a legacy `proxy` are switched off by writing
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
-| `[[docker.upstreams]]` | `NORA_DOCKER_PROXIES` (`NORA_DOCKER_UPSTREAMS` is deprecated) | `https://registry-1.docker.io` | Upstream registries, each `{ url, auth, namespace, prefix, namespaces, metadata_ttl, name, ignore_version, explicit }`; env form `url\|auth\|prefix\|ns1;ns2,...` (source flags are config.toml only) |
+| `[[docker.upstreams]]` | `NORA_DOCKER_PROXIES` (`NORA_DOCKER_UPSTREAMS` is deprecated) | `https://registry-1.docker.io` | Upstream registries, each `{ url, auth, namespace, prefix, namespaces, metadata_ttl, name, ignore_version, explicit }`; entries sharing a `prefix` form one named repository; env form `url\|auth\|prefix\|ns1;ns2,...` (source flags are config.toml only) |
 | `metadata_ttl` | `NORA_DOCKER_METADATA_TTL` | `-1` | Tag staleness window; also bounds the ranking cache (a positive value, else the longest positive per-upstream `metadata_ttl`; with none positive every request probes) |
 
-**Version source.** A fallback-chain candidate's version is the highest tag that its
+**Named repositories.** `prefix` names a repository in NORA's Docker endpoint: every
+`[[docker.upstreams]]` entry with the same `prefix` is a source of that repository (for
+example `k8s` = `https://registry.k8s.io` plus a mirror), and `/v2/{prefix}/{image}` asks
+it for `{image}` with the prefix stripped. Each entry keeps its own URL, credentials,
+namespace and source settings. A repository with one upstream is asked directly and is
+not probed; a repository with several upstreams is ranked like the fallback chain.
+
+**Version source.** A ranked candidate's version is the highest tag that its
 `GET /v2/{name}/tags/list` lists and that parses as SemVer (a leading `v` is
 accepted); tags that do not parse (`latest`, for example) take no part in the
 ranking. The ranking is per repository name.
 
-**Routing comes first.** A name bound by a `prefix`, `namespaces` or registry host is
-asked of its owner only and is never ranked or sent to another upstream. Only the
-fallback chain (the upstreams without `namespaces` and without a `prefix`, in effective
-source order) takes part in the ranking, where `local` is an anchor at its `source_order` position. The
-upstream part of `/v2/{name}/tags/list` is the elected winner's tags only (not merged
-with another upstream's); local copies are still listed. A cached fallback-chain copy
-may live under any chain upstream's namespace, and its recorded origin is preferred.
+**Routing comes first.** A name bound by `namespaces` or a registry host is asked of
+its owner only and is never ranked or sent to another upstream. A `prefix`-named
+repository is asked only of the upstreams sharing that prefix (never of another
+prefix or of the fallback chain); when it has several, they rank by version as above,
+where `local` and `ignore_version` entries are anchors at their `source_order` position,
+and `source_order`, `package_sources` and `ignore_version` apply within the repository.
+The fallback chain (the upstreams without `namespaces` and without a `prefix`, in
+effective source order) serves names no prefix, namespace or host routes, and ranks the
+same way; an upstream with a `prefix` is not part of the fallback chain. The upstream
+part of `/v2/{name}/tags/list` is the elected winner's tags only (not merged with
+another upstream's); local copies are still listed. A cached copy of a ranked repository
+or fallback-chain name may live under any of its upstreams' namespaces, and its
+recorded origin is preferred.
 
 ### Known Limitations
 - Max 2-level image path: `org/image:tag` works, `org/sub/path/image:tag` returns 404
