@@ -201,7 +201,7 @@ impl Canonical {
     ) -> Vec<&'a crate::config::DockerUpstream> {
         match &self.route {
             Route::Upstream(idx) => vec![&upstreams[*idx]],
-            Route::Chain => upstreams.iter().filter(|u| !u.is_bound()).collect(),
+            Route::Chain => upstreams.iter().filter(|u| u.in_fallback_chain()).collect(),
             Route::UnknownHost(host) => {
                 tracing::info!(
                     host = %host,
@@ -266,7 +266,7 @@ pub(crate) fn canonicalize(
     let fallback_ns = || {
         upstreams
             .iter()
-            .find(|u| !u.is_bound())
+            .find(|u| u.in_fallback_chain())
             .map(|u| u.resolved_namespace())
     };
 
@@ -418,12 +418,12 @@ fn docker_plan_sources<'a>(state: &'a AppState, c: &Canonical) -> Vec<DockerPlan
         let index = source.upstream_index?;
         let allowed = match &c.route {
             Route::Upstream(owner) => index == *owner,
-            Route::Chain => !state
+            Route::Chain => state
                 .config
                 .docker
                 .upstreams
                 .get(index)
-                .is_some_and(|upstream| upstream.is_bound()),
+                .is_none_or(|upstream| upstream.in_fallback_chain()),
             Route::UnknownHost(_) => false,
         };
         if !allowed {
@@ -14871,6 +14871,45 @@ mod integration_tests {
         assert!(!c.denied);
     }
 
+    /// A `prefix`-routed registry is reached by its prefix or its host only: it is not part
+    /// of the fallback chain, so a bare Docker Hub name is never probed against it nor
+    /// answered by its image of the same name.
+    #[test]
+    fn test_canonicalize_prefix_upstream_is_not_in_the_fallback_chain() {
+        let mut prefix = crate::config::DockerUpstream {
+            url: "https://ghcr.io".to_string(),
+            prefix: Some("ghcr".to_string()),
+            ..Default::default()
+        };
+        prefix.name = Some("ghcr".to_string());
+        let hub = crate::config::DockerUpstream {
+            url: "https://registry-1.docker.io".to_string(),
+            namespace: Some("docker.io".to_string()),
+            ..Default::default()
+        };
+        let upstreams = vec![hub, prefix];
+        let cfg = docker_config_allow(upstreams.clone());
+
+        let bare = super::canonicalize("library/nginx", &cfg);
+        assert_eq!(bare.name, "library/nginx");
+        assert_eq!(bare.namespace.as_deref(), Some("docker.io"));
+        let tried: Vec<_> = bare
+            .upstreams_to_try(&upstreams)
+            .into_iter()
+            .map(|u| u.url.as_str())
+            .collect();
+        assert_eq!(tried, vec!["https://registry-1.docker.io"]);
+
+        let routed = super::canonicalize("ghcr/stefanprodan/podinfo", &cfg);
+        assert_eq!(routed.name, "stefanprodan/podinfo");
+        let tried: Vec<_> = routed
+            .upstreams_to_try(&upstreams)
+            .into_iter()
+            .map(|u| u.url.as_str())
+            .collect();
+        assert_eq!(tried, vec!["https://ghcr.io"]);
+    }
+
     #[test]
     fn test_canonicalize_hostname_detection() {
         let upstreams = vec![crate::config::DockerUpstream {
@@ -15004,10 +15043,10 @@ mod integration_tests {
         assert_eq!(targets[0].url, "https://ghcr.io");
         assert!(!c1.denied);
 
-        // No prefix match → all upstreams (allow mode)
+        // No prefix match → the fallback chain; both upstreams are prefix-routed, so none.
         let c2 = super::canonicalize("library/nginx", &cfg);
         assert_eq!(c2.name, "library/nginx");
-        assert_eq!(c2.upstreams_to_try(&upstreams).len(), 2);
+        assert!(c2.upstreams_to_try(&upstreams).is_empty());
         assert!(!c2.denied);
     }
 
@@ -15107,7 +15146,8 @@ mod integration_tests {
     fn test_canonicalize_namespaces_decision_table() {
         let upstreams = bound_upstreams();
         let harbor = vec!["https://harbor.example"];
-        let chain = vec!["https://ghcr.io", "https://registry-1.docker.io"];
+        // ghcr carries a prefix: it is reached by its prefix or host only, not as a fallback.
+        let chain = vec!["https://registry-1.docker.io"];
         let ghcr = vec!["https://ghcr.io"];
         #[rustfmt::skip]
         let rows: &[(&str, bool, &str, &[&str], &str, bool)] = &[
@@ -15117,14 +15157,14 @@ mod integration_tests {
             ("team-b/x/y",           false, "team-b/x/y",        &harbor,   "harbor.example", false),
             ("ops/tool",             false, "ops/tool",          &harbor,   "harbor.example", false),
             // not owned: a mask holds for the whole first segment only
-            ("opsx/tool",            false, "opsx/tool",         &chain,    "ghcr.io", false),
-            ("teamx/service",        false, "teamx/service",     &chain,    "ghcr.io", false),
+            ("opsx/tool",            false, "opsx/tool",         &chain,    "docker.io", false),
+            ("teamx/service",        false, "teamx/service",     &chain,    "docker.io", false),
             // a single-segment name has no namespace: Docker Hub's library/ path
-            ("team-a",               false, "team-a",            &chain,    "ghcr.io", false),
-            ("nginx",                false, "nginx",             &chain,    "ghcr.io", false),
+            ("team-a",               false, "team-a",            &chain,    "docker.io", false),
+            ("nginx",                false, "nginx",             &chain,    "docker.io", false),
             // a public name is never asked of the private registry
-            ("aquasec/trivy",        false, "aquasec/trivy",     &chain,    "ghcr.io", false),
-            ("aquasec/trivy",        true,  "aquasec/trivy",     &chain,    "ghcr.io", true),
+            ("aquasec/trivy",        false, "aquasec/trivy",     &chain,    "docker.io", false),
+            ("aquasec/trivy",        true,  "aquasec/trivy",     &chain,    "docker.io", true),
             // an explicit prefix is an explicit choice of upstream, and goes first
             ("ghcr/team-a/service",  false, "team-a/service",    &ghcr,     "ghcr.io", false),
             // an unknown host never reaches the private registry: see the #1195 table
@@ -15159,7 +15199,7 @@ mod integration_tests {
         let cfg = docker_config_allow(upstreams.clone());
         let c = super::canonicalize("library/nginx", &cfg);
         assert_eq!(c.namespace.as_deref(), Some("docker.io"));
-        assert_eq!(c.upstreams_to_try(&upstreams).len(), 2);
+        assert_eq!(c.upstreams_to_try(&upstreams).len(), 1);
         let c = super::canonicalize("team-a/service", &cfg);
         assert_eq!(c.namespace.as_deref(), Some("harbor.example"));
     }

@@ -280,8 +280,8 @@ ranking. The ranking is per repository name.
 
 **Routing comes first.** A name bound by a `prefix`, `namespaces` or registry host is
 asked of its owner only and is never ranked or sent to another upstream. Only the
-fallback chain (the upstreams without `namespaces`, in effective source order) takes
-part in the ranking, where `local` is an anchor at its `source_order` position. The
+fallback chain (the upstreams without `namespaces` and without a `prefix`, in effective
+source order) takes part in the ranking, where `local` is an anchor at its `source_order` position. The
 upstream part of `/v2/{name}/tags/list` is the elected winner's tags only (not merged
 with another upstream's); local copies are still listed. A cached fallback-chain copy
 may live under any chain upstream's namespace, and its recorded origin is preferred.

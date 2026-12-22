@@ -125,6 +125,15 @@ impl DockerUpstream {
         !self.namespaces.is_empty()
     }
 
+    /// Whether a bare image name (one with no routing prefix, bound namespace or registry host)
+    /// may be asked of this upstream: the fallback chain is the upstreams that neither own
+    /// namespaces nor are selected by a `prefix`. A prefix-routed registry is reached by its
+    /// prefix or its host only, so a Docker Hub pull is never answered by, or probed against,
+    /// another registry's image of the same name.
+    pub fn in_fallback_chain(&self) -> bool {
+        !self.is_bound() && self.prefix.is_none()
+    }
+
     /// Whether the upstream owns a name's first path segment.
     pub fn binds(&self, first_segment: &str) -> bool {
         self.namespaces
