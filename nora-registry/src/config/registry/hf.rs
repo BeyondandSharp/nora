@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    apply_upstream_selection_env, fold_legacy_proxy, parse_proxy_entries_env,
-    proxy_entries_problems, ProxyEntry, UpstreamSelection,
+    fold_legacy_proxy, parse_proxy_entries_env, proxy_entries_problems, PackageSourceRule,
+    ProxyEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -22,8 +22,14 @@ pub struct HfConfig {
     /// Multi-upstream list; when non-empty replaces `proxy`. There is no legacy `proxy_auth`.
     #[serde(default)]
     pub proxies: Vec<ProxyEntry>,
-    #[serde(default)]
-    pub(crate) upstream_selection: UpstreamSelection,
+    /// Per-package source rules (first matching rule wins; package names are normalized by the
+    /// handler).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_sources: Vec<PackageSourceRule>,
+    /// Effective source order, including the built-in "local" source; unset means "local" first,
+    /// then the written upstream order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<Vec<String>>,
     /// Seconds for one metadata request to the upstream.
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
@@ -50,7 +56,8 @@ impl Default for HfConfig {
             enabled: false,
             proxy: default_hf_proxy(),
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 30,
             cdn_hosts: default_hf_cdn_hosts(),
         }
@@ -92,7 +99,6 @@ impl HfConfig {
         if let Ok(val) = env::var("NORA_HF_PROXIES") {
             self.proxies = parse_proxy_entries_env(&val);
         }
-        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_HF_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_HF_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_HF_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

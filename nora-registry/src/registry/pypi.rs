@@ -19,8 +19,11 @@ use crate::registry::{
     UpstreamMiss,
 };
 use crate::registry_type::RegistryType;
+use crate::sources::{candidates_for_config, Source};
 use crate::ui::components::html_escape;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::validation::ends_with_ci;
 use crate::AppState;
 use axum::{
@@ -31,6 +34,7 @@ use axum::{
     Extension, Router,
 };
 use sha2::Digest;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -151,13 +155,15 @@ async fn package_versions(
         crate::curation::RegistryType::PyPI,
         &normalized,
     );
-    let upstreams = state.config.pypi.upstreams();
     // A project imported from the operator's own registry is NORA's: neither its index nor its
     // dates are asked of an upstream, and it lists only its own files.
     let Some(records) = own_records(&state.storage, &normalized).await else {
         return crate::registry::storage_unavailable("pypi", &own_prefix(&normalized));
     };
     let hosted = records.hosted();
+    let sources = candidates_for_config(&state.config, RegistryType::PyPI, &normalized);
+    let local_in_sources = sources.iter().any(|source| source.local);
+    let local_preferred = sources.first().is_some_and(|source| source.local) && hosted;
 
     // Collect local files with their hashes and sizes. `list_with_meta` carries the
     // size from the listing itself; a per-key `stat()` is a HEAD per file on S3 and
@@ -244,9 +250,24 @@ async fn package_versions(
         state.cache_writes.spawn("pypi", task);
     }
 
+    // Local first and present: the hosted project's own index answers; no upstream is asked.
+    if local_preferred {
+        if local_files.is_empty() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return index_response(
+            &normalized,
+            &headers,
+            &local_files,
+            &local_sizes,
+            &serde_json::Map::new(),
+            &base_url,
+        );
+    }
+
     // With files of its own to answer with, the index answers within `cached_wait` however
-    // the upstreams behave (#1356): the dates and the index share one deadline, every upstream is
-    // asked at once and once. Without them it waits for the upstreams as before.
+    // the upstreams behave (#1356): the dates and the index share one deadline. Without them it
+    // waits for the upstreams as before.
     let budget =
         (!local_files.is_empty()).then(|| Instant::now() + cached_wait(&state.config.pypi));
 
@@ -254,102 +275,143 @@ async fn package_versions(
     // so the index can surface them. No-op if already cached / internal / no upstream.
     // The map is read ONCE here and threaded through to [`pep700_meta`] — re-reading
     // `dates.json` per response was a second round-trip on the hot path (#969).
-    let dates = if wants_json(&headers) && !hosted {
+    let dates = if wants_json(&headers) {
         ensure_pypi_dates_cached(&state, &normalized, budget).await
     } else {
         serde_json::Map::new()
     };
 
-    // When proxy is configured, fetch upstream index and merge with local files.
-    // This fixes the case where a cp314 wheel is cached but pip 3.10 needs to
-    // see the full upstream file list to find a compatible cp310 wheel.
-    // Fetch each configured upstream's index and merge them (#663). Precedence is
-    // the upstream order: the first upstream that lists a file wins (local files
-    // win over all upstreams). One upstream's failure or open breaker must not
-    // sink the others — skip it and serve the merge of what answered.
+    // The upstreams before the local anchor (or all upstreams when local is absent) are tried in
+    // ranked order; the first that answers provides the whole index. Cached proxy files are still
+    // merged into that answer as before, while a hosted project's own files are a source of their
+    // own and answer only when the local source is reached.
     let mut circuit_open = false;
     let mut miss = UpstreamMiss::default();
-    if !is_internal && !hosted && !upstreams.is_empty() {
-        let highest_version = state.config.upstream_selection_of(RegistryType::PyPI)
-            == crate::config::UpstreamSelection::HighestVersion;
-        let upstream_files: Vec<FileEntry> = if highest_version {
-            let ranked = match rank_pypi_upstreams(&state, &normalized).await {
-                Ok(ranked) => ranked,
-                Err(_) => return crate::upstream_client::refused_response(),
-            };
-            let indices: Vec<usize> = if ranked.is_empty() {
-                (0..upstreams.len()).collect()
-            } else {
-                ranked
-            };
-            let mut files = Vec::new();
-            for index in indices {
-                let up = &upstreams[index];
-                match fetch_one_upstream_text(&state, &normalized, index, "text/html", budget).await
-                {
-                    Ok(html) => {
-                        miss.answered();
-                        files = parse_upstream_files(&html);
-                        break;
-                    }
-                    Err(crate::registry::ProxyError::Refused) => {
-                        return crate::upstream_client::refused_response();
-                    }
-                    Err(crate::registry::ProxyError::CircuitOpen(_)) => {
-                        circuit_open = true;
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = ?e, package = %normalized, upstream = %up.url(), "PyPI upstream index fetch failed, trying next ranked upstream");
-                        miss.record(&e);
-                    }
-                }
-            }
-            files
-        } else {
-            let mut upstream_files: Vec<FileEntry> = Vec::new();
-            let texts = fetch_upstream_texts(&state, &normalized, "text/html", budget).await;
-            for (up, text) in upstreams.iter().zip(texts) {
-                match text {
-                    Ok(html) => {
-                        miss.answered();
-                        upstream_files.extend(parse_upstream_files(&html));
-                    }
-                    Err(crate::registry::ProxyError::CircuitOpen(_)) => {
-                        circuit_open = true;
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = ?e, package = %normalized, upstream = %up.url(), "PyPI upstream index fetch failed, skipping");
-                        miss.record(&e);
-                        continue;
-                    }
-                }
-            }
-            upstream_files
+    if !is_internal && sources.iter().any(|source| source.upstream_index.is_some()) {
+        let selection = match pypi_rank_sources(&state, &normalized, budget, hosted).await {
+            Ok(selection) => selection,
+            Err(_) => return crate::upstream_client::refused_response(),
         };
-        let merged = merge_file_lists(upstream_files, &local_files);
-        if !merged.is_empty() {
-            return if wants_json(&headers) {
-                let pep700 = pep700_meta(&merged, &local_sizes, &dates);
-                versions_json_response(&normalized, &merged, &base_url, &pep700)
-            } else {
-                versions_html_response(&normalized, &merged, &base_url)
+        let local_position = if hosted && local_in_sources {
+            selection.chain.iter().position(|&index| {
+                selection
+                    .sources
+                    .get(index)
+                    .is_some_and(|source| source.local)
+            })
+        } else {
+            None
+        };
+        let upstream_chain: Vec<usize> = match local_position {
+            Some(position) => selection.chain[..position].to_vec(),
+            None => selection
+                .chain
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    selection
+                        .sources
+                        .get(index)
+                        .is_some_and(|source| source.upstream_index.is_some())
+                })
+                .collect(),
+        };
+        for index in upstream_chain {
+            let Some(source) = selection.sources.get(index) else {
+                continue;
             };
+            let Some(upstream_index) = source.upstream_index else {
+                continue;
+            };
+            let upstream_url = state
+                .config
+                .pypi
+                .upstreams()
+                .get(upstream_index)
+                .map(|up| up.url().to_string())
+                .unwrap_or_default();
+            let text_result = match selection.probe_texts.get(&upstream_index) {
+                Some(text) => Ok(text.clone()),
+                None => {
+                    fetch_one_upstream_text(
+                        &state,
+                        &normalized,
+                        upstream_index,
+                        "text/html",
+                        budget,
+                    )
+                    .await
+                }
+            };
+            match text_result {
+                Ok(text) => {
+                    miss.answered();
+                    let upstream_files = parse_index_files(&text);
+                    let files = if hosted {
+                        upstream_files
+                    } else {
+                        merge_file_lists(upstream_files, &local_files)
+                    };
+                    // An answered index without any file is no listing to serve from a proxy; a
+                    // later ranked source or the local fallback may still answer (a cold miss is
+                    // 404 when an upstream said so).
+                    if files.is_empty() && !hosted {
+                        continue;
+                    }
+                    return index_response(
+                        &normalized,
+                        &headers,
+                        &files,
+                        &local_sizes,
+                        &dates,
+                        &base_url,
+                    );
+                }
+                Err(crate::registry::ProxyError::Refused) => {
+                    return crate::upstream_client::refused_response();
+                }
+                Err(crate::registry::ProxyError::CircuitOpen(_)) => {
+                    circuit_open = true;
+                }
+                Err(e) => {
+                    tracing::debug!(error = ?e, package = %normalized, upstream = %upstream_url, "PyPI upstream index fetch failed, trying next ranked upstream");
+                    miss.record(&e);
+                }
+            }
+        }
+        // The local hosted source is next in the ranking: its own files answer when present.
+        if hosted && local_position.is_some() {
+            if local_files.is_empty() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            return index_response(
+                &normalized,
+                &headers,
+                &local_files,
+                &local_sizes,
+                &dates,
+                &base_url,
+            );
         }
     }
 
-    // Local files only — degrade gracefully when upstreams list nothing or are down.
-    if !local_files.is_empty() {
-        return if wants_json(&headers) {
-            let pep700 = pep700_meta(&local_files, &local_sizes, &dates);
-            versions_json_response(&normalized, &local_files, &base_url, &pep700)
-        } else {
-            versions_html_response(&normalized, &local_files, &base_url)
-        };
+    // Proxy-cached local files only — degrade gracefully when upstreams list nothing or are down.
+    // A hosted project's own files are its local source, not a proxy cache: they answer only when
+    // that source was reached above (or local was preferred at the top).
+    if !local_files.is_empty() && !hosted {
+        return index_response(
+            &normalized,
+            &headers,
+            &local_files,
+            &local_sizes,
+            &dates,
+            &base_url,
+        );
     }
 
-    // A hosted project with no file left lists nothing; the upstream was not asked.
-    if hosted {
+    // A hosted project whose local source was not selected and an upstream was not asked lists
+    // nothing.
+    if hosted && !sources.iter().any(|source| source.upstream_index.is_some()) {
         return StatusCode::NOT_FOUND.into_response();
     }
 
@@ -379,6 +441,70 @@ async fn package_versions(
 // ============================================================================
 // Download
 // ============================================================================
+
+/// Serve a locally stored distribution file as a cache hit.
+#[allow(clippy::too_many_arguments)]
+async fn serve_cached_pypi_file(
+    state: &AppState,
+    normalized: &str,
+    name: &str,
+    filename: &str,
+    version: Option<&str>,
+    data: axum::body::Bytes,
+    publish_date: Option<i64>,
+    q_mode: crate::digest_quarantine::QuarantineMode,
+    q_secs: i64,
+) -> Response {
+    // Curation integrity verification (issue #189)
+    if let Some(response) = crate::curation::verify_integrity(
+        &state.curation().curation_engine,
+        crate::curation::RegistryType::PyPI,
+        normalized,
+        version,
+        &data,
+    ) {
+        return response;
+    }
+
+    state.metrics.record_download("pypi");
+    state.metrics.record_cache_hit("pypi");
+    state.activity.push(ActivityEntry::new(
+        ActionType::CacheHit,
+        format!("{name}/{filename}"),
+        crate::registry_type::RegistryType::PyPI,
+        "CACHE",
+    ));
+    state
+        .audit
+        .log(AuditEntry::new("cache_hit", "proxy", "", "pypi", ""));
+
+    if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+        &state.digest_store,
+        "pypi",
+        &data,
+        &q_mode,
+        q_secs,
+        "cache",
+        crate::digest_quarantine::first_seen_seed(
+            state.config.server.trust_upstream_dates,
+            publish_date,
+        ),
+    ) {
+        return resp;
+    }
+
+    let content_type = pypi_content_type(filename);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::ACCEPT_RANGES, "bytes"),
+        ],
+        data,
+    )
+        .into_response()
+}
 
 /// GET /simple/{name}/{filename} — download a specific file.
 // LOCK-SAFE: cache-through proxy — get miss → fetch upstream → put; no RMW race
@@ -415,9 +541,21 @@ async fn download_file(
     let Some(records) = own_records(&state.storage, &normalized).await else {
         return crate::registry::storage_unavailable("pypi", &own_prefix(&normalized));
     };
+    let project_hosted = records.hosted();
+    let sources = candidates_for_config(&state.config, RegistryType::PyPI, &normalized);
+    let local_in_sources = sources.iter().any(|source| source.local);
+    let local_preferred = sources.first().is_some_and(|source| source.local) && project_hosted;
     let hosted = match records.file(&filename) {
         own::File::Own => true,
-        own::File::Foreign => return StatusCode::NOT_FOUND.into_response(),
+        own::File::Foreign => {
+            // With local first, a hosted project answers only its own recorded files. With local
+            // ordered after an upstream or excluded by a rule, an upstream may serve the file and
+            // the local source owns nothing here.
+            if local_preferred {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            false
+        }
         own::File::Proxied => false,
     };
 
@@ -473,7 +611,10 @@ async fn download_file(
     // ranged. A partial read cannot be hashed, so neither the quarantine gate nor the
     // curation integrity check can run on it: the range serve stands down while
     // quarantine holds artifacts or an integrity rule applies to the file.
+    let early_local_allowed = !project_hosted || local_preferred || internal;
+    let delay_local_source = project_hosted && !local_preferred && !internal;
     if headers.contains_key(header::RANGE)
+        && early_local_allowed
         && matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off)
         && !crate::curation::integrity_applies(
             &state.curation().curation_engine,
@@ -509,61 +650,28 @@ async fn download_file(
     // the serve site (compile-time guarantee — see crate::verified).
     let (cached, read_failure) =
         crate::registry::cached_read(state.storage.get_verified(&key).await);
-    if let Some(outcome) = cached {
+    let cached_data: Option<axum::body::Bytes> = cached.map(|outcome| {
         use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
+        match outcome {
             GateOutcome::Verified(blob) => verified_body(blob),
             GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
-        // Curation integrity verification (issue #189)
-        if let Some(response) = crate::curation::verify_integrity(
-            &state.curation().curation_engine,
-            crate::curation::RegistryType::PyPI,
-            &normalized,
-            version.as_deref(),
-            &data,
-        ) {
-            return response;
         }
-
-        state.metrics.record_download("pypi");
-        state.metrics.record_cache_hit("pypi");
-        state.activity.push(ActivityEntry::new(
-            ActionType::CacheHit,
-            format!("{}/{}", name, filename),
-            crate::registry_type::RegistryType::PyPI,
-            "CACHE",
-        ));
-        state
-            .audit
-            .log(AuditEntry::new("cache_hit", "proxy", "", "pypi", ""));
-
-        if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-            &state.digest_store,
-            "pypi",
-            &data,
-            &q_mode,
-            q_secs,
-            "cache",
-            crate::digest_quarantine::first_seen_seed(
-                state.config.server.trust_upstream_dates,
+    });
+    if !delay_local_source {
+        if let Some(data) = cached_data.clone() {
+            return serve_cached_pypi_file(
+                &state,
+                &normalized,
+                &name,
+                &filename,
+                version.as_deref(),
+                data,
                 publish_date,
-            ),
-        ) {
-            return resp;
+                q_mode,
+                q_secs,
+            )
+            .await;
         }
-
-        let content_type = pypi_content_type(&filename);
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                (header::ACCEPT_RANGES, "bytes"),
-            ],
-            data,
-        )
-            .into_response();
     }
 
     // #733: an internal-namespace package with no local copy is never proxied upstream.
@@ -579,35 +687,54 @@ async fn download_file(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    // An own file of a hosted project that NORA cannot read is unavailable, not absent; one it
-    // no longer holds is not asked of the upstream either.
-    if hosted {
+    // With local first, an own file of a hosted project that NORA cannot read is unavailable, not
+    // absent; one it no longer holds is not asked of the upstream either.
+    if hosted && local_preferred {
         if let Some(e) = &read_failure {
             return crate::registry::local_copy_unreadable("pypi", &key, e);
         }
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // Try the ranked upstreams; the first whose index lists the file serves it, fetched from
-    // that same upstream with that upstream's auth. One upstream's failure or open breaker
-    // skips to the next rather than failing (#663). In order mode the ranking is the
-    // configured order and no upstream is probed.
-    let ups = state.config.pypi.upstreams();
-    let highest_version = state.config.upstream_selection_of(RegistryType::PyPI)
-        == crate::config::UpstreamSelection::HighestVersion;
-    let indices: Vec<usize> = if highest_version {
-        match rank_pypi_upstreams(&state, &normalized).await {
-            Ok(ranked) if !ranked.is_empty() => ranked,
-            Ok(_) => (0..ups.len()).collect(),
-            Err(_) => return crate::upstream_client::refused_response(),
-        }
-    } else {
-        (0..ups.len()).collect()
-    };
+    // Artifact requests do not rank upstream versions (that would probe every upstream index before
+    // the file is even looked for, letting a request reach a later upstream after a refusal). Walk
+    // the effective source order directly: the first upstream whose index lists the file serves it,
+    // fetched from that same upstream with that upstream's auth (one upstream's failure or open
+    // breaker skips to the next, #663); the local source serves a hosted project's own recorded
+    // file when its turn comes. A guard refusal ends the request at once.
     let mut circuit_open = false;
     let mut miss = UpstreamMiss::default();
-    for index in indices {
-        let up = &ups[index];
+    for source in &sources {
+        if source.local {
+            if !project_hosted || !local_in_sources || !hosted {
+                continue;
+            }
+            if let Some(e) = &read_failure {
+                return crate::registry::local_copy_unreadable("pypi", &key, e);
+            }
+            if let Some(data) = cached_data.clone() {
+                return serve_cached_pypi_file(
+                    &state,
+                    &normalized,
+                    &name,
+                    &filename,
+                    version.as_deref(),
+                    data,
+                    publish_date,
+                    q_mode,
+                    q_secs,
+                )
+                .await;
+            }
+            continue;
+        }
+        let Some(upstream_index) = source.upstream_index else {
+            continue;
+        };
+        let ups = state.config.pypi.upstreams();
+        let Some(up) = ups.get(upstream_index) else {
+            continue;
+        };
         let page_url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
 
         let html = match proxy_fetch_text(
@@ -637,7 +764,7 @@ async fn download_file(
         };
 
         // The file may live on a later upstream — keep walking the list.
-        let Some(indexed) = find_file_url(&html, &filename, &page_url) else {
+        let Some(indexed) = find_indexed_file(&html, &filename, &page_url) else {
             miss.answered();
             continue;
         };
@@ -709,7 +836,7 @@ async fn download_file(
                 let file_name = filename.clone();
                 let repo_index = Arc::clone(&state.repo_index);
                 let publish_locks = state.publish_locks.clone();
-                let origin = highest_version.then(|| up.url().to_string());
+                let origin = Some(up.url().to_string());
                 state.cache_writes.spawn("pypi", async move {
                     // The cache is a second writer of the project's files. Under the lock an upload
                     // of the same file holds, it reads again who owns the project: it writes nothing
@@ -1146,6 +1273,23 @@ fn versions_html_response(normalized: &str, files: &[FileEntry], base_url: &str)
     (StatusCode::OK, Html(html)).into_response()
 }
 
+/// Render the simple index response (PEP 691 JSON or PEP 503 HTML) for `files`.
+fn index_response(
+    normalized: &str,
+    headers: &HeaderMap,
+    files: &[FileEntry],
+    local_sizes: &HashMap<String, u64>,
+    dates: &serde_json::Map<String, serde_json::Value>,
+    base_url: &str,
+) -> Response {
+    if wants_json(headers) {
+        let pep700 = pep700_meta(files, local_sizes, dates);
+        versions_json_response(normalized, files, base_url, &pep700)
+    } else {
+        versions_html_response(normalized, files, base_url)
+    }
+}
+
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -1219,73 +1363,92 @@ async fn ensure_pypi_dates_cached(
         return serde_json::from_slice(&data).unwrap_or_default();
     }
     // #68: never fetch an internal-namespace package's metadata upstream, nor a hosted
-    // project's — nor one whose hosted state the store cannot tell.
+    // project's when local is first — nor one whose hosted state the store cannot tell.
     if crate::curation::is_internal_namespace(
         &state.curation().curation_engine,
         crate::curation::RegistryType::PyPI,
         normalized,
-    ) || own_records(&state.storage, normalized)
-        .await
-        .is_none_or(|records| records.hosted())
+    ) {
+        return serde_json::Map::new();
+    }
+    let Some(records) = own_records(&state.storage, normalized).await else {
+        return serde_json::Map::new();
+    };
+    let hosted = records.hosted();
+    let sources_for_order = candidates_for_config(&state.config, RegistryType::PyPI, normalized);
+    if hosted && sources_for_order.first().is_some_and(|source| source.local) {
+        return serde_json::Map::new();
+    }
+    if !sources_for_order
+        .iter()
+        .any(|source| source.upstream_index.is_some())
     {
         return serde_json::Map::new();
     }
+    let selection = match pypi_rank_sources(state, normalized, budget, hosted).await {
+        Ok(selection) => selection,
+        Err(_) => return serde_json::Map::new(),
+    };
+    let local_position = if hosted {
+        selection.chain.iter().position(|&index| {
+            selection
+                .sources
+                .get(index)
+                .is_some_and(|source| source.local)
+        })
+    } else {
+        None
+    };
+    let upstream_chain: Vec<usize> = match local_position {
+        Some(position) => selection.chain[..position].to_vec(),
+        None => selection.chain.clone(),
+    };
     let mut map = serde_json::Map::new();
     let mut upstream_answered = false;
     // Within a budget a map is written only when every upstream it consulted answered: one that
     // did not answer in time may hold the dates, and a map without them would be kept for good.
     let mut every_answered = true;
     let mut source_url: Option<String> = None;
-    let upstreams = state.config.pypi.upstreams();
-    if state.config.upstream_selection_of(RegistryType::PyPI)
-        == crate::config::UpstreamSelection::HighestVersion
-    {
-        let ranked = match rank_pypi_upstreams(state, normalized).await {
-            Ok(ranked) => ranked,
-            Err(_) => return serde_json::Map::new(),
+    for index in upstream_chain {
+        let Some(source) = selection.sources.get(index) else {
+            continue;
         };
-        let indices: Vec<usize> = if ranked.is_empty() {
-            (0..upstreams.len()).collect()
-        } else {
-            ranked
+        let Some(upstream_index) = source.upstream_index else {
+            continue;
         };
-        for index in indices {
-            let up = &upstreams[index];
-            match fetch_one_upstream_text(state, normalized, index, PEP691_JSON, budget).await {
-                Ok(text) => {
-                    upstream_answered = true;
-                    source_url = Some(up.url().to_string());
-                    for (fname, ut) in parse_upstream_file_dates(&text) {
-                        let entry = map.entry(fname).or_insert(serde_json::Value::Null);
-                        if let (true, Some(ut)) = (entry.is_null(), ut) {
-                            *entry = serde_json::Value::String(ut);
-                        }
+        let upstream_url = state
+            .config
+            .pypi
+            .upstreams()
+            .get(upstream_index)
+            .map(|up| up.url().to_string())
+            .unwrap_or_default();
+        let text_result = match selection.probe_texts.get(&upstream_index) {
+            Some(text) => Ok(text.clone()),
+            None => {
+                fetch_one_upstream_text(state, normalized, upstream_index, PEP691_JSON, budget)
+                    .await
+            }
+        };
+        match text_result {
+            Ok(text) => {
+                upstream_answered = true;
+                source_url = Some(upstream_url);
+                // Every listed file gets an entry — null when the upstream gives no `upload-time`
+                // — because the entry is what dates the file when upstream dates are untrusted.
+                // An upstream without PEP 691 answers with its HTML index, which lists the files.
+                for (fname, ut) in parse_upstream_file_dates(&text) {
+                    let entry = map.entry(fname).or_insert(serde_json::Value::Null);
+                    if let (true, Some(ut)) = (entry.is_null(), ut) {
+                        *entry = serde_json::Value::String(ut);
                     }
-                    break;
                 }
-                Err(crate::registry::ProxyError::Refused) => return serde_json::Map::new(),
-                Err(_) => every_answered = false,
-            }
-        }
-    } else {
-        for text in fetch_upstream_texts(state, normalized, PEP691_JSON, budget).await {
-            let Ok(text) = text else {
-                every_answered = false;
-                continue;
-            };
-            upstream_answered = true;
-            // Every listed file gets an entry — null when the upstream gives no `upload-time` —
-            // because the entry is what dates the file when upstream dates are untrusted. An
-            // upstream without PEP 691 answers with its HTML index, which still lists the files.
-            for (fname, ut) in parse_upstream_file_dates(&text) {
-                let entry = map.entry(fname).or_insert(serde_json::Value::Null);
-                if let (true, Some(ut)) = (entry.is_null(), ut) {
-                    *entry = serde_json::Value::String(ut);
+                if map.values().any(serde_json::Value::is_string) {
+                    break; // first ranked upstream that listed dated files wins
                 }
             }
-            if map.values().any(serde_json::Value::is_string) {
-                break; // first upstream that listed dated files wins
-            }
+            Err(crate::registry::ProxyError::Refused) => return serde_json::Map::new(),
+            Err(_) => every_answered = false,
         }
     }
     // A map without dates is still worth persisting once an upstream has actually
@@ -1314,59 +1477,6 @@ fn cached_wait(pypi: &crate::config::PypiConfig) -> Duration {
     Duration::from_secs(pypi.cached_index_wait.min(pypi.proxy_timeout))
 }
 
-/// The text each configured upstream answers for project `normalized`, in the order of the
-/// upstreams. Without a budget the upstreams are asked one after another, each with its timeout and
-/// its retry, as before. With one (the request has files of its own to answer with, #1356) they are
-/// asked at once, each once and no longer than what is left of the budget: a silent upstream costs
-/// the request at most the budget, and one that answers is not held back by it.
-async fn fetch_upstream_texts(
-    state: &AppState,
-    normalized: &str,
-    accept: &str,
-    budget: Option<Instant>,
-) -> Vec<Result<String, crate::registry::ProxyError>> {
-    let upstreams = state.config.pypi.upstreams();
-    let Some(deadline) = budget else {
-        let mut texts = Vec::with_capacity(upstreams.len());
-        for up in &upstreams {
-            let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-            texts.push(
-                proxy_fetch_text(
-                    &state.http_client,
-                    &url,
-                    Duration::from_secs(state.config.pypi.proxy_timeout),
-                    up.auth().map(UpstreamAuth::Basic),
-                    Some(("Accept", accept)),
-                    &state.circuit_breaker,
-                    BreakerScope::upstream(RegistryType::PyPI, up.url()),
-                )
-                .await,
-            );
-        }
-        return texts;
-    };
-    futures::future::join_all(upstreams.iter().map(|up| async move {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(crate::registry::ProxyError::Network(
-                "no time left of the request's budget".to_string(),
-            ));
-        }
-        let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-        crate::registry::proxy_fetch_text_with_retry(
-            &state.http_client,
-            &url,
-            (left, crate::registry::Retry::Never),
-            up.auth().map(UpstreamAuth::Basic),
-            Some(("Accept", accept)),
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::PyPI, up.url()),
-        )
-        .await
-    }))
-    .await
-}
-
 /// How long a PyPI upstream ranking is cached: PyPI has no `metadata_ttl`.
 const PYPI_RANK_TTL: Duration = Duration::from_secs(60);
 const PYPI_RANK_NEGATIVE_TTL: Duration = Duration::from_secs(30);
@@ -1391,47 +1501,120 @@ fn pypi_probe_versions(text: &str) -> ProbeOutcome {
     )
 }
 
-/// Rank the configured PyPI upstreams by the highest version their simple index lists.
+/// The candidate sources and their effective priority order for one PyPI project.
+struct PypiSelection {
+    sources: Vec<Source>,
+    /// Indices into `sources`, in priority order.
+    chain: Vec<usize>,
+    /// Responses the ranking probe already fetched, keyed by the upstream index in `upstreams()`.
+    probe_texts: HashMap<usize, String>,
+}
+
+/// Resolve the candidate sources of `normalized` under the source model and order them.
 ///
-/// `order` mode returns the configured indices without asking any upstream.
-async fn rank_pypi_upstreams(
+/// A local source that is first and present answers alone (no ranking, no probe). With at most one
+/// upstream candidate the source order already decides; otherwise `rank_candidates` probes the
+/// upstream simple indexes (respecting `budget` when the request has local files to answer with)
+/// and caches the probe responses so the chosen index need not be fetched twice.
+async fn pypi_rank_sources(
     state: &AppState,
     normalized: &str,
-) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
+    budget: Option<Instant>,
+    local_present: bool,
+) -> Result<PypiSelection, crate::upstream_client::UpstreamError> {
+    let sources = candidates_for_config(&state.config, RegistryType::PyPI, normalized);
+    if sources.first().is_some_and(|source| source.local) && local_present {
+        return Ok(PypiSelection {
+            sources,
+            chain: vec![0],
+            probe_texts: HashMap::new(),
+        });
+    }
+    let upstream_count = sources
+        .iter()
+        .filter(|source| source.upstream_index.is_some())
+        .count();
+    if upstream_count <= 1 {
+        let chain = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                ((source.local && local_present) || source.upstream_index.is_some())
+                    .then_some(index)
+            })
+            .collect();
+        return Ok(PypiSelection {
+            sources,
+            chain,
+            probe_texts: HashMap::new(),
+        });
+    }
     let ups = state.config.pypi.upstreams();
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let candidates: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .map(|source| RankCandidate {
+            name: &source.name,
+            url: source
+                .upstream_index
+                .and_then(|index| ups.get(index))
+                .map(|up| up.url()),
+            anchor: source.local || source.ignore_version,
+        })
+        .collect();
+    let candidate_upstreams: Vec<Option<usize>> =
+        sources.iter().map(|source| source.upstream_index).collect();
     let project = normalized.to_string();
-    rank_upstreams(
+    let probe_texts = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let probe_texts_for_probe = Arc::clone(&probe_texts);
+    let ranked = rank_candidates(
         state,
         RegistryType::PyPI,
         normalized,
-        &urls,
+        &candidates,
+        local_present,
         PYPI_RANK_TTL,
         PYPI_RANK_NEGATIVE_TTL,
-        |index, url| {
+        move |index, url| {
             let state = state.clone();
-            let auth = ups[index].auth().map(str::to_string);
             let project = project.clone();
+            let upstream_index = candidate_upstreams.get(index).copied().flatten();
+            let texts = Arc::clone(&probe_texts_for_probe);
             async move {
-                let page_url = format!("{}/{}/", url.trim_end_matches('/'), project);
-                match proxy_fetch_text(
-                    &state.http_client,
-                    &page_url,
-                    Duration::from_secs(state.config.pypi.proxy_timeout),
-                    auth.as_deref().map(UpstreamAuth::Basic),
-                    Some(("Accept", PEP691_JSON)),
-                    &state.circuit_breaker,
-                    BreakerScope::upstream(RegistryType::PyPI, &url),
-                )
-                .await
+                let Some(upstream_index) = upstream_index else {
+                    return Ok(ProbeOutcome::Unknown);
+                };
+                match fetch_one_upstream_text(&state, &project, upstream_index, PEP691_JSON, budget)
+                    .await
                 {
-                    Ok(text) => Ok(pypi_probe_versions(&text)),
-                    Err(e) => probe_from_proxy_error(&e, &url),
+                    Ok(text) => {
+                        let outcome = pypi_probe_versions(&text);
+                        texts.lock().insert(upstream_index, text);
+                        Ok(outcome)
+                    }
+                    Err(error) => probe_from_proxy_error(&error, &url),
                 }
             }
         },
     )
-    .await
+    .await?;
+    let chain = if ranked.is_empty() {
+        sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                ((source.local && local_present) || source.upstream_index.is_some())
+                    .then_some(index)
+            })
+            .collect()
+    } else {
+        ranked
+    };
+    let probe_texts = probe_texts.lock().clone();
+    Ok(PypiSelection {
+        sources,
+        chain,
+        probe_texts,
+    })
 }
 
 /// Fetch one upstream's simple index within the request's optional budget.
@@ -1841,6 +2024,27 @@ fn parse_upstream_files(html: &str) -> Vec<FileEntry> {
     files
 }
 
+/// Parse a simple index answer as PEP 691 JSON or PEP 503 HTML into file entries.
+fn parse_index_files(text: &str) -> Vec<FileEntry> {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(files) = json.get("files").and_then(|files| files.as_array()) {
+            return files
+                .iter()
+                .filter_map(|file| {
+                    let filename = file.get("filename")?.as_str()?.to_string();
+                    let sha256 = file
+                        .get("hashes")
+                        .and_then(|hashes| hashes.get("sha256"))
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string);
+                    Some(FileEntry { filename, sha256 })
+                })
+                .collect();
+        }
+    }
+    parse_upstream_files(text)
+}
+
 /// Merge upstream and local file lists.
 ///
 /// Local entries take precedence (they have verified hashes from storage).
@@ -1935,6 +2139,46 @@ fn find_file_url(html: &str, target_filename: &str, page_url: &str) -> Option<In
         }
     }
 
+    None
+}
+
+/// Find `target_filename` in a simple index answer, PEP 503 HTML or PEP 691 JSON.
+fn find_indexed_file(text: &str, target_filename: &str, page_url: &str) -> Option<IndexedFile> {
+    if let Some(found) = find_file_url(text, target_filename, page_url) {
+        return Some(found);
+    }
+    let json = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    for file in json.get("files")?.as_array()? {
+        let Some(name) = file.get("filename").and_then(|name| name.as_str()) else {
+            continue;
+        };
+        let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+        if decoded.as_ref() != target_filename {
+            continue;
+        }
+        let Some(raw) = file.get("url").and_then(|url| url.as_str()) else {
+            continue;
+        };
+        let (raw, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+        let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_string()
+        } else {
+            reqwest::Url::parse(page_url)
+                .ok()
+                .and_then(|base| base.join(raw).ok())
+                .map_or_else(|| raw.to_string(), |url| url.to_string())
+        };
+        let sha256 = fragment
+            .strip_prefix("sha256=")
+            .map(|digest| digest.to_ascii_lowercase())
+            .or_else(|| {
+                file.get("hashes")
+                    .and_then(|hashes| hashes.get("sha256"))
+                    .and_then(|value| value.as_str())
+                    .map(|digest| digest.to_ascii_lowercase())
+            });
+        return Some(IndexedFile { url, sha256 });
+    }
     None
 }
 
@@ -5969,21 +6213,37 @@ mod hash_marker_over_an_unlisted_directory {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod upstream_selection_tests {
+mod multi_upstream_tests {
     use super::*;
-    use crate::config::UpstreamSelection;
+    use crate::config::PackageSourceRule;
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
+    use sha2::Digest;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn pypi_context(entries: serde_json::Value, selection: UpstreamSelection) -> TestContext {
+    fn pypi_context(entries: serde_json::Value) -> TestContext {
+        pypi_context_with(entries, |_| {})
+    }
+
+    fn pypi_context_with(
+        entries: serde_json::Value,
+        customize: impl FnOnce(&mut crate::config::Config),
+    ) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.pypi.proxies = serde_json::from_value(entries).unwrap();
             cfg.pypi.proxy = None;
-            cfg.pypi.upstream_selection = selection;
             cfg.server.trust_upstream_dates = false;
+            customize(cfg);
         })
+    }
+
+    fn named(urls: &[(&MockServer, &str)]) -> serde_json::Value {
+        serde_json::Value::Array(
+            urls.iter()
+                .map(|(server, name)| serde_json::json!({"url": server.uri(), "name": name}))
+                .collect(),
+        )
     }
 
     fn files_html(files: &[&str]) -> String {
@@ -6029,17 +6289,13 @@ mod upstream_selection_tests {
             .count()
     }
 
-    fn highest() -> UpstreamSelection {
-        UpstreamSelection::HighestVersion
-    }
-
     #[tokio::test]
     async fn higher_version_upstream_wins_for_the_index() {
         let a = MockServer::start().await;
         let b = MockServer::start().await;
         mount_index(&a, &["flask-1.0.tar.gz"]).await;
         mount_index(&b, &["flask-2.0.tar.gz"]).await;
-        let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
         let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -6060,7 +6316,7 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_index(&a, &["flask-2.0.tar.gz", "flask-1.5.tar.gz"]).await;
         mount_index(&b, &["flask-2.0.tar.gz", "flask-1.6.tar.gz"]).await;
-        let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
         let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -6077,7 +6333,7 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_index(&a, &["flask-legacy.tar.gz", "flask-older.tar.gz"]).await;
         mount_index(&b, &["flask-beta.tar.gz"]).await;
-        let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
         let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -6092,7 +6348,7 @@ mod upstream_selection_tests {
         mount_index(&a, &["flask-2.0.tar.gz"]).await;
         mount_index(&b, &["flask-1.0.tar.gz"]).await;
         mount_file(&b, "flask-1.0.tar.gz", 200, b"FILE-B".to_vec()).await;
-        let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
         let resp = send(&ctx.app, Method::GET, "/simple/flask/flask-1.0.tar.gz", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"FILE-B");
@@ -6113,7 +6369,7 @@ mod upstream_selection_tests {
         mount_index(&b, &["flask-1.0.tar.gz"]).await;
         mount_file(&a, "flask-1.0.tar.gz", 503, Vec::new()).await;
         mount_file(&b, "flask-1.0.tar.gz", 200, b"FILE-B".to_vec()).await;
-        let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
         let resp = send(&ctx.app, Method::GET, "/simple/flask/flask-1.0.tar.gz", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"FILE-B");
@@ -6131,7 +6387,7 @@ mod upstream_selection_tests {
                     .mount(up)
                     .await;
             }
-            let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+            let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
             let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
             assert_eq!(resp.status(), want, "upstream status {status}");
         }
@@ -6153,10 +6409,10 @@ mod upstream_selection_tests {
         .await;
         mount_file(&a, "flask-2.0.tar.gz", 200, b"CROSS".to_vec()).await;
         let entries = serde_json::json!([
-            {"url": a.uri(), "auth": "alice:secret"},
-            {"url": b.uri(), "auth": "bob:other"}
+            {"url": a.uri(), "name": "a", "auth": "alice:secret"},
+            {"url": b.uri(), "name": "b", "auth": "bob:other"}
         ]);
-        let ctx = pypi_context(entries, highest());
+        let ctx = pypi_context(entries);
 
         let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -6214,7 +6470,7 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_index(&a, &["flask-1.0.tar.gz"]).await;
         mount_index(&b, &["flask-2.0.tar.gz"]).await;
-        let ctx = pypi_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = pypi_context(named(&[(&a, "a"), (&b, "b")]));
         let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let a_probes = probe_requests(&a.received_requests().await.unwrap());
@@ -6233,25 +6489,230 @@ mod upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_merges_as_before_without_extra_requests() {
+    async fn anchor_sources_keep_order_and_one_source_answers() {
         let a = MockServer::start().await;
         let b = MockServer::start().await;
         mount_index(&a, &["flask-1.0.tar.gz"]).await;
         mount_index(&b, &["flask-2.0.tar.gz"]).await;
-        let ctx = pypi_context(
-            serde_json::json!([a.uri(), b.uri()]),
-            UpstreamSelection::Order,
-        );
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a", "ignore_version": true},
+            {"url": b.uri(), "name": "b", "ignore_version": true}
+        ]);
+        let ctx = pypi_context(entries);
         let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
         assert!(body.contains("flask-1.0.tar.gz"), "{body}");
-        assert!(body.contains("flask-2.0.tar.gz"), "{body}");
+        assert!(
+            !body.contains("flask-2.0.tar.gz"),
+            "one source answers, anchor order kept: {body}"
+        );
         let a_reqs = a.received_requests().await.unwrap();
         let b_reqs = b.received_requests().await.unwrap();
-        assert_eq!(a_reqs.len(), 1, "order mode asked A more than once");
-        assert_eq!(b_reqs.len(), 1, "order mode asked B more than once");
-        assert_eq!(probe_requests(&a_reqs), 0);
-        assert_eq!(probe_requests(&b_reqs), 0);
+        assert_eq!(probe_requests(&a_reqs), 1);
+        assert_eq!(probe_requests(&b_reqs), 1);
+    }
+
+    #[tokio::test]
+    async fn package_sources_rule_queries_only_the_named_source() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_index(&a, &["flask-1.0.tar.gz"]).await;
+        mount_index(&b, &["flask-2.0.tar.gz"]).await;
+        let ctx = pypi_context_with(named(&[(&a, "a"), (&b, "b")]), |cfg| {
+            cfg.pypi.package_sources = vec![PackageSourceRule {
+                pattern: "flask".to_string(),
+                sources: vec!["a".to_string()],
+            }];
+        });
+        let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("flask-1.0.tar.gz"), "{body}");
+        assert!(!body.contains("flask-2.0.tar.gz"), "{body}");
+        assert!(!a.received_requests().await.unwrap().is_empty());
+        assert!(
+            b.received_requests().await.unwrap().is_empty(),
+            "unnamed upstream was asked"
+        );
+
+        let only_local = MockServer::start().await;
+        let other = MockServer::start().await;
+        mount_index(&only_local, &["flask-1.0.tar.gz"]).await;
+        mount_index(&other, &["flask-2.0.tar.gz"]).await;
+        let ctx = pypi_context_with(named(&[(&only_local, "a"), (&other, "b")]), |cfg| {
+            cfg.pypi.package_sources = vec![PackageSourceRule {
+                pattern: "flask".to_string(),
+                sources: vec!["local".to_string()],
+            }];
+        });
+        let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(only_local.received_requests().await.unwrap().is_empty());
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_is_only_queried_when_a_rule_names_it() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_index(&a, &["flask-1.0.tar.gz"]).await;
+        mount_index(&b, &["flask-2.0.tar.gz"]).await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a"},
+            {"url": b.uri(), "name": "b", "explicit": true}
+        ]);
+        let ctx = pypi_context(entries.clone());
+        let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("flask-1.0.tar.gz"), "{body}");
+        assert!(
+            b.received_requests().await.unwrap().is_empty(),
+            "explicit upstream asked without a rule"
+        );
+
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        mount_index(&c, &["flask-1.0.tar.gz"]).await;
+        mount_index(&d, &["flask-2.0.tar.gz"]).await;
+        let entries = serde_json::json!([
+            {"url": c.uri(), "name": "a"},
+            {"url": d.uri(), "name": "b", "explicit": true}
+        ]);
+        let ctx = pypi_context_with(entries, |cfg| {
+            cfg.pypi.package_sources = vec![PackageSourceRule {
+                pattern: "flask".to_string(),
+                sources: vec!["b".to_string()],
+            }];
+        });
+        let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("flask-2.0.tar.gz"), "{body}");
+        assert!(
+            c.received_requests().await.unwrap().is_empty(),
+            "upstream not named by the rule was asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_in_the_middle_ranks_each_segment() {
+        let a = MockServer::start().await;
+        let anchor = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_index(&a, &["flask-1.0.tar.gz"]).await;
+        mount_index(&anchor, &["flask-1.5.tar.gz"]).await;
+        mount_index(&b, &["flask-2.0.tar.gz"]).await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a"},
+            {"url": anchor.uri(), "name": "anchor", "ignore_version": true},
+            {"url": b.uri(), "name": "b"}
+        ]);
+        let ctx = pypi_context_with(entries, |cfg| {
+            cfg.pypi.source_order = Some(vec![
+                "local".to_string(),
+                "a".to_string(),
+                "anchor".to_string(),
+                "b".to_string(),
+            ]);
+        });
+        let resp = send(&ctx.app, Method::GET, "/simple/flask/", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(
+            body.contains("flask-1.0.tar.gz"),
+            "segment before the anchor wins: {body}"
+        );
+        assert!(
+            !body.contains("flask-2.0.tar.gz"),
+            "versions are compared only inside a segment: {body}"
+        );
+    }
+
+    async fn host_project_file(ctx: &TestContext, project: &str, filename: &str, bytes: &[u8]) {
+        ctx.state
+            .storage
+            .put(&format!("pypi/{project}/{filename}"), bytes)
+            .await
+            .unwrap();
+        let sha = hex::encode(sha2::Sha256::digest(bytes));
+        ctx.state
+            .storage
+            .put(&format!("pypi/{project}/{filename}.sha256"), sha.as_bytes())
+            .await
+            .unwrap();
+        claim_imported_project(&ctx.state.storage, project)
+            .await
+            .unwrap();
+        record_own_file(&ctx.state.storage, project, filename)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_after_upstream_lets_the_upstream_override_a_hosted_project() {
+        let upstream = MockServer::start().await;
+        let upstream_wheel = "corp_lib-2.0.0-py3-none-any.whl";
+        let local_wheel = "corp_lib-1.0.0-py3-none-any.whl";
+        let file_url = format!("{}/files/{upstream_wheel}", upstream.uri());
+        Mock::given(method("GET"))
+            .and(path("/corp-lib/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><a href=\"{file_url}\">{upstream_wheel}</a></body></html>"
+            )))
+            .mount(&upstream)
+            .await;
+        mount_file(&upstream, upstream_wheel, 200, b"UPSTREAM".to_vec()).await;
+        let entries = serde_json::json!([{"url": upstream.uri(), "name": "up"}]);
+        let ctx = pypi_context_with(entries, |cfg| {
+            cfg.pypi.source_order = Some(vec!["up".to_string(), "local".to_string()]);
+        });
+        host_project_file(&ctx, "corp-lib", local_wheel, b"LOCAL").await;
+
+        // Metadata: the ranked upstream answers, overriding the hosted project.
+        let resp = send(&ctx.app, Method::GET, "/simple/corp-lib/", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains(upstream_wheel), "upstream index: {body}");
+        assert!(!body.contains(local_wheel), "local index leaked: {body}");
+
+        // Download of the upstream file comes from the upstream.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/simple/corp-lib/{upstream_wheel}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"UPSTREAM");
+
+        // A file only the local source holds falls back to it when the upstream does not list it.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/simple/corp-lib/{local_wheel}"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"LOCAL");
+
+        // When the upstream misses the project, the hosted source answers metadata again.
+        upstream.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/corp-lib/"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let resp = send(&ctx.app, Method::GET, "/simple/corp-lib/", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains(local_wheel), "local fallback: {body}");
+        assert!(
+            !body.contains(upstream_wheel),
+            "upstream still listed: {body}"
+        );
     }
 }

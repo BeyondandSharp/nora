@@ -6,60 +6,18 @@
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 
-pub(crate) use crate::upstream_select::UpstreamSelection;
-
-/// Environment variables that select the upstream-selection mode, one per format.
-pub(in crate::config) const UPSTREAM_SELECTION_ENV_VARS: &[&str] = &[
-    "NORA_DOCKER_UPSTREAM_SELECTION",
-    "NORA_MAVEN_UPSTREAM_SELECTION",
-    "NORA_NPM_UPSTREAM_SELECTION",
-    "NORA_CARGO_UPSTREAM_SELECTION",
-    "NORA_PYPI_UPSTREAM_SELECTION",
-    "NORA_GO_UPSTREAM_SELECTION",
-    "NORA_GEMS_UPSTREAM_SELECTION",
-    "NORA_TF_UPSTREAM_SELECTION",
-    "NORA_ANSIBLE_UPSTREAM_SELECTION",
-    "NORA_NUGET_UPSTREAM_SELECTION",
-    "NORA_PUB_UPSTREAM_SELECTION",
-    "NORA_CONAN_UPSTREAM_SELECTION",
-    "NORA_RPM_UPSTREAM_SELECTION",
-    "NORA_DEB_UPSTREAM_SELECTION",
-    "NORA_CPAN_UPSTREAM_SELECTION",
-    "NORA_COMPOSER_UPSTREAM_SELECTION",
-    "NORA_HF_UPSTREAM_SELECTION",
-];
-
-/// Apply an `NORA_<FMT>_UPSTREAM_SELECTION` environment override; an invalid value is left for
-/// config validation (and the fatal load path) to refuse.
-pub(in crate::config) fn apply_upstream_selection_env(
-    selection: &mut UpstreamSelection,
-    var: &str,
-) {
-    if let Ok(value) = std::env::var(var) {
-        match UpstreamSelection::parse(&value) {
-            Some(mode) => *selection = mode,
-            None => tracing::warn!(
-                var,
-                value = %value,
-                "Invalid upstream_selection value; expected 'order' or 'highest_version'"
-            ),
-        }
-    }
+/// One package-level source rule: a package whose normalized name matches `pattern` may use
+/// only the sources named in `sources` (the built-in `local` included). Rules are tried in
+/// declaration order and the first matching one wins.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageSourceRule {
+    pub pattern: String,
+    pub sources: Vec<String>,
 }
 
-/// Configuration errors for invalid upstream-selection environment values.
-pub(in crate::config) fn upstream_selection_env_problems() -> Vec<String> {
-    let mut errors = Vec::new();
-    for var in UPSTREAM_SELECTION_ENV_VARS {
-        if let Ok(value) = std::env::var(var) {
-            if UpstreamSelection::parse(&value).is_none() {
-                errors.push(format!(
-                    "{var}=\"{value}\" is not a valid upstream_selection (expected \"order\" or \"highest_version\")"
-                ));
-            }
-        }
-    }
-    errors
+/// Serde `skip_serializing_if` for the opt-in source flags: the default `false` is omitted.
+pub(in crate::config) fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A generic upstream entry: a URL string or a table with `url` and optional `auth`.
@@ -70,11 +28,20 @@ pub enum ProxyEntry {
     Full(Proxy),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Proxy {
     pub url: String,
     #[serde(default, skip_serializing)]
     pub auth: Option<ProtectedString>,
+    /// Source name; blank derives from the URL host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Anchor source: excluded from version comparison, fixed at its source-order position.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_version: bool,
+    /// Explicit source: only used when a `package_sources` rule names it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicit: bool,
 }
 
 impl<'de> Deserialize<'de> for ProxyEntry {
@@ -96,6 +63,24 @@ impl ProxyEntry {
             ProxyEntry::Full(p) => crate::secrets::expose_opt(&p.auth),
         }
     }
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            ProxyEntry::Simple(_) => None,
+            ProxyEntry::Full(p) => p.name.as_deref(),
+        }
+    }
+    pub fn ignore_version(&self) -> bool {
+        match self {
+            ProxyEntry::Simple(_) => false,
+            ProxyEntry::Full(p) => p.ignore_version,
+        }
+    }
+    pub fn explicit(&self) -> bool {
+        match self {
+            ProxyEntry::Simple(_) => false,
+            ProxyEntry::Full(p) => p.explicit,
+        }
+    }
 }
 
 /// Parse `url|auth,url2` env form for the generic proxy list.
@@ -107,6 +92,7 @@ pub(in crate::config) fn parse_proxy_entries_env(val: &str) -> Vec<ProxyEntry> {
             Some((url, auth)) => ProxyEntry::Full(Proxy {
                 url: url.to_string(),
                 auth: Some(ProtectedString::from(auth)),
+                ..Proxy::default()
             }),
             None => ProxyEntry::Simple(s.to_string()),
         })
@@ -124,6 +110,7 @@ pub(in crate::config) fn fold_legacy_proxy(
             Some(auth) => ProxyEntry::Full(Proxy {
                 url: url.to_string(),
                 auth: Some(auth.clone()),
+                ..Proxy::default()
             }),
             None => ProxyEntry::Simple(url.to_string()),
         }],
@@ -334,11 +321,20 @@ where
     deserializer.deserialize_any(UrlOrTable { simple, full })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoProxy {
     pub url: String,
     #[serde(default, skip_serializing)]
     pub auth: Option<ProtectedString>,
+    /// Source name; blank derives from the URL host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Anchor source: excluded from version comparison, fixed at its source-order position.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_version: bool,
+    /// Explicit source (not used by rpm/deb yet).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicit: bool,
 }
 
 /// One upstream of a proxied rpm/deb repository, as `entries()` yields it.
@@ -346,6 +342,9 @@ pub struct RepoProxy {
 pub struct RepoProxyRef<'a> {
     pub url: &'a str,
     pub auth: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub ignore_version: bool,
+    pub explicit: bool,
 }
 
 impl RepoProxyRef<'_> {
@@ -354,6 +353,15 @@ impl RepoProxyRef<'_> {
     }
     pub fn auth(&self) -> Option<&str> {
         self.auth
+    }
+    pub fn name(&self) -> Option<&str> {
+        self.name
+    }
+    pub fn ignore_version(&self) -> bool {
+        self.ignore_version
+    }
+    pub fn explicit(&self) -> bool {
+        self.explicit
     }
 }
 
@@ -382,10 +390,19 @@ impl RepoProxyEntry {
 
     fn push_entries<'a>(&'a self, out: &mut Vec<RepoProxyRef<'a>>) {
         match self {
-            RepoProxyEntry::Simple(url) => out.push(RepoProxyRef { url, auth: None }),
+            RepoProxyEntry::Simple(url) => out.push(RepoProxyRef {
+                url,
+                auth: None,
+                name: None,
+                ignore_version: false,
+                explicit: false,
+            }),
             RepoProxyEntry::Full(proxy) => out.push(RepoProxyRef {
                 url: &proxy.url,
                 auth: crate::secrets::expose_opt(&proxy.auth),
+                name: proxy.name.as_deref(),
+                ignore_version: proxy.ignore_version,
+                explicit: proxy.explicit,
             }),
             RepoProxyEntry::Multiple(entries) => {
                 for entry in entries {
@@ -412,6 +429,7 @@ pub(in crate::config) fn parse_repo_proxies_env(
                     Some((url, auth)) => RepoProxyEntry::Full(RepoProxy {
                         url: url.to_string(),
                         auth: Some(ProtectedString::from(auth)),
+                        ..RepoProxy::default()
                     }),
                     None => RepoProxyEntry::Simple(segment.to_string()),
                 })

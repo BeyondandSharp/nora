@@ -1269,6 +1269,7 @@ mod tests {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
         let keys = initial_gauge_keys(&config);
         assert!(keys.contains(&"pypi:https://pypi.org/simple".to_string()));
@@ -1638,6 +1639,7 @@ mod integration_tests {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                ..Default::default()
             }];
         });
 

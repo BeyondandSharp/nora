@@ -111,6 +111,7 @@ pub fn docker_upstream(url: impl Into<String>) -> DockerUpstream {
         prefix: None,
         namespaces: Vec::new(),
         metadata_ttl: None,
+        ..Default::default()
     }
 }
 
@@ -222,7 +223,8 @@ fn build_context_full(
         maven: MavenConfig {
             enabled: true,
             proxies: vec![],
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 5,
             checksum_verify: true,
             immutable_releases: true,
@@ -234,7 +236,8 @@ fn build_context_full(
             proxy: None,
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 5,
             metadata_ttl: -1,
             serve_stale: true,
@@ -246,7 +249,8 @@ fn build_context_full(
             proxy: None,
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 5,
             cached_index_wait: 10,
         },
@@ -255,7 +259,8 @@ fn build_context_full(
             proxy: None,
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 5,
             proxy_timeout_zip: 30,
             max_zip_size: 10_485_760,
@@ -266,7 +271,8 @@ fn build_context_full(
             proxy: None,
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 5,
             metadata_ttl: 300,
             import_embedded: Vec::new(),
@@ -280,7 +286,8 @@ fn build_context_full(
             serve_stale: true,
             head_tag_rate_limited_as_404: true,
             default_action: crate::config::DefaultAction::Allow,
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             upstreams: vec![],
         },
         raw: RawConfig {

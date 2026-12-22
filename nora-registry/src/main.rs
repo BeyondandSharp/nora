@@ -75,6 +75,7 @@ mod server_conn;
 mod settings;
 mod shared_cache;
 mod signing;
+mod sources;
 mod storage;
 mod store_answer;
 mod supervise;

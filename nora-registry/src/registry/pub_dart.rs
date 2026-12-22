@@ -18,14 +18,17 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::cache_ttl::is_within_ttl;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{UpstreamAuth, UpstreamSelection};
+use crate::config::UpstreamAuth;
 use crate::registry::{
     circuit_open_response, nora_base_url as nora_base_url_shared, proxy_fetch,
     proxy_fetch_conditional, read_validators, write_validators, ProxyError, Revalidation,
     Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::sources::{candidates_for_config, sources_for_config};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -132,11 +135,10 @@ async fn search_packages(State(state): State<AppState>, RawQuery(raw_query): Raw
         }
     }
 
-    let ups = pub_upstreams(&state);
+    let ups = pub_index_upstreams(&state);
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = pub_selects_highest(&state);
     let mut attempts = PubAttempts::default();
     for up in &ups {
         let url = if raw_query.is_empty() {
@@ -152,7 +154,7 @@ async fn search_packages(State(state): State<AppState>, RawQuery(raw_query): Raw
             &state,
             &url,
             up.auth.as_deref(),
-            pub_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::PubDart, &up.base),
         )
         .await
         {
@@ -160,13 +162,8 @@ async fn search_packages(State(state): State<AppState>, RawQuery(raw_query): Raw
                 let nora_base = pub_base_url(&state);
                 let rewritten =
                     rewrite_search_response(&data, &nora_base, &up.base).unwrap_or(data);
-                cache_bytes_with_origin(
-                    &state,
-                    key,
-                    rewritten.clone(),
-                    highest.then_some(up.base.as_str()),
-                )
-                .await;
+                cache_bytes_with_origin(&state, key, rewritten.clone(), Some(up.base.as_str()))
+                    .await;
                 return pub_json_response(rewritten);
             }
             Err(e) => {
@@ -255,22 +252,16 @@ async fn package_listing(
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = pub_selects_highest(&state);
-    let recorded = if highest {
-        crate::registry::recorded_origin(&state.storage, &key).await
-    } else {
-        None
-    };
-    let ranked = match pub_rank(&state, &package, &ups).await {
-        Ok(ranked) => ranked,
+    let recorded = crate::registry::recorded_origin(&state.storage, &key).await;
+    let order = match pub_rank(&state, &package, &ups).await {
+        Ok(order) => order,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = PubAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let identity = crate::registry::origin_identity(RegistryType::PubDart, &up.base);
         let same_origin = recorded.as_deref() == Some(identity.as_str());
         let url = format!(
@@ -283,7 +274,8 @@ async fn package_listing(
         // Empty validators ⇒ no conditional headers ⇒ always a 200, which is also how
         // the first fetch captures validators for next time. Validators only go to the
         // source that wrote them.
-        let validators = if state.config.pub_dart.revalidate && (!highest || same_origin) {
+        let validators = if state.config.pub_dart.revalidate && (recorded.is_none() || same_origin)
+        {
             read_validators(&state.storage, &key)
                 .await
                 .unwrap_or_default()
@@ -298,7 +290,7 @@ async fn package_listing(
             up.auth.as_deref().map(UpstreamAuth::Basic),
             &validators,
             &state.circuit_breaker,
-            pub_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::PubDart, &up.base),
         )
         .await;
         match result {
@@ -321,7 +313,7 @@ async fn package_listing(
                 let storage = state.storage.clone();
                 let key_clone = key.clone();
                 let bump = body.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("pub", async move {
                     if storage.put(&key_clone, &bump).await.is_ok() {
                         if let Some(origin) = origin {
@@ -342,7 +334,7 @@ async fn package_listing(
                     &state,
                     key.clone(),
                     rewritten.clone(),
-                    highest.then_some(up.base.as_str()),
+                    Some(up.base.as_str()),
                 )
                 .await;
                 write_validators(&state.storage, &key, &validators).await;
@@ -420,17 +412,15 @@ async fn version_metadata(
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = pub_selects_highest(&state);
-    let ranked = match pub_rank(&state, &package, &ups).await {
-        Ok(ranked) => ranked,
+    let order = match pub_rank(&state, &package, &ups).await {
+        Ok(order) => order,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = PubAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let url = format!(
             "{}/api/packages/{}/versions/{}",
             up.base.trim_end_matches('/'),
@@ -441,7 +431,7 @@ async fn version_metadata(
             &state,
             &url,
             up.auth.as_deref(),
-            pub_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::PubDart, &up.base),
         )
         .await
         {
@@ -449,13 +439,8 @@ async fn version_metadata(
                 let nora_base = pub_base_url(&state);
                 let rewritten =
                     rewrite_version_response(&data, &nora_base, &package).unwrap_or(data);
-                cache_bytes_with_origin(
-                    &state,
-                    key,
-                    rewritten.clone(),
-                    highest.then_some(up.base.as_str()),
-                )
-                .await;
+                cache_bytes_with_origin(&state, key, rewritten.clone(), Some(up.base.as_str()))
+                    .await;
                 return pub_json_response(rewritten);
             }
             Err(e) => {
@@ -524,17 +509,15 @@ async fn package_advisories(
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = pub_selects_highest(&state);
-    let ranked = match pub_rank(&state, &package, &ups).await {
-        Ok(ranked) => ranked,
+    let order = match pub_rank(&state, &package, &ups).await {
+        Ok(order) => order,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = PubAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let url = format!(
             "{}/api/packages/{}/advisories",
             up.base.trim_end_matches('/'),
@@ -544,18 +527,12 @@ async fn package_advisories(
             &state,
             &url,
             up.auth.as_deref(),
-            pub_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::PubDart, &up.base),
         )
         .await
         {
             Ok(data) => {
-                cache_bytes_with_origin(
-                    &state,
-                    key,
-                    data.clone(),
-                    highest.then_some(up.base.as_str()),
-                )
-                .await;
+                cache_bytes_with_origin(&state, key, data.clone(), Some(up.base.as_str())).await;
                 return pub_json_response(data);
             }
             Err(e) => {
@@ -663,7 +640,7 @@ async fn download_archive(
                 // A copy NORA owns has nowhere else to come from: unavailable, its bytes not sent.
                 // A proxied one is fetched again below and checked as on its first download.
                 crate::registry::Sidecar::Unreadable(e) => {
-                    if internal || pub_upstreams(&state).is_empty() {
+                    if internal || !pub_has_upstream(&state) {
                         return crate::registry::local_copy_unreadable(
                             "pub",
                             &format!("{key}.sha256"),
@@ -758,17 +735,15 @@ async fn download_archive(
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = pub_selects_highest(&state);
-    let ranked = match pub_rank(&state, &package, &ups).await {
-        Ok(ranked) => ranked,
+    let order = match pub_rank(&state, &package, &ups).await {
+        Ok(order) => order,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = pub_attempt_order(&state, &key, &ups, ranked).await;
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = PubAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let encoded_version = encode_segment(version);
         let url = if up.base.contains("pub.dev") {
             format!(
@@ -791,7 +766,7 @@ async fn download_archive(
             Duration::from_secs(state.config.pub_dart.proxy_timeout),
             up.auth.as_deref().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            pub_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::PubDart, &up.base),
         )
         .await;
         match result {
@@ -808,13 +783,8 @@ async fn download_archive(
                     return response;
                 }
                 let hash = hex::encode(sha2::Sha256::digest(&data));
-                cache_bytes_with_origin(
-                    &state,
-                    key.clone(),
-                    data.clone(),
-                    highest.then_some(up.base.as_str()),
-                )
-                .await;
+                cache_bytes_with_origin(&state, key.clone(), data.clone(), Some(up.base.as_str()))
+                    .await;
                 cache_bytes(&state, format!("{}.sha256", key), hash.into_bytes()).await;
                 state.repo_index.invalidate("pub");
 
@@ -888,20 +858,31 @@ fn pub_upstreams(state: &AppState) -> Vec<PubUpstream> {
         .pub_dart
         .upstreams()
         .into_iter()
-        .filter_map(|entry| {
-            if entry.url().trim().is_empty() {
-                return None;
-            }
-            Some(PubUpstream {
-                base: entry.url().to_string(),
-                auth: entry.auth().map(str::to_string),
-            })
+        .map(|entry| PubUpstream {
+            base: entry.url().to_string(),
+            auth: entry.auth().map(str::to_string),
         })
         .collect()
 }
 
-fn pub_selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::PubDart) == UpstreamSelection::HighestVersion
+fn pub_has_upstream(state: &AppState) -> bool {
+    pub_upstreams(state)
+        .iter()
+        .any(|up| !up.base.trim().is_empty())
+}
+
+/// Upstreams for requests without a single package coordinate (search): every non-explicit
+/// source in effective source order.
+fn pub_index_upstreams(state: &AppState) -> Vec<PubUpstream> {
+    let ups = pub_upstreams(state);
+    sources_for_config(&state.config, RegistryType::PubDart)
+        .into_iter()
+        .filter(|source| !source.explicit)
+        .filter_map(|source| source.upstream_index)
+        .filter_map(|index| ups.get(index))
+        .filter(|up| !up.base.trim().is_empty())
+        .cloned()
+        .collect()
 }
 
 fn pub_rank_ttls(state: &AppState) -> (Duration, Duration) {
@@ -911,14 +892,6 @@ fn pub_rank_ttls(state: &AppState) -> (Duration, Duration) {
         Duration::ZERO
     };
     (ttl, ttl.min(Duration::from_secs(30)))
-}
-
-fn pub_scope<'a>(state: &AppState, base: &'a str) -> BreakerScope<'a> {
-    if pub_selects_highest(state) {
-        BreakerScope::upstream(RegistryType::PubDart, base)
-    } else {
-        BreakerScope::from(RegistryType::PubDart)
-    }
 }
 
 #[derive(Default)]
@@ -980,20 +953,63 @@ async fn pub_rank(
     state: &AppState,
     package: &str,
     ups: &[PubUpstream],
-) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let urls: Vec<&str> = ups.iter().map(|up| up.base.as_str()).collect();
+) -> Result<Vec<PubUpstream>, crate::upstream_client::UpstreamError> {
+    let sources = candidates_for_config(&state.config, RegistryType::PubDart, package);
+    let candidate_indices: Vec<Option<usize>> = sources
+        .iter()
+        .map(|source| {
+            source
+                .upstream_index
+                .filter(|&index| ups.get(index).is_some_and(|up| !up.base.trim().is_empty()))
+        })
+        .collect();
+    let present: Vec<usize> = candidate_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    if present.len() == 1 {
+        // One candidate: skip the probe; the fetch itself reports its outcome.
+        return Ok(present
+            .into_iter()
+            .filter_map(|i| candidate_indices[i])
+            .map(|index| ups[index].clone())
+            .collect());
+    }
+    let cand_urls: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.map(|i| ups[i].base.clone()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
+    let probe_auths: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.and_then(|i| ups[i].auth.clone()))
+        .collect();
     let (ttl, negative_ttl) = pub_rank_ttls(state);
-    rank_upstreams(
+    let package_owned = package.to_string();
+    let ranked = rank_candidates(
         state,
         RegistryType::PubDart,
         package,
-        &urls,
+        &cands,
+        false,
         ttl,
         negative_ttl,
         |index, base| {
             let state = state.clone();
-            let auth = ups.get(index).and_then(|up| up.auth.clone());
-            let package = package.to_string();
+            let auth = probe_auths.get(index).cloned().flatten();
+            let package = package_owned.clone();
             async move {
                 let url = format!(
                     "{}/api/packages/{}",
@@ -1008,34 +1024,13 @@ async fn pub_rank(
             }
         },
     )
-    .await
-}
-
-async fn pub_attempt_order(
-    state: &AppState,
-    key: &str,
-    ups: &[PubUpstream],
-    ranked: Vec<usize>,
-) -> Vec<usize> {
-    let mut order = ranked;
-    if pub_selects_highest(state) {
-        if let Some(recorded) = crate::registry::recorded_origin(&state.storage, key).await {
-            if let Some(index) = ups.iter().position(|up| {
-                crate::registry::origin_identity(RegistryType::PubDart, &up.base) == recorded
-            }) {
-                if order.first() == Some(&index) || order.is_empty() {
-                    order.retain(|&candidate| candidate != index);
-                    order.insert(0, index);
-                } else if !order.contains(&index) {
-                    order.push(index);
-                }
-            }
-        }
-    }
-    if order.is_empty() {
-        order = (0..ups.len()).collect();
-    }
-    order
+    .await?;
+    let indices = if ranked.is_empty() { present } else { ranked };
+    Ok(indices
+        .into_iter()
+        .filter_map(|candidate| candidate_indices.get(candidate).copied().flatten())
+        .map(|index| ups[index].clone())
+        .collect())
 }
 
 async fn cache_bytes(state: &AppState, key: String, data: Vec<u8>) {
@@ -2388,9 +2383,9 @@ mod unreadable_sidecar {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod multi_upstream_selection_tests {
+mod multi_upstream_tests {
     use super::*;
-    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::config::{Proxy, ProxyEntry};
     use crate::secrets::ProtectedString;
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
@@ -2421,14 +2416,38 @@ mod multi_upstream_selection_tests {
         ProxyEntry::Full(Proxy {
             url,
             auth: Some(ProtectedString::from(auth)),
+            ..Default::default()
         })
     }
 
-    fn context(proxies: Vec<ProxyEntry>, selection: UpstreamSelection) -> TestContext {
+    fn context(proxies: Vec<ProxyEntry>) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.pub_dart.enabled = true;
             cfg.pub_dart.proxies = proxies;
-            cfg.pub_dart.upstream_selection = selection;
+            cfg.pub_dart.metadata_ttl = 300;
+            cfg.pub_dart.revalidate = false;
+            cfg.server.trust_upstream_dates = false;
+        })
+    }
+
+    fn named(url: String, name: &str, ignore_version: bool, explicit: bool) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url,
+            name: Some(name.to_string()),
+            ignore_version,
+            explicit,
+            ..Default::default()
+        })
+    }
+
+    fn context_with_rules(
+        proxies: Vec<ProxyEntry>,
+        rules: Vec<crate::config::PackageSourceRule>,
+    ) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.pub_dart.enabled = true;
+            cfg.pub_dart.proxies = proxies;
+            cfg.pub_dart.package_sources = rules;
             cfg.pub_dart.metadata_ttl = 300;
             cfg.pub_dart.revalidate = false;
             cfg.server.trust_upstream_dates = false;
@@ -2479,13 +2498,10 @@ mod multi_upstream_selection_tests {
         mount_listing(&low, "http", listing(&low.uri(), &["1.0.0"])).await;
         mount_listing(&high, "http", listing(&high.uri(), &["2.0.0"])).await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![
-                ProxyEntry::Simple(urls.0.clone()),
-                ProxyEntry::Simple(urls.1.clone()),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            ProxyEntry::Simple(urls.0.clone()),
+            ProxyEntry::Simple(urls.1.clone()),
+        ]);
         let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
@@ -2513,10 +2529,7 @@ mod multi_upstream_selection_tests {
         mount_archive(&first, "http", "1.0.0", "first").await;
         mount_archive(&second, "http", "1.0.0", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2539,10 +2552,7 @@ mod multi_upstream_selection_tests {
         mount_archive(&u0, "http", "1.0.0", "first-unknown").await;
         mount_archive(&u1, "http", "1.0.0", "second-unknown").await;
         let urls = (u0.uri(), u1.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2562,10 +2572,7 @@ mod multi_upstream_selection_tests {
         mount_listing(&next, "http", listing(&next.uri(), &["1.0.0"])).await;
         mount_archive(&next, "http", "1.0.0", "from-next").await;
         let urls = (winner.uri(), next.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2583,10 +2590,7 @@ mod multi_upstream_selection_tests {
         mount_archive_status(&failing, "http", "2.0.0", 503).await;
         mount_archive(&healthy, "http", "2.0.0", "healthy").await;
         let urls = (failing.uri(), healthy.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2608,7 +2612,6 @@ mod multi_upstream_selection_tests {
             cfg.pub_dart.enabled = true;
             cfg.pub_dart.proxies =
                 vec![ProxyEntry::Simple(tripped_url), ProxyEntry::Simple(urls.1)];
-            cfg.pub_dart.upstream_selection = UpstreamSelection::HighestVersion;
             cfg.pub_dart.metadata_ttl = 300;
             cfg.pub_dart.revalidate = false;
             cfg.circuit_breaker.enabled = true;
@@ -2647,13 +2650,10 @@ mod multi_upstream_selection_tests {
             .mount(&low)
             .await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![
-                ProxyEntry::Simple(urls.0.clone()),
-                ProxyEntry::Simple(urls.1.clone()),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            ProxyEntry::Simple(urls.0.clone()),
+            ProxyEntry::Simple(urls.1.clone()),
+        ]);
         let resp = send(&ctx.app, Method::GET, "/pub/api/packages?q=http", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
@@ -2687,10 +2687,7 @@ mod multi_upstream_selection_tests {
         mount_listing(&low, "http", listing(&low.uri(), &["1.0.0"])).await;
         mount_listing(&high, "http", listing(&high.uri(), &["2.0.0"])).await;
         mount_archive(&high, "http", "2.0.0", "high").await;
-        let ctx = context(
-            vec![full(low.uri(), auth_a), full(high.uri(), auth_b)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![full(low.uri(), auth_a), full(high.uri(), auth_b)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2733,10 +2730,7 @@ mod multi_upstream_selection_tests {
         mount_archive(&high, "http", "1.0.0", "one").await;
         mount_archive(&high, "http", "2.0.0", "two").await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let first = send(
             &ctx.app,
             Method::GET,
@@ -2768,17 +2762,17 @@ mod multi_upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_sends_no_extra_upstream_requests() {
+    async fn ignore_version_sources_keep_written_order() {
         let (first, second) = (MockServer::start().await, MockServer::start().await);
         mount_listing(&first, "http", listing(&first.uri(), &["1.0.0"])).await;
         mount_listing(&second, "http", listing(&second.uri(), &["2.0.0"])).await;
         mount_archive(&first, "http", "1.0.0", "first").await;
         mount_archive(&second, "http", "1.0.0", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::Order,
-        );
+        let ctx = context(vec![
+            named(urls.0.clone(), "first", true, false),
+            named(urls.1.clone(), "second", true, false),
+        ]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2788,28 +2782,185 @@ mod multi_upstream_selection_tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first");
-        let first_paths: Vec<String> = first
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|r| r.url.path().to_string())
-            .collect();
-        assert_eq!(first_paths, vec!["/packages/http/versions/1.0.0.tar.gz"]);
-        assert!(second
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .is_empty());
+        // Both anchors are probed for availability, but the written order decides the answer.
+        assert_eq!(listing_requests(&first, "http").await, 1);
+        assert_eq!(listing_requests(&second, "http").await, 1);
         let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
         assert!(body.contains("1.0.0"), "{body}");
         assert!(!body.contains("2.0.0"), "{body}");
-        assert!(second
+    }
+
+    #[tokio::test]
+    async fn package_sources_limits_probing_and_serving_to_named_sources() {
+        let (alpha, beta) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&alpha, "http", listing(&alpha.uri(), &["1.0.0"])).await;
+        mount_listing(&beta, "http", listing(&beta.uri(), &["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha.uri(), "alpha", false, false),
+            named(beta.uri(), "beta", false, false),
+        ];
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "http".to_string(),
+            sources: vec!["beta".to_string()],
+        }];
+        let ctx = context_with_rules(proxies, rules);
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(alpha
             .received_requests()
             .await
             .unwrap_or_default()
             .is_empty());
+        assert!(!beta
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+
+        let (alpha2, beta2) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&alpha2, "http", listing(&alpha2.uri(), &["1.0.0"])).await;
+        mount_listing(&beta2, "http", listing(&beta2.uri(), &["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha2.uri(), "alpha", false, false),
+            named(beta2.uri(), "beta", false, false),
+        ];
+        let local_only = vec![crate::config::PackageSourceRule {
+            pattern: "http".to_string(),
+            sources: vec!["local".to_string()],
+        }];
+        let ctx = context_with_rules(proxies, local_only);
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(alpha2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        assert!(beta2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_is_only_asked_when_a_rule_names_it() {
+        let (alpha, private) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&alpha, "http", listing(&alpha.uri(), &["1.0.0"])).await;
+        mount_listing(&private, "http", listing(&private.uri(), &["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha.uri(), "alpha", false, false),
+            named(private.uri(), "private", false, true),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!alpha
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        assert!(private
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+
+        let (alpha2, private2) = (MockServer::start().await, MockServer::start().await);
+        mount_listing(&alpha2, "http", listing(&alpha2.uri(), &["1.0.0"])).await;
+        mount_listing(&private2, "http", listing(&private2.uri(), &["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha2.uri(), "alpha", false, false),
+            named(private2.uri(), "private", false, true),
+        ];
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "*".to_string(),
+            sources: vec!["private".to_string()],
+        }];
+        let ctx = context_with_rules(proxies, rules);
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(alpha2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        assert!(!private2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_splits_version_comparison_segments() {
+        let alpha = MockServer::start().await;
+        mount_listing(&alpha, "http", listing(&alpha.uri(), &["9.0.0"])).await;
+        let beta = MockServer::start().await;
+        mount_listing(&beta, "http", listing(&beta.uri(), &["1.0.0"])).await;
+        let gamma = MockServer::start().await;
+        mount_listing(&gamma, "http", listing(&gamma.uri(), &["2.0.0"])).await;
+        let delta = MockServer::start().await;
+        mount_listing(&delta, "http", listing(&delta.uri(), &["5.0.0"])).await;
+        let proxies = vec![
+            named(alpha.uri(), "alpha", false, false),
+            named(beta.uri(), "beta", true, false),
+            named(gamma.uri(), "gamma", false, false),
+            named(delta.uri(), "delta", false, false),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("9.0.0"), "{body}");
+
+        let alpha_missing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/packages/http"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&alpha_missing)
+            .await;
+        let beta2 = MockServer::start().await;
+        mount_listing(&beta2, "http", listing(&beta2.uri(), &["1.0.0"])).await;
+        let proxies = vec![
+            named(alpha_missing.uri(), "alpha", false, false),
+            named(beta2.uri(), "beta", true, false),
+            named(gamma.uri(), "gamma", false, false),
+            named(delta.uri(), "delta", false, false),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("5.0.0"), "{body}");
+
+        let beta_missing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/packages/http"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&beta_missing)
+            .await;
+        let gamma2 = MockServer::start().await;
+        mount_listing(&gamma2, "http", listing(&gamma2.uri(), &["2.0.0"])).await;
+        let delta2 = MockServer::start().await;
+        mount_listing(&delta2, "http", listing(&delta2.uri(), &["5.0.0"])).await;
+        let proxies = vec![
+            named(alpha_missing.uri(), "alpha", false, false),
+            named(beta_missing.uri(), "beta", true, false),
+            named(gamma2.uri(), "gamma", false, false),
+            named(delta2.uri(), "delta", false, false),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/pub/api/packages/http", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("5.0.0"), "{body}");
     }
 }

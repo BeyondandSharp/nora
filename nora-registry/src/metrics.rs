@@ -195,13 +195,14 @@ pub static PROXY_COALESCED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("failed to create PROXY_COALESCED_TOTAL metric at startup")
 });
 
-/// Multi-upstream ranking outcomes: `winner` (the first configured candidate won),
-/// `fallback` (a later candidate ranked first) or `none` (no candidate selected).
+/// Upstream ranking outcomes by registry and outcome: `winner` (the first candidate in
+/// source order ranked first), `fallback` (a later candidate ranked first) or `none` (no
+/// candidate selected, including a guard refusal).
 pub static UPSTREAM_SELECTION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "nora_upstream_selection_total",
-        "Upstream selection outcomes by registry, mode and outcome",
-        &["registry", "mode", "outcome"]
+        "Upstream ranking outcomes by registry and outcome",
+        &["registry", "outcome"]
     )
     .expect("failed to create UPSTREAM_SELECTION_TOTAL metric at startup")
 });

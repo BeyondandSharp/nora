@@ -29,7 +29,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::registry::RepoProxyEntry;
-use crate::config::{UpstreamAuth, UpstreamSelection};
+use crate::config::UpstreamAuth;
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::registry_type::RegistryType;
@@ -983,7 +983,6 @@ async fn pinned_get(
     if !proxied_path_ok(repo, path) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let highest = deb_selects_highest(state);
     match Pinned::resolve(&state.storage, repo, digest, path).await {
         Ok(Pinned::InRelease) => {
             let index = InReleaseAt { repo, path };
@@ -995,23 +994,24 @@ async fn pinned_get(
         }
         Ok(Pinned::Detached) => StatusCode::NOT_FOUND.into_response(),
         Ok(Pinned::Listed(listed)) => {
-            if highest {
-                ranked_listed_get(state, repo, entry, path, listed).await
-            } else {
+            if entry.entries().len() <= 1 {
                 listed_get(state, repo, entry, path, listed).await
+            } else {
+                ranked_listed_get(state, repo, entry, path, listed).await
             }
         }
         Ok(Pinned::Live) => {
-            if highest {
-                ranked_proxied_get(state, repo, entry, path).await
-            } else {
+            if entry.entries().len() <= 1 {
                 proxied_get(state, repo, entry, path).await
+            } else {
+                ranked_proxied_get(state, repo, entry, path).await
             }
         }
         Err(response) => response,
     }
 }
 
+/// The single-upstream path: keeps the streaming and pin behavior of the default order.
 async fn listed_get(
     state: &AppState,
     repo: &str,
@@ -1119,6 +1119,7 @@ async fn ranked_listed_get(
     }
 }
 
+/// The single-upstream proxy path.
 async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1143,12 +1144,6 @@ async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path:
         ProxiedFile::ByHash(by_hash) => file.immutable_metadata(by_hash.sha256()).await,
         ProxiedFile::Metadata => file.metadata(state.config.deb.metadata_ttl).await,
     }
-}
-
-fn proxied_path_ok(repo: &str, path: &str) -> bool {
-    crate::registry::deb_upstream_path_ok(path)
-        && validate_storage_key(&package_key(repo, path)).is_ok()
-        && !path.starts_with(META_DIR)
 }
 
 fn upstream_url(entry: &RepoProxyEntry, path: &str) -> String {
@@ -1179,11 +1174,13 @@ fn proxy_file<'a>(
     })
 }
 
-const MAX_DEB_INDEX_BYTES: usize = 64 * 1024 * 1024;
-
-fn deb_selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::Deb) == UpstreamSelection::HighestVersion
+fn proxied_path_ok(repo: &str, path: &str) -> bool {
+    crate::registry::deb_upstream_path_ok(path)
+        && validate_storage_key(&package_key(repo, path)).is_ok()
+        && !path.starts_with(META_DIR)
 }
+
+const MAX_DEB_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 /// The directory holding the suite's index: `""` for a flat repo, `dists/<suite>` for a
 /// structured one. `None` for a path that belongs to no index directory (a `pool/` package).
@@ -1894,13 +1891,13 @@ async fn download(
     // which are server-generated only for hosted repos) proxies to the
     // configured upstream. Packages are immutable; metadata is TTL-bounded.
     if let Some(entry) = state.config.deb.proxies.get(&repo) {
-        let highest = deb_selects_highest(&state);
+        let single = entry.entries().len() <= 1;
         return match RepoPath::parse(&path) {
             Some(RepoPath::Live(path)) => {
-                if highest {
-                    ranked_proxied_get(&state, &repo, entry, path).await
-                } else {
+                if single {
                     proxied_get(&state, &repo, entry, path).await
+                } else {
+                    ranked_proxied_get(&state, &repo, entry, path).await
                 }
             }
             Some(RepoPath::Pinned(digest, rest)) => {
@@ -3481,7 +3478,6 @@ mod structured_tests {
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
     use crate::config::registry::{RepoProxy, RepoProxyEntry};
-    use crate::config::UpstreamSelection;
     use crate::test_helpers::{
         body_bytes, create_test_context_in_memory, create_test_context_with_config,
         create_test_context_with_storage_and_config, op_counting_storage, send,
@@ -3630,20 +3626,28 @@ mod proxy_tests {
             Some(auth) => RepoProxyEntry::Full(RepoProxy {
                 url: url.to_string(),
                 auth: Some(auth.into()),
+                ..Default::default()
             }),
             None => RepoProxyEntry::Simple(url.to_string()),
         }
     }
 
+    fn named_upstream_entry(url: &str, name: &str, ignore_version: bool) -> RepoProxyEntry {
+        RepoProxyEntry::Full(RepoProxy {
+            url: url.to_string(),
+            name: Some(name.to_string()),
+            ignore_version,
+            ..Default::default()
+        })
+    }
+
     fn ranked_context(
         upstreams: Vec<RepoProxyEntry>,
-        selection: UpstreamSelection,
         metadata_ttl: i64,
     ) -> crate::test_helpers::TestContext {
         create_test_context_in_memory(move |cfg| {
             cfg.deb.enabled = true;
             cfg.deb.metadata_ttl = metadata_ttl;
-            cfg.deb.upstream_selection = selection;
             cfg.deb
                 .proxies
                 .insert("debian".to_string(), RepoProxyEntry::Multiple(upstreams));
@@ -3674,12 +3678,6 @@ mod proxy_tests {
                 .filter(|request| request.url.path() == path)
                 .count()
         })
-    }
-
-    async fn total_asked(up: &MockServer) -> usize {
-        up.received_requests()
-            .await
-            .map_or(0, |requests| requests.len())
     }
 
     async fn get(ctx: &crate::test_helpers::TestContext, path: &str) -> (StatusCode, Vec<u8>) {
@@ -3725,7 +3723,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
 
@@ -3759,7 +3756,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -3780,7 +3776,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -3815,7 +3810,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         assert_eq!(
@@ -3853,7 +3847,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         assert_eq!(
@@ -3874,7 +3867,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), Some("user:pass")),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -3904,7 +3896,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         assert_eq!(
@@ -3928,24 +3919,92 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_never_probes_or_falls_back() {
+    async fn written_order_holds_when_every_upstream_is_an_anchor() {
         let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "InRelease", inrelease("2026-07-10T00:00:00Z", "a")).await;
+        serve(&b, "InRelease", inrelease("2026-07-30T00:00:00Z", "b")).await;
         serve(&a, "pool/main/f/foo/foo_1.0-1_amd64.deb", b"pkg-a".to_vec()).await;
         serve(&b, "pool/main/f/foo/foo_1.0-1_amd64.deb", b"pkg-b".to_vec()).await;
         let ctx = ranked_context(
             vec![
-                upstream_entry(&a.uri(), None),
-                upstream_entry(&b.uri(), None),
+                named_upstream_entry(&a.uri(), "a", true),
+                named_upstream_entry(&b.uri(), "b", true),
             ],
-            UpstreamSelection::Order,
             300,
         );
         assert_eq!(
             get(&ctx, "/deb/debian/pool/main/f/foo/foo_1.0-1_amd64.deb").await,
             (StatusCode::OK, b"pkg-a".to_vec())
         );
-        assert_eq!(total_asked(&b).await, 0);
-        assert_eq!(asked(&a, "dists/bookworm/InRelease").await, 0);
+        // Both anchors are probed to know they are available, but neither takes part in version
+        // comparison: the written order decides and the package is not requested from b.
+        assert_eq!(asked(&a, "InRelease").await, 1);
+        assert_eq!(asked(&b, "InRelease").await, 1);
+        assert_eq!(asked(&b, "pool/main/f/foo/foo_1.0-1_amd64.deb").await, 0);
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_keeps_its_place_and_segments_rank_between_anchors() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let mid = MockServer::start().await;
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        serve(
+            &a,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-10T00:00:00Z", "a"),
+        )
+        .await;
+        serve(
+            &b,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-30T00:00:00Z", "b"),
+        )
+        .await;
+        serve(
+            &mid,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-31T00:00:00Z", "mid"),
+        )
+        .await;
+        serve(
+            &c,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-15T00:00:00Z", "c"),
+        )
+        .await;
+        serve(
+            &d,
+            "dists/bookworm/InRelease",
+            inrelease("2026-07-25T00:00:00Z", "d"),
+        )
+        .await;
+        let package = "pool/main/f/foo/foo_1.0-1_amd64.deb";
+        serve(&c, package, b"pkg-c".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                named_upstream_entry(&a.uri(), "a", false),
+                named_upstream_entry(&b.uri(), "b", false),
+                named_upstream_entry(&mid.uri(), "mid", true),
+                named_upstream_entry(&c.uri(), "c", false),
+                named_upstream_entry(&d.uri(), "d", false),
+            ],
+            0,
+        );
+        let (status, body) = get(&ctx, "/deb/debian/dists/bookworm/InRelease").await;
+        assert_eq!(status, StatusCode::OK);
+        // Before the anchor: b (Jul 30) before a (Jul 10); after it: d (Jul 25) before c (Jul 15).
+        // The anchor's own date (Jul 31) is never compared; it stays between them.
+        assert_eq!(body, inrelease("2026-07-30T00:00:00Z", "b"));
+        assert_eq!(
+            get(&ctx, &format!("/deb/debian/{package}")).await,
+            (StatusCode::OK, b"pkg-c".to_vec())
+        );
+        for server in [&b, &a, &mid, &d, &c] {
+            assert!(asked(server, package).await >= 1);
+        }
+        assert_eq!(asked(&c, package).await, 1);
     }
 
     #[tokio::test]
@@ -3964,7 +4023,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -4004,7 +4062,6 @@ mod proxy_tests {
                 upstream_entry(&c.uri(), None),
                 upstream_entry(&d.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         pkg_ctx

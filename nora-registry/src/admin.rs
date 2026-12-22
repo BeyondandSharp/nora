@@ -25,7 +25,6 @@ use crate::auth::{AuthenticatedUser, MintLifetimeCeiling, NamespaceAuthority};
 use crate::registry_type::RegistryType;
 use crate::settings::{self, SettingsError};
 use crate::tokens::{MintLifetime, Role};
-use crate::upstream_select::UpstreamSelection;
 use crate::AppState;
 
 /// Minimum seconds between two accepted reindex calls. A reindex flips dirty
@@ -52,12 +51,20 @@ pub fn routes() -> Router<AppState> {
             put(admin_reorder_upstreams),
         )
         .route(
-            "/api/v1/admin/upstreams/{format}/selection",
-            put(admin_set_selection),
+            "/api/v1/admin/upstreams/{format}/sources/order",
+            put(admin_reorder_sources),
+        )
+        .route(
+            "/api/v1/admin/upstreams/{format}/rules",
+            post(admin_add_package_rule),
+        )
+        .route(
+            "/api/v1/admin/upstreams/{format}/rules/{index}",
+            delete(admin_remove_package_rule),
         )
         .route(
             "/api/v1/admin/upstreams/{format}/{index}",
-            delete(admin_delete_upstream),
+            put(admin_update_upstream).delete(admin_delete_upstream),
         )
 }
 
@@ -369,6 +376,52 @@ fn body_order(body: &Map<String, Value>) -> Result<Vec<usize>, SettingsError> {
     Ok(order)
 }
 
+fn body_names(body: &Map<String, Value>) -> Result<Vec<String>, SettingsError> {
+    let Some(value) = body.get("names") else {
+        return Err(SettingsError::Invalid(
+            vec!["names is required".to_string()],
+        ));
+    };
+    let Some(items) = value.as_array() else {
+        return Err(SettingsError::Invalid(vec![
+            "names must be an array of source names".to_string(),
+        ]));
+    };
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(SettingsError::Invalid(vec![
+                "names must be an array of source names".to_string(),
+            ]));
+        };
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+fn body_rule(body: &Map<String, Value>) -> Result<(String, Vec<String>), SettingsError> {
+    let Some(pattern) = body.get("pattern").and_then(Value::as_str) else {
+        return Err(SettingsError::Invalid(vec![
+            "pattern must be a string".to_string()
+        ]));
+    };
+    let Some(items) = body.get("sources").and_then(Value::as_array) else {
+        return Err(SettingsError::Invalid(vec![
+            "sources must be an array of source names".to_string(),
+        ]));
+    };
+    let mut sources = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = item.as_str() else {
+            return Err(SettingsError::Invalid(vec![
+                "sources must be an array of source names".to_string(),
+            ]));
+        };
+        sources.push(name.to_string());
+    }
+    Ok((pattern.to_string(), sources))
+}
+
 async fn admin_get_settings(State(state): State<AppState>) -> Json<settings::SettingsView> {
     Json(settings::settings_view(&state))
 }
@@ -459,6 +512,29 @@ async fn admin_delete_upstream(
     Ok(Json(applied))
 }
 
+async fn admin_update_upstream(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((format_raw, index_raw)): Path<(String, String)>,
+    Query(query): Query<GroupQuery>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let index = parse_index(&index_raw)?;
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let applied =
+        settings::update_upstream(&state, format, query.group.as_deref(), index, object).await?;
+    state.audit.log(AuditEntry::new(
+        "upstream_update",
+        &user.0,
+        "",
+        format.as_str(),
+        &format!("index={index}"),
+    ));
+    Ok(Json(applied))
+}
+
 async fn admin_reorder_upstreams(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
@@ -481,7 +557,7 @@ async fn admin_reorder_upstreams(
     Ok(Json(applied))
 }
 
-async fn admin_set_selection(
+async fn admin_reorder_sources(
     State(state): State<AppState>,
     Extension(user): Extension<AuthenticatedUser>,
     Path(format_raw): Path<String>,
@@ -490,22 +566,53 @@ async fn admin_set_selection(
     let format = parse_format(&format_raw)?;
     let body = json_body(body)?;
     let object = body_object(&body)?;
-    let mode = object
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(UpstreamSelection::parse)
-        .ok_or_else(|| {
-            SettingsError::Invalid(vec![
-                "mode must be \"order\" or \"highest_version\"".to_string()
-            ])
-        })?;
-    let applied = settings::set_selection(&state, format, mode).await?;
+    let names = body_names(object)?;
+    let applied = settings::reorder_sources(&state, format, &names).await?;
     state.audit.log(AuditEntry::new(
-        "upstream_selection",
+        "sources_reorder",
         &user.0,
         "",
         format.as_str(),
-        &format!("mode={}", mode.as_str()),
+        "sources reordered",
+    ));
+    Ok(Json(applied))
+}
+
+async fn admin_add_package_rule(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(format_raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let (pattern, sources) = body_rule(object)?;
+    let applied = settings::add_package_rule(&state, format, &pattern, &sources).await?;
+    state.audit.log(AuditEntry::new(
+        "package_rule_add",
+        &user.0,
+        "",
+        format.as_str(),
+        &format!("pattern={pattern}"),
+    ));
+    Ok(Json(applied))
+}
+
+async fn admin_remove_package_rule(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((format_raw, index_raw)): Path<(String, String)>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let index = parse_index(&index_raw)?;
+    let applied = settings::remove_package_rule(&state, format, index).await?;
+    state.audit.log(AuditEntry::new(
+        "package_rule_remove",
+        &user.0,
+        "",
+        format.as_str(),
+        &format!("index={index}"),
     ));
     Ok(Json(applied))
 }
@@ -910,10 +1017,21 @@ mod tests {
                 "/api/v1/admin/upstreams/notaformat/order",
                 "{}",
             ),
+            (Method::PUT, "/api/v1/admin/upstreams/notaformat/0", "{}"),
             (
                 Method::PUT,
-                "/api/v1/admin/upstreams/notaformat/selection",
+                "/api/v1/admin/upstreams/notaformat/sources/order",
                 "{}",
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/upstreams/notaformat/rules",
+                "{}",
+            ),
+            (
+                Method::DELETE,
+                "/api/v1/admin/upstreams/npm/rules/notanumber",
+                "",
             ),
         ] {
             let resp = send_with_headers(
@@ -931,6 +1049,199 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
         assert_eq!(json["supported"], serde_json::Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn admin_source_model_endpoints_manage_upstreams_and_rules() {
+        let _lock = crate::test_env::env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[cargo]\nsource_order = [\"local\", \"a.example\"]\nproxies = [\"https://a.example\"]\n",
+        )
+        .unwrap();
+        let _path = ConfigPathGuard::set(&path);
+        let ctx = crate::test_helpers::create_test_context();
+        let json_request = |method, uri: &'static str, body: &str| {
+            let app = ctx.app.clone();
+            let body = body.to_string();
+            async move {
+                send_with_headers(
+                    &app,
+                    method,
+                    uri,
+                    vec![("Content-Type", "application/json")],
+                    body,
+                )
+                .await
+            }
+        };
+
+        let resp = send(&ctx.app, Method::GET, "/api/v1/admin/upstreams/cargo", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+        assert!(json.get("selection").is_none());
+        assert_eq!(
+            json["source_names"],
+            serde_json::json!(["local", "a.example"])
+        );
+        assert_eq!(json["sources"][0]["name"], "local");
+        assert_eq!(json["sources"][0]["local"], true);
+        assert_eq!(
+            json["sources"][0]["upstream_index"],
+            serde_json::Value::Null
+        );
+        assert_eq!(json["sources"][1]["name"], "a.example");
+        assert_eq!(json["sources"][1]["upstream_index"], serde_json::json!(0));
+        assert!(json["rules"].as_array().is_some_and(Vec::is_empty));
+
+        let resp = json_request(
+            Method::POST,
+            "/api/v1/admin/upstreams/cargo",
+            r#"{"url":"https://b.example","name":"beta","ignore_version":true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+        assert_eq!(json["restart_required"], true);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(saved.cargo.upstreams().len(), 2);
+        assert_eq!(saved.cargo.upstreams()[1].name(), Some("beta"));
+        assert!(saved.cargo.upstreams()[1].ignore_version());
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "local".to_string(),
+                "a.example".to_string(),
+                "beta".to_string()
+            ])
+        );
+
+        let resp = json_request(
+            Method::PUT,
+            "/api/v1/admin/upstreams/cargo/0",
+            r#"{"name":"alpha","explicit":true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(saved.cargo.upstreams()[0].name(), Some("alpha"));
+        assert!(saved.cargo.upstreams()[0].explicit());
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "local".to_string(),
+                "alpha".to_string(),
+                "beta".to_string()
+            ])
+        );
+
+        let resp = json_request(
+            Method::POST,
+            "/api/v1/admin/upstreams/cargo/rules",
+            r#"{"pattern":"foo/*","sources":["local","alpha"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(saved.cargo.package_sources.len(), 1);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "foo/*");
+        assert_eq!(
+            saved.cargo.package_sources[0].sources,
+            vec!["local", "alpha"]
+        );
+
+        let resp = json_request(Method::DELETE, "/api/v1/admin/upstreams/cargo/rules/0", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert!(saved.cargo.package_sources.is_empty());
+
+        let resp = json_request(
+            Method::PUT,
+            "/api/v1/admin/upstreams/cargo/sources/order",
+            r#"{"names":["alpha","local","beta"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "alpha".to_string(),
+                "local".to_string(),
+                "beta".to_string()
+            ])
+        );
+
+        let resp = json_request(Method::DELETE, "/api/v1/admin/upstreams/cargo/1", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(saved.cargo.upstreams().len(), 1);
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec!["alpha".to_string(), "local".to_string()])
+        );
+
+        // The order endpoint still accepts the old upstream-index form.
+        let resp = json_request(
+            Method::PUT,
+            "/api/v1/admin/upstreams/cargo/order",
+            r#"{"order":[0]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn admin_source_model_endpoints_require_admin_role() {
+        let _lock = crate::test_env::env_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[cargo]\nproxies = [\"https://a.example\"]\n").unwrap();
+        let _path = ConfigPathGuard::set(&path);
+        let ctx = create_test_context_with_auth(&[]);
+        let write = mint(&ctx, Role::Write);
+        let auth = format!("Bearer {write}");
+        for (method, uri, body) in [
+            (
+                Method::PUT,
+                "/api/v1/admin/upstreams/cargo/0",
+                r#"{"explicit":true}"#,
+            ),
+            (
+                Method::POST,
+                "/api/v1/admin/upstreams/cargo/rules",
+                r#"{"pattern":"*","sources":["local"]}"#,
+            ),
+            (Method::DELETE, "/api/v1/admin/upstreams/cargo/rules/0", ""),
+            (
+                Method::PUT,
+                "/api/v1/admin/upstreams/cargo/sources/order",
+                r#"{"names":["local","a.example"]}"#,
+            ),
+        ] {
+            let resp = send_with_headers(
+                &ctx.app,
+                method,
+                uri,
+                vec![
+                    ("Authorization", &auth),
+                    ("Content-Type", "application/json"),
+                ],
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
     }
 
     // ── in-process restart (POST /api/v1/admin/restart) ──────────────────

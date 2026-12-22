@@ -12,11 +12,13 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{UpstreamAuth, UpstreamSelection};
+use crate::config::UpstreamAuth;
 use crate::registry::{method_not_allowed, proxy_fetch_on_429, On429, UpstreamMiss};
 use crate::registry_type::RegistryType;
 use crate::storage::StorageError;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::validation::ends_with_ci;
 use crate::AppState;
 use axum::{
@@ -30,6 +32,7 @@ use axum::{
 use quick_xml::{events::Event, Reader};
 use sha2::Digest;
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Build the storage key for a Maven artifact at repo-relative `path`.
@@ -337,8 +340,182 @@ fn maven_rank_ttls(state: &AppState) -> (Duration, Duration) {
     (ttl, ttl.min(Duration::from_secs(30)))
 }
 
-fn maven_selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::Maven) == UpstreamSelection::HighestVersion
+/// The canonical package name (`group:artifact`) a Maven request path names, used to match
+/// `package_sources` rules. A SNAPSHOT version's metadata document belongs to its artifact.
+fn maven_package_name(path: &str) -> String {
+    match classify_path(path) {
+        MavenPathKind::VersionFile(coords) => format!(
+            "{}:{}",
+            coords.group_path.replace('/', "."),
+            coords.artifact_id
+        ),
+        MavenPathKind::ArtifactMeta {
+            group_path,
+            artifact_id,
+            ..
+        } => match version_document_owner(&group_path, &artifact_id) {
+            Some((group, artifact)) => {
+                format!("{}:{artifact}", group.replace('/', "."))
+            }
+            None => format!("{}:{artifact_id}", group_path.replace('/', ".")),
+        },
+        MavenPathKind::Opaque => path.to_string(),
+    }
+}
+
+/// Whether the locally stored object at `key` is hosted here rather than a proxied cache copy.
+async fn maven_key_is_hosted(state: &AppState, key: &str) -> bool {
+    state.storage.stat(key).await.is_some()
+        && crate::registry::recorded_origin(&state.storage, key)
+            .await
+            .is_none()
+}
+
+/// Whether the request coordinate exists in local hosting (a locally deployed version file or a
+/// locally written metadata document), never counting a proxy cache copy as hosted.
+async fn maven_local_present(state: &AppState, path: &str, key: &str) -> bool {
+    match classify_path(path) {
+        MavenPathKind::VersionFile(coords) => {
+            if !maven_key_is_hosted(state, key).await {
+                return false;
+            }
+            // A deployed version has the artifact's hosted metadata document beside it (every
+            // upload regenerates it); a cached copy seeded without one is not local hosting.
+            let metadata_key = format!(
+                "maven/{}/{}/maven-metadata.xml",
+                coords.group_path, coords.artifact_id
+            );
+            state.storage.stat(&metadata_key).await.is_some()
+        }
+        MavenPathKind::ArtifactMeta {
+            group_path,
+            artifact_id,
+            ..
+        } => {
+            if maven_key_is_hosted(state, key).await {
+                return true;
+            }
+            let (owner_group, owner_artifact) =
+                match version_document_owner(&group_path, &artifact_id) {
+                    Some((group, artifact)) => (group.to_string(), artifact.to_string()),
+                    None => (group_path, artifact_id),
+                };
+            let prefix = format!("maven/{owner_group}/{owner_artifact}/");
+            let Ok(keys) = state.storage.list(&prefix).await else {
+                return false;
+            };
+            for candidate in keys {
+                let Some(file) = MavenVersionFile::parse(&candidate) else {
+                    continue;
+                };
+                if !file.of_artifact(&owner_group, &owner_artifact) {
+                    continue;
+                }
+                if crate::registry::recorded_origin(&state.storage, &candidate)
+                    .await
+                    .is_none()
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        MavenPathKind::Opaque => maven_key_is_hosted(state, key).await,
+    }
+}
+
+/// Answer a request from the local source: a hosted metadata document (or an artifact-level
+/// document rebuilt from the hosted versions) or a locally held artifact. Returns `None` for a
+/// missing artifact so the ranked walk can continue; a missing metadata document when local is
+/// the winner is a 404.
+async fn serve_maven_local(
+    state: &AppState,
+    path: &str,
+    key: &str,
+    metadata_request: Option<&(String, String, String, Option<&'static str>)>,
+    local_cached: Option<&Bytes>,
+    curation_coords: Option<&(String, String)>,
+    publish_date: Option<i64>,
+) -> Option<Response> {
+    if let Some((group_path, artifact_id, document_path, requested_checksum)) = metadata_request {
+        let document_key = storage_key(document_path);
+        let data = match state.storage.get(&document_key).await {
+            Ok(data) => Some(data),
+            Err(StorageError::NotFound) => {
+                match stored_artifact_versions(state, group_path, artifact_id).await {
+                    Ok(versions) if !versions.is_empty() => merge_artifact_metadata(
+                        &group_path.replace('/', "."),
+                        artifact_id,
+                        None,
+                        &versions,
+                        None,
+                    )
+                    .map(Bytes::from),
+                    _ => None,
+                }
+            }
+            Err(e) => {
+                tracing::warn!(key = %document_key, error = %e, "maven: local metadata unreadable");
+                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        };
+        let Some(data) = data else {
+            return Some(StatusCode::NOT_FOUND.into_response());
+        };
+        let response_data = match requested_checksum {
+            Some(suffix) => match checksum_hex(suffix, &data) {
+                Some(checksum) => Bytes::from(checksum),
+                None => return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+            },
+            None => data,
+        };
+        state.metrics.record_download("maven");
+        state.metrics.record_cache_hit("maven");
+        return Some(with_content_type(path, response_data).into_response());
+    }
+    let data = match local_cached.cloned() {
+        Some(data) => Some(data),
+        None => state.storage.get(key).await.ok(),
+    }?;
+    if let Some((maven_name, maven_version)) = curation_coords {
+        if let Some(response) = crate::curation::verify_integrity(
+            &state.curation().curation_engine,
+            crate::curation::RegistryType::Maven,
+            maven_name,
+            Some(maven_version),
+            &data,
+        ) {
+            return Some(response);
+        }
+        let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+            state.config.curation.maven.quarantine.as_ref().or(state
+                .config
+                .curation
+                .quarantine
+                .as_ref()),
+            state
+                .config
+                .curation
+                .maven
+                .quarantine_ttl
+                .as_deref()
+                .or(state.config.curation.quarantine_ttl.as_deref()),
+        );
+        if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+            &state.digest_store,
+            "maven",
+            &data,
+            &q_mode,
+            q_secs,
+            "cache",
+            publish_date,
+        ) {
+            return Some(resp);
+        }
+    }
+    state.metrics.record_download("maven");
+    state.metrics.record_cache_hit("maven");
+    Some(with_content_type(path, data).into_response())
 }
 
 /// The coordinate a ranking is cached under and the metadata path probed for it. `None` when
@@ -386,7 +563,7 @@ async fn maven_probe_versions(
     upstream: &str,
     auth: Option<&str>,
     probe_path: &str,
-) -> Result<ProbeOutcome, crate::upstream_client::UpstreamError> {
+) -> Result<(ProbeOutcome, Option<Bytes>), crate::upstream_client::UpstreamError> {
     let url = format!("{}/{}", upstream.trim_end_matches('/'), probe_path);
     let scope = BreakerScope::upstream(RegistryType::Maven, upstream);
     let result = proxy_fetch_on_429(
@@ -404,8 +581,11 @@ async fn maven_probe_versions(
     )
     .await;
     match result {
-        Ok(data) => Ok(maven_probe_outcome(&data)),
-        Err(e) => probe_from_proxy_error(&e, upstream),
+        Ok(data) => {
+            let outcome = maven_probe_outcome(&data);
+            Ok((outcome, Some(Bytes::from(data))))
+        }
+        Err(e) => Ok((probe_from_proxy_error(&e, upstream)?, None)),
     }
 }
 
@@ -515,6 +695,14 @@ async fn download(
         })
         .unwrap_or(false);
 
+    // Source candidates for this coordinate (already filtered by `package_sources` and
+    // ordered by `source_order`). The local source answers from the locally hosted copy.
+    let package_name = maven_package_name(&path);
+    let candidates =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Maven, &package_name);
+    let local_candidate = candidates.iter().any(|source| source.local);
+    let local_first_candidate = candidates.first().is_some_and(|source| source.local);
+
     // Release date for the digest-quarantine first-seen clock (#748/#750), hoisted
     // to function scope so the serve gate below can use it. Maven's repo layout
     // exposes no per-artifact upload date, so for a Maven Central upstream we query
@@ -526,6 +714,15 @@ async fn download(
     // so a cheap local stat skips the upstream round-trip — a cache hit never pays it.
     let cached_meta = state.storage.stat(&key).await;
     let already_cached = cached_meta.is_some();
+    // A locally hosted copy is not served ahead of a higher-ranked upstream or when the rules
+    // leave the local source out for this package; a proxied cache copy still hits as before.
+    let cached_is_hosted = if cached_meta.is_some() && !(local_candidate && local_first_candidate) {
+        crate::registry::recorded_origin(&state.storage, &key)
+            .await
+            .is_none()
+    } else {
+        false
+    };
     let publish_date: Option<i64> =
         if let Some((ref maven_name, ref maven_version)) = curation_coords {
             if state.config.maven.proxies.is_empty() {
@@ -607,6 +804,7 @@ async fn download(
             )
         });
     if !is_mutable_maven_path(&path)
+        && !cached_is_hosted
         && matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off)
         && !integrity_applies
     {
@@ -640,6 +838,12 @@ async fn download(
     if let Some(e @ crate::storage::StorageError::IntegrityViolation) = &read_failure {
         return crate::registry::local_copy_unreadable("maven", &key, e);
     }
+    let local_cached = if cached_is_hosted {
+        cached.clone()
+    } else {
+        None
+    };
+    let cached = if cached_is_hosted { None } else { cached };
 
     // maven-metadata.xml and SNAPSHOT artifacts are MUTABLE (rewritten as versions deploy); a
     // proxied mutable path must be revalidated against upstream unless within a positive
@@ -786,63 +990,153 @@ async fn download(
     };
 
     let proxies = state.config.maven.proxies.clone();
-    let urls: Vec<&str> = proxies.iter().map(|p| p.url()).collect();
-    let auths: Vec<Option<String>> = proxies
-        .iter()
-        .map(|p| p.auth().map(str::to_string))
-        .collect();
-    let (coordinate, probe_path) = maven_rank_target(&path, metadata_request.as_ref());
-    let (ttl, negative_ttl) = maven_rank_ttls(&state);
-    let ranked = rank_upstreams(
-        &state,
-        RegistryType::Maven,
-        &coordinate,
-        &urls,
-        ttl,
-        negative_ttl,
-        |index, upstream| {
-            let state = state.clone();
-            let auth = auths.get(index).cloned().flatten();
-            let probe_path = probe_path.clone();
-            async move {
-                let Some(probe_path) = probe_path else {
-                    return Ok(ProbeOutcome::Unknown);
-                };
-                maven_probe_versions(&state, &upstream, auth.as_deref(), &probe_path).await
-            }
-        },
-    )
-    .await;
-    let mut order = match ranked {
-        Ok(ranked) => ranked,
-        Err(_) => return crate::upstream_client::refused_response(),
+    let local_present = if local_candidate {
+        maven_local_present(&state, &path, &key).await
+    } else {
+        false
     };
-    let highest = maven_selects_highest(&state);
-    // Revalidate a cached copy at the upstream that delivered it first; fall back along the
-    // ranking when it is gone or fails.
-    if highest {
-        if let Some(recorded) = crate::registry::recorded_origin(&state.storage, &key).await {
-            if let Some(index) = proxies.iter().position(|proxy| {
-                crate::registry::origin_identity(RegistryType::Maven, proxy.url()) == recorded
-            }) {
-                // The cached copy's own source is first when it is still the ranking's winner
-                // (or nothing was ranked); otherwise the newly higher-ranked upstream takes over
-                // as the package's single source and the old source remains a fallback.
-                if order.first() == Some(&index) || order.is_empty() {
-                    order.retain(|&candidate| candidate != index);
-                    order.insert(0, index);
-                } else if !order.contains(&index) {
-                    order.push(index);
+    let local_first_present = local_candidate && local_first_candidate && local_present;
+    let merge_metadata = local_first_present;
+    // Metadata bodies already fetched by the ranking probe of a metadata request are reused by
+    // the ranked answer, so a cold metadata request asks the winning upstream once.
+    let probe_bodies: Arc<Mutex<std::collections::HashMap<usize, Bytes>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let store_probe_bodies = metadata_request.is_some();
+    let (coordinate, probe_path) = maven_rank_target(&path, metadata_request.as_ref());
+    let order: Vec<usize> = if metadata_request.is_none() {
+        // A fixed-version artifact request does not rank upstreams by version: it walks the
+        // candidate sources in their effective order (anchors fixed, the rest written order) and
+        // fetches the artifact on demand, so a refusal keeps later upstreams unasked.
+        (0..candidates.len()).collect()
+    } else if local_first_present {
+        // Default local-first behavior: keep the existing merge/hosted path and do not rank.
+        candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, source)| source.upstream_index.is_some())
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        let rank_candidates_list: Vec<RankCandidate<'_>> = candidates
+            .iter()
+            .map(|source| RankCandidate {
+                name: &source.name,
+                url: source
+                    .upstream_index
+                    .and_then(|upstream_index| proxies.get(upstream_index))
+                    .map(|proxy| proxy.url()),
+                anchor: source.is_anchor(),
+            })
+            .collect();
+        let (ttl, negative_ttl) = maven_rank_ttls(&state);
+        let ranked = rank_candidates(
+            &state,
+            RegistryType::Maven,
+            &coordinate,
+            &rank_candidates_list,
+            local_present,
+            ttl,
+            negative_ttl,
+            |index, upstream| {
+                let state = state.clone();
+                let probe_bodies = Arc::clone(&probe_bodies);
+                let auth = candidates
+                    .get(index)
+                    .and_then(|source| source.upstream_index)
+                    .and_then(|upstream_index| proxies.get(upstream_index))
+                    .and_then(|proxy| proxy.auth().map(str::to_string));
+                let probe_path = probe_path.clone();
+                async move {
+                    let Some(probe_path) = probe_path else {
+                        return Ok(ProbeOutcome::Unknown);
+                    };
+                    let (outcome, body) =
+                        maven_probe_versions(&state, &upstream, auth.as_deref(), &probe_path)
+                            .await?;
+                    if store_probe_bodies {
+                        if let Some(body) = body {
+                            if let Ok(mut bodies) = probe_bodies.lock() {
+                                bodies.insert(index, body);
+                            }
+                        }
+                    }
+                    Ok(outcome)
                 }
+            },
+        )
+        .await;
+        match ranked {
+            Ok(ranked) if !ranked.is_empty() => ranked,
+            Ok(_) => candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, source)| source.upstream_index.is_some())
+                .map(|(index, _)| index)
+                .collect(),
+            Err(_) => return crate::upstream_client::refused_response(),
+        }
+    };
+    if let Some(&first) = order.first() {
+        if candidates[first].local && local_present {
+            // Local won the ranking: answer from local hosting alone, asking no upstream.
+            if let Some(response) = serve_maven_local(
+                &state,
+                &path,
+                &key,
+                metadata_request.as_ref(),
+                local_cached.as_ref(),
+                curation_coords.as_ref(),
+                publish_date,
+            )
+            .await
+            {
+                return response;
+            }
+            if metadata_request.is_some() {
+                return StatusCode::NOT_FOUND.into_response();
             }
         }
-    }
-    if order.is_empty() {
-        order = (0..proxies.len()).collect();
+    } else if local_candidate && local_present {
+        if let Some(response) = serve_maven_local(
+            &state,
+            &path,
+            &key,
+            metadata_request.as_ref(),
+            local_cached.as_ref(),
+            curation_coords.as_ref(),
+            publish_date,
+        )
+        .await
+        {
+            return response;
+        }
     }
     let mut miss = UpstreamMiss::default();
-    for index in order {
-        let Some(proxy) = proxies.get(index) else {
+    for candidate_index in order {
+        let source = &candidates[candidate_index];
+        if source.local {
+            if !local_present {
+                continue;
+            }
+            if let Some(response) = serve_maven_local(
+                &state,
+                &path,
+                &key,
+                metadata_request.as_ref(),
+                local_cached.as_ref(),
+                curation_coords.as_ref(),
+                publish_date,
+            )
+            .await
+            {
+                return response;
+            }
+            continue;
+        }
+        let Some(upstream_index) = source.upstream_index else {
+            continue;
+        };
+        let Some(proxy) = proxies.get(upstream_index) else {
             continue;
         };
         let upstream_path = metadata_request
@@ -851,21 +1145,40 @@ async fn download(
             .unwrap_or(&path);
         let url = format!("{}/{}", proxy.url().trim_end_matches('/'), upstream_path);
 
-        match proxy_fetch_on_429(
-            &state.http_client,
-            &url,
-            Duration::from_secs(state.config.maven.proxy_timeout),
-            proxy.auth().map(UpstreamAuth::Basic),
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::Maven, proxy.url()),
-            if state.config.maven.upstream_429_retryable {
-                On429::RateLimited
-            } else {
-                On429::NotFound
-            },
-        )
-        .await
-        {
+        let probe_path_is_requested =
+            metadata_request
+                .as_ref()
+                .is_some_and(|(_, _, document_path, _)| {
+                    probe_path.as_deref() == Some(document_path.as_str())
+                });
+        let probe_body = if probe_path_is_requested {
+            probe_bodies
+                .lock()
+                .ok()
+                .and_then(|mut bodies| bodies.remove(&candidate_index))
+        } else {
+            None
+        };
+        let fetched = match probe_body {
+            Some(body) => Ok(body.to_vec()),
+            None => {
+                proxy_fetch_on_429(
+                    &state.http_client,
+                    &url,
+                    Duration::from_secs(state.config.maven.proxy_timeout),
+                    proxy.auth().map(UpstreamAuth::Basic),
+                    &state.circuit_breaker,
+                    BreakerScope::upstream(RegistryType::Maven, proxy.url()),
+                    if state.config.maven.upstream_429_retryable {
+                        On429::RateLimited
+                    } else {
+                        On429::NotFound
+                    },
+                )
+                .await
+            }
+        };
+        match fetched {
             Ok(data) => {
                 // The allowlist's pinned integrity holds on the first download too, before anything is cached:
                 // the cache-hit branch checks the same rule.
@@ -902,7 +1215,12 @@ async fn download(
                             artifact_id,
                             document_path,
                             &data,
-                            highest.then(|| proxy.url()),
+                            if merge_metadata {
+                                None
+                            } else {
+                                Some(proxy.url())
+                            },
+                            merge_metadata,
                         )
                         .await;
                         match requested_checksum {
@@ -917,7 +1235,7 @@ async fn download(
                             &state,
                             key.clone(),
                             Bytes::from(data.clone()),
-                            highest.then(|| proxy.url().to_string()),
+                            Some(proxy.url().to_string()),
                         );
                         Bytes::from(data.clone())
                     };
@@ -1446,6 +1764,7 @@ async fn merge_and_cache_proxy_metadata(
     document_path: &str,
     upstream: &[u8],
     origin: Option<&str>,
+    merge_stored: bool,
 ) -> Bytes {
     let key = storage_key(document_path);
 
@@ -1475,6 +1794,23 @@ async fn merge_and_cache_proxy_metadata(
     let _guard = lock.lock().await;
 
     let cached = state.storage.get(&key).await.ok();
+    if !merge_stored {
+        // A ranked upstream is the package's single source: its document answers as it is,
+        // without versions another source (local or a lower-ranked upstream) left behind.
+        let data = Bytes::copy_from_slice(upstream);
+        if cached.as_deref() != Some(data.as_ref()) {
+            if let Err(error) = state.storage.put(&key, &data).await {
+                tracing::warn!(key = %key, error = %error, "maven: failed to cache metadata");
+                return data;
+            }
+            compute_and_store_checksums(&state.storage, &key, &data).await;
+            state.repo_index.invalidate("maven");
+        }
+        if let Some(origin) = origin {
+            let _ = crate::registry::record_origin(&state.storage, &key, origin).await;
+        }
+        return data;
+    }
     let last_updated = [Some(upstream), cached.as_deref()]
         .into_iter()
         .flatten()
@@ -3599,6 +3935,15 @@ mod upstream_failure_cases {
             .respond_with(ResponseTemplate::new(503))
             .mount(&up)
             .await;
+        // The ranking probe of the jar asks the artifact's metadata; let it succeed so the
+        // request itself reaches the jar and waits on its 503 retry.
+        Mock::given(method("GET"))
+            .and(at("/com/example/lib/maven-metadata.xml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<metadata><groupId>com.example</groupId><artifactId>lib</artifactId><versioning><versions><version>1.0.0</version></versions></versioning></metadata>",
+            ))
+            .mount(&up)
+            .await;
         Mock::given(method("GET"))
             .respond_with(limited())
             .mount(&up)
@@ -4455,8 +4800,8 @@ mod merge_over_unlisted_versions {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod multi_upstream_selection_tests {
-    use crate::config::{MavenProxy, MavenProxyEntry, UpstreamSelection};
+mod multi_upstream_tests {
+    use crate::config::{MavenProxy, MavenProxyEntry};
     use crate::registry_type::RegistryType;
     use crate::secrets::ProtectedString;
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
@@ -4480,13 +4825,29 @@ mod multi_upstream_selection_tests {
         MavenProxyEntry::Full(MavenProxy {
             url,
             auth: Some(ProtectedString::from(auth)),
+            ..Default::default()
         })
     }
 
-    fn context(proxies: Vec<MavenProxyEntry>, selection: UpstreamSelection) -> TestContext {
+    fn anchor(url: String) -> MavenProxyEntry {
+        MavenProxyEntry::Full(MavenProxy {
+            url,
+            ignore_version: true,
+            ..Default::default()
+        })
+    }
+
+    fn named(url: String, name: &str) -> MavenProxyEntry {
+        MavenProxyEntry::Full(MavenProxy {
+            url,
+            name: Some(name.to_string()),
+            ..Default::default()
+        })
+    }
+
+    fn context(proxies: Vec<MavenProxyEntry>) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.maven.proxies = proxies;
-            cfg.maven.upstream_selection = selection;
             cfg.server.trust_upstream_dates = false;
         })
     }
@@ -4533,13 +4894,10 @@ mod multi_upstream_selection_tests {
         mount_metadata(&low, metadata_xml(&["1.0.0"])).await;
         mount_metadata(&high, metadata_xml(&["2.0.0"])).await;
         mount_artifact(&high, "/com/example/lib/2.0.0/lib-2.0.0.jar", "high-jar").await;
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(low.uri()),
-                MavenProxyEntry::Simple(high.uri()),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            MavenProxyEntry::Simple(low.uri()),
+            MavenProxyEntry::Simple(high.uri()),
+        ]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -4582,13 +4940,10 @@ mod multi_upstream_selection_tests {
         mount_artifact(&first, "/com/example/lib/1.0.0/lib-1.0.0.jar", "first").await;
         mount_artifact(&second, "/com/example/lib/1.0.0/lib-1.0.0.jar", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(urls.0),
-                MavenProxyEntry::Simple(urls.1),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            MavenProxyEntry::Simple(urls.0),
+            MavenProxyEntry::Simple(urls.1),
+        ]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -4616,13 +4971,10 @@ mod multi_upstream_selection_tests {
         )
         .await;
         let urls = (u0.uri(), u1.uri());
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(urls.0),
-                MavenProxyEntry::Simple(urls.1),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            MavenProxyEntry::Simple(urls.0),
+            MavenProxyEntry::Simple(urls.1),
+        ]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -4643,13 +4995,10 @@ mod multi_upstream_selection_tests {
         mount_metadata(&next, metadata_xml(&["1.0.0"])).await;
         mount_artifact(&next, "/com/example/lib/1.0.0/lib-1.0.0.jar", "from-next").await;
         let urls = (winner.uri(), next.uri());
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(urls.0),
-                MavenProxyEntry::Simple(urls.1),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            MavenProxyEntry::Simple(urls.0),
+            MavenProxyEntry::Simple(urls.1),
+        ]);
         let resp = send(&ctx.app, Method::GET, jar, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"from-next");
@@ -4661,13 +5010,10 @@ mod multi_upstream_selection_tests {
         mount_artifact_status(&failing, "/com/example/lib/1.0.0/lib-1.0.0.jar", 503).await;
         mount_artifact(&healthy, "/com/example/lib/1.0.0/lib-1.0.0.jar", "healthy").await;
         let urls = (failing.uri(), healthy.uri());
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(urls.0),
-                MavenProxyEntry::Simple(urls.1),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            MavenProxyEntry::Simple(urls.0),
+            MavenProxyEntry::Simple(urls.1),
+        ]);
         let resp = send(&ctx.app, Method::GET, jar, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"healthy");
@@ -4684,7 +5030,6 @@ mod multi_upstream_selection_tests {
                 MavenProxyEntry::Simple(tripped_url),
                 MavenProxyEntry::Simple(urls.1),
             ];
-            cfg.maven.upstream_selection = UpstreamSelection::HighestVersion;
             cfg.circuit_breaker.enabled = true;
             cfg.circuit_breaker.reset_timeout = 3600;
             cfg.server.trust_upstream_dates = false;
@@ -4720,7 +5065,7 @@ mod multi_upstream_selection_tests {
         mount_metadata(&high, metadata_xml(&["2.0.0"])).await;
         mount_artifact(&high, "/com/example/lib/2.0.0/lib-2.0.0.jar", "high").await;
         let urls = (full(low.uri(), auth_a), full(high.uri(), auth_b));
-        let ctx = context(vec![urls.0, urls.1], UpstreamSelection::HighestVersion);
+        let ctx = context(vec![urls.0, urls.1]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -4763,17 +5108,14 @@ mod multi_upstream_selection_tests {
         mount_artifact(&high, "/com/example/lib/2.0.0/lib-2.0.0.jar", "jar").await;
         mount_artifact(&high, "/com/example/lib/2.0.0/lib-2.0.0.pom", "pom").await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(urls.0),
-                MavenProxyEntry::Simple(urls.1),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            MavenProxyEntry::Simple(urls.0),
+            MavenProxyEntry::Simple(urls.1),
+        ]);
         let first = send(
             &ctx.app,
             Method::GET,
-            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "/maven2/com/example/lib/maven-metadata.xml",
             "",
         )
         .await;
@@ -4783,11 +5125,12 @@ mod multi_upstream_selection_tests {
         let second = send(
             &ctx.app,
             Method::GET,
-            "/maven2/com/example/lib/2.0.0/lib-2.0.0.pom",
+            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
             "",
         )
         .await;
         assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(body_bytes(second).await.as_ref(), b"jar");
         assert_eq!(
             (meta_requests(&low).await, meta_requests(&high).await),
             before
@@ -4795,20 +5138,14 @@ mod multi_upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_sends_no_extra_upstream_requests() {
+    async fn ignore_version_sources_keep_written_order_and_skip_later_artifacts() {
         let (first, second) = (MockServer::start().await, MockServer::start().await);
         mount_metadata(&first, metadata_xml(&["1.0.0"])).await;
         mount_metadata(&second, metadata_xml(&["2.0.0"])).await;
         mount_artifact(&first, "/com/example/lib/1.0.0/lib-1.0.0.jar", "first").await;
         mount_artifact(&second, "/com/example/lib/1.0.0/lib-1.0.0.jar", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![
-                MavenProxyEntry::Simple(urls.0),
-                MavenProxyEntry::Simple(urls.1),
-            ],
-            UpstreamSelection::Order,
-        );
+        let ctx = context(vec![anchor(urls.0), anchor(urls.1)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -4819,16 +5156,17 @@ mod multi_upstream_selection_tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first");
         let first_requests = first.received_requests().await.unwrap_or_default();
-        assert_eq!(first_requests.len(), 1, "only the artifact is fetched");
-        assert_eq!(
-            first_requests[0].url.path(),
-            "/com/example/lib/1.0.0/lib-1.0.0.jar"
+        assert!(
+            first_requests
+                .iter()
+                .any(|r| r.url.path() == "/com/example/lib/1.0.0/lib-1.0.0.jar"),
+            "the first source serves the artifact"
         );
-        assert!(second
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .is_empty());
+        let second_requests = second.received_requests().await.unwrap_or_default();
+        assert!(
+            second_requests.is_empty(),
+            "a fixed-version artifact request does not probe later anchors: {second_requests:?}"
+        );
         let meta = send(
             &ctx.app,
             Method::GET,
@@ -4840,10 +5178,314 @@ mod multi_upstream_selection_tests {
         let body = String::from_utf8(body_bytes(meta).await.to_vec()).unwrap();
         assert!(body.contains("<version>1.0.0</version>"), "{body}");
         assert!(!body.contains("<version>2.0.0</version>"), "{body}");
-        assert!(second
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .is_empty());
+        assert_eq!(meta_requests(&second).await, 1);
+    }
+
+    #[tokio::test]
+    async fn package_sources_restricts_upstreams_and_local_only_queries_none() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_metadata(&a, metadata_xml(&["1.0.0"])).await;
+        mount_metadata(&b, metadata_xml(&["2.0.0"])).await;
+        mount_artifact(&b, "/com/example/lib/2.0.0/lib-2.0.0.jar", "from-b").await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![named(a_url, "a"), named(b_url, "b")];
+            cfg.maven.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "com.example:lib".to_string(),
+                sources: vec!["b".to_string()],
+            }];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"from-b");
+        assert!(
+            a.received_requests().await.unwrap_or_default().is_empty(),
+            "a source not named by the rule must not be asked"
+        );
+
+        // A rule naming only local asks no upstream at all, even for mutable metadata.
+        let upstream = MockServer::start().await;
+        mount_metadata(&upstream, metadata_xml(&["2.0.0"])).await;
+        let upstream_url = upstream.uri();
+        let local_ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![named(upstream_url, "up")];
+            cfg.maven.metadata_ttl = 0;
+            cfg.maven.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "com.example:lib".to_string(),
+                sources: vec!["local".to_string()],
+            }];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let upload = send(
+            &local_ctx.app,
+            Method::PUT,
+            "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar",
+            "local-jar",
+        )
+        .await;
+        assert_eq!(upload.status(), StatusCode::CREATED);
+        let jar = send(
+            &local_ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(jar.status(), StatusCode::OK);
+        assert_eq!(body_bytes(jar).await.as_ref(), b"local-jar");
+        let meta = send(
+            &local_ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/maven-metadata.xml",
+            "",
+        )
+        .await;
+        assert_eq!(meta.status(), StatusCode::OK);
+        assert!(
+            upstream
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a local-only rule must not ask an upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_sources_are_only_queried_when_named() {
+        let (public, private) = (MockServer::start().await, MockServer::start().await);
+        mount_metadata(&public, metadata_xml(&["1.0.0"])).await;
+        mount_metadata(&private, metadata_xml(&["2.0.0"])).await;
+        let (public_url, private_url) = (public.uri(), private.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![
+                named(public_url, "public"),
+                MavenProxyEntry::Full(MavenProxy {
+                    url: private_url,
+                    name: Some("private".to_string()),
+                    explicit: true,
+                    ..Default::default()
+                }),
+            ];
+            cfg.maven.metadata_ttl = 0;
+            cfg.server.trust_upstream_dates = false;
+        });
+        let meta = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/maven-metadata.xml",
+            "",
+        )
+        .await;
+        assert_eq!(meta.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(meta).await.to_vec()).unwrap();
+        assert!(body.contains("<version>1.0.0</version>"), "{body}");
+        assert!(
+            private
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "an explicit source is not asked without a rule naming it"
+        );
+
+        let (public2, private2) = (MockServer::start().await, MockServer::start().await);
+        mount_metadata(&public2, metadata_xml(&["1.0.0"])).await;
+        mount_metadata(&private2, metadata_xml(&["2.0.0"])).await;
+        let (public_url, private_url) = (public2.uri(), private2.uri());
+        let named_ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![
+                named(public_url, "public"),
+                MavenProxyEntry::Full(MavenProxy {
+                    url: private_url,
+                    name: Some("private".to_string()),
+                    explicit: true,
+                    ..Default::default()
+                }),
+            ];
+            cfg.maven.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "com.example:lib".to_string(),
+                sources: vec!["private".to_string()],
+            }];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let meta = send(
+            &named_ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/maven-metadata.xml",
+            "",
+        )
+        .await;
+        assert_eq!(meta.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(meta).await.to_vec()).unwrap();
+        assert!(body.contains("<version>2.0.0</version>"), "{body}");
+        assert!(
+            public2
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "only the named explicit source answers"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ignore_version_anchor_middle_splits_version_segments() {
+        let (a, c, b, e) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        mount_metadata(&a, metadata_xml(&["1.0.0"])).await;
+        mount_metadata(&c, metadata_xml(&["3.0.0"])).await;
+        mount_metadata(&b, metadata_xml(&["9.9.0"])).await;
+        mount_metadata(&e, metadata_xml(&["4.0.0"])).await;
+        let (a_url, c_url, b_url, e_url) = (a.uri(), c.uri(), b.uri(), e.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![
+                named(a_url, "a"),
+                named(c_url, "c"),
+                anchor_with_name(b_url, "b"),
+                named(e_url, "e"),
+            ];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let meta = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/maven-metadata.xml",
+            "",
+        )
+        .await;
+        assert_eq!(meta.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(meta).await.to_vec()).unwrap();
+        assert!(body.contains("<version>3.0.0</version>"), "{body}");
+        assert!(!body.contains("<version>4.0.0</version>"), "{body}");
+        assert!(!body.contains("<version>1.0.0</version>"), "{body}");
+        assert!(!body.contains("<version>9.9.0</version>"), "{body}");
+        let key = "maven/com/example/lib/maven-metadata.xml";
+        assert_eq!(
+            crate::registry::recorded_origin(&ctx.state.storage, key)
+                .await
+                .as_deref(),
+            Some(crate::registry::origin_identity(RegistryType::Maven, &c.uri()).as_str())
+        );
+    }
+
+    fn anchor_with_name(url: String, name: &str) -> MavenProxyEntry {
+        MavenProxyEntry::Full(MavenProxy {
+            url,
+            name: Some(name.to_string()),
+            ignore_version: true,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn local_behind_an_upstream_is_overridden_and_local_first_serves_without_probing() {
+        let upstream = MockServer::start().await;
+        mount_metadata(&upstream, metadata_xml(&["2.0.0"])).await;
+        mount_artifact(
+            &upstream,
+            "/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "from-upstream",
+        )
+        .await;
+        mount_artifact_status(&upstream, "/com/example/lib/1.0.0/lib-1.0.0.jar", 404).await;
+        let upstream_url = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![named(upstream_url, "up")];
+            cfg.maven.source_order = Some(vec!["up".to_string(), "local".to_string()]);
+            cfg.maven.metadata_ttl = 0;
+            cfg.server.trust_upstream_dates = false;
+        });
+        for path in [
+            "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar",
+            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
+        ] {
+            let upload = send(&ctx.app, Method::PUT, path, "local-jar").await;
+            assert_eq!(upload.status(), StatusCode::CREATED);
+        }
+        let meta = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/maven-metadata.xml",
+            "",
+        )
+        .await;
+        assert_eq!(meta.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(meta).await.to_vec()).unwrap();
+        assert!(body.contains("<version>2.0.0</version>"), "{body}");
+        assert!(
+            !body.contains("<version>1.0.0</version>"),
+            "local versions must not be merged when an upstream wins: {body}"
+        );
+
+        let overridden = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(overridden.status(), StatusCode::OK);
+        assert_eq!(body_bytes(overridden).await.as_ref(), b"from-upstream");
+        let local_only = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(local_only.status(), StatusCode::OK);
+        assert_eq!(body_bytes(local_only).await.as_ref(), b"local-jar");
+
+        // Default local-first: the hosted artifact answers without asking the upstream.
+        let default_upstream = MockServer::start().await;
+        mount_metadata(&default_upstream, metadata_xml(&["2.0.0"])).await;
+        mount_artifact(
+            &default_upstream,
+            "/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "from-upstream",
+        )
+        .await;
+        let default_url = default_upstream.uri();
+        let local_ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![named(default_url, "up")];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let upload = send(
+            &local_ctx.app,
+            Method::PUT,
+            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "from-local",
+        )
+        .await;
+        assert_eq!(upload.status(), StatusCode::CREATED);
+        let resp = send(
+            &local_ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/2.0.0/lib-2.0.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"from-local");
+        assert!(
+            default_upstream
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a local-first hosted artifact must not probe the upstream"
+        );
     }
 }

@@ -16,13 +16,15 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{UpstreamAuth, UpstreamSelection};
+use crate::config::UpstreamAuth;
 use crate::registry::{
     circuit_open_response, nora_base_url, proxy_fetch_conditional, proxy_fetch_on_429,
     proxy_fetch_text, read_validators, write_validators, ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::validation::ends_with_ci;
 use crate::AppState;
 use axum::{
@@ -793,21 +795,17 @@ async fn registration_index(
     let storage_key = format!("nuget/registration/{}/index.json", id_lower);
 
     // A hosted package's registration is built from its records; the upstream is not asked.
-    match hosted_versions(&state, &id_lower).await {
-        Some(versions) if versions.hosted() => {
-            return hosted_registration(&state, &id_lower, &versions).await
-        }
-        Some(_) => {}
-        None => return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower)),
+    let Some(hosted_info) = hosted_versions(&state, &id_lower).await else {
+        return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
+    };
+    let local_present = hosted_info.hosted();
+    let candidates = nuget_candidates(&state, &id_lower);
+    if local_present && candidates.first().is_some_and(|candidate| candidate.local) {
+        return hosted_registration(&state, &id_lower, &hosted_info).await;
     }
 
     let base_url = nora_base_url(&state);
-    let highest = nuget_selects_highest(&state);
-    let recorded = if highest {
-        crate::registry::recorded_origin(&state.storage, &storage_key).await
-    } else {
-        None
-    };
+    let recorded = crate::registry::recorded_origin(&state.storage, &storage_key).await;
 
     // Read cache eagerly so stale data is available on upstream failure.
     let (cached_data, read_failure) =
@@ -847,8 +845,7 @@ async fn registration_index(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let ups = nuget_upstreams(&state);
-    if ups.is_empty() {
+    if candidates.iter().all(|candidate| candidate.local) {
         return match cached_data {
             Some(data) => {
                 let text = String::from_utf8_lossy(&data);
@@ -857,22 +854,31 @@ async fn registration_index(
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let ranked = match nuget_rank(&state, &id_lower, &ups).await {
+    let ranked = match nuget_rank_candidates(&state, &id_lower, &candidates, local_present).await {
         Ok(ranked) => ranked,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = nuget_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let order = nuget_attempt_order(&state, &storage_key, &candidates, ranked).await;
     let mut attempts = NugetAttempts::default();
     for index in order {
-        let Some(up) = ups.get(index) else {
+        let Some(candidate) = candidates.get(index) else {
             continue;
         };
+        if candidate.local {
+            if local_present {
+                return hosted_registration(&state, &id_lower, &hosted_info).await;
+            }
+            continue;
+        }
+        let up = candidate;
         let identity = crate::registry::origin_identity(RegistryType::Nuget, &up.base);
         let same_origin = recorded.as_deref() == Some(identity.as_str());
         // Revalidate stale metadata with a conditional request when enabled (a cheap
         // 304 — nuget.org returns validators) and fall back to a full fetch otherwise.
         // Validators belong to the origin that wrote them, never to another source.
-        let validators = if state.config.nuget.revalidate && (!highest || same_origin) {
+        let validators = if state.config.nuget.revalidate
+            && (same_origin || candidates.iter().filter(|c| !c.local).count() <= 1)
+        {
             read_validators(&state.storage, &storage_key)
                 .await
                 .unwrap_or_default()
@@ -936,7 +942,7 @@ async fn registration_index(
                 let storage = state.storage.clone();
                 let key_clone = storage_key.clone();
                 let bump = body.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("nuget", async move {
                     if storage.put(&key_clone, &bump).await.is_ok() {
                         if let Some(origin) = origin {
@@ -981,7 +987,7 @@ async fn registration_index(
                 let storage = state.storage.clone();
                 let key_clone = storage_key.clone();
                 let raw_for_cache = raw.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("nuget", async move {
                     if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
                         tracing::warn!(key = %key_clone, error = ?e, "nuget proxy: failed to cache registration");
@@ -1045,10 +1051,13 @@ async fn registration_page(
 
     // A hosted package's registration lists every version inline: it has no pages, and the
     // upstream is not asked for one.
-    match hosted_versions(&state, &id_lower).await {
-        Some(versions) if versions.hosted() => return StatusCode::NOT_FOUND.into_response(),
-        Some(_) => {}
-        None => return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower)),
+    let Some(hosted_info) = hosted_versions(&state, &id_lower).await else {
+        return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
+    };
+    let local_present = hosted_info.hosted();
+    let candidates = nuget_candidates(&state, &id_lower);
+    if local_present && candidates.first().is_some_and(|candidate| candidate.local) {
+        return StatusCode::NOT_FOUND.into_response();
     }
 
     let base_url = nora_base_url(&state);
@@ -1056,7 +1065,6 @@ async fn registration_page(
         "nuget/registration/{}/page/{}/{}.json",
         id_lower, lower, upper
     );
-    let highest = nuget_selects_highest(&state);
 
     // Read cache eagerly so stale data is available on upstream failure.
     let (cached_data, read_failure) =
@@ -1102,8 +1110,7 @@ async fn registration_page(
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    let ups = nuget_upstreams(&state);
-    if ups.is_empty() {
+    if candidates.iter().all(|candidate| candidate.local) {
         return match cached_data {
             Some(data) => {
                 let text = String::from_utf8_lossy(&data);
@@ -1112,16 +1119,23 @@ async fn registration_page(
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let ranked = match nuget_rank(&state, &id_lower, &ups).await {
+    let ranked = match nuget_rank_candidates(&state, &id_lower, &candidates, local_present).await {
         Ok(ranked) => ranked,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = nuget_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let order = nuget_attempt_order(&state, &storage_key, &candidates, ranked).await;
     let mut attempts = NugetAttempts::default();
     for index in order {
-        let Some(up) = ups.get(index) else {
+        let Some(candidate) = candidates.get(index) else {
             continue;
         };
+        if candidate.local {
+            if local_present {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            continue;
+        }
+        let up = candidate;
         let url = format!(
             "{}/v3/registration5-gz-semver2/{}/page/{}/{}.json",
             up.base.trim_end_matches('/'),
@@ -1167,7 +1181,7 @@ async fn registration_page(
                     &state,
                     storage_key.clone(),
                     Bytes::from(text.clone()),
-                    highest.then(|| up.base.clone()),
+                    Some(up.base.clone()),
                 );
                 let rewritten = rewrite_nuget_body(&state, &text, &base_url, Some(&up.base));
                 return with_json_gzip(rewritten.into_bytes());
@@ -1221,17 +1235,18 @@ async fn version_list(state: AppState, id: &str) -> Response {
     let storage_key = format!("nuget/flatcontainer/{}/index.json", id_lower);
 
     // A hosted package's versions are its records — before any list an upstream gave for the id.
-    match hosted_versions(&state, &id_lower).await {
-        Some(versions) if versions.hosted() => {
-            state.metrics.record_download("nuget");
-            return with_json(
-                serde_json::json!({ "versions": versions.listed() })
-                    .to_string()
-                    .into_bytes(),
-            );
-        }
-        Some(_) => {}
-        None => return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower)),
+    let Some(hosted_info) = hosted_versions(&state, &id_lower).await else {
+        return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
+    };
+    let local_present = hosted_info.hosted();
+    let candidates = nuget_candidates(&state, &id_lower);
+    if local_present && candidates.first().is_some_and(|candidate| candidate.local) {
+        state.metrics.record_download("nuget");
+        return with_json(
+            serde_json::json!({ "versions": hosted_info.listed() })
+                .to_string()
+                .into_bytes(),
+        );
     }
 
     // Read cache eagerly so stale data is available on upstream failure.
@@ -1272,30 +1287,36 @@ async fn version_list(state: AppState, id: &str) -> Response {
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let highest = nuget_selects_highest(&state);
-    let recorded = if highest {
-        crate::registry::recorded_origin(&state.storage, &storage_key).await
-    } else {
-        None
-    };
+    let recorded = crate::registry::recorded_origin(&state.storage, &storage_key).await;
     // No upstream when the operator switched it off: what is stored is all there is.
-    let ups = nuget_upstreams(&state);
-    if ups.is_empty() {
+    if candidates.iter().all(|candidate| candidate.local) {
         return match cached_data {
             Some(data) => with_json(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let ranked = match nuget_rank(&state, &id_lower, &ups).await {
+    let ranked = match nuget_rank_candidates(&state, &id_lower, &candidates, local_present).await {
         Ok(ranked) => ranked,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = nuget_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let order = nuget_attempt_order(&state, &storage_key, &candidates, ranked).await;
     let mut attempts = NugetAttempts::default();
     for index in order {
-        let Some(up) = ups.get(index) else {
+        let Some(candidate) = candidates.get(index) else {
             continue;
         };
+        if candidate.local {
+            if local_present {
+                state.metrics.record_download("nuget");
+                return with_json(
+                    serde_json::json!({ "versions": hosted_info.listed() })
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+            continue;
+        }
+        let up = candidate;
         let identity = crate::registry::origin_identity(RegistryType::Nuget, &up.base);
         let same_origin = recorded.as_deref() == Some(identity.as_str());
         // Revalidate stale metadata with a conditional request when enabled (a cheap
@@ -1303,7 +1324,9 @@ async fn version_list(state: AppState, id: &str) -> Response {
         // Empty validators ⇒ no conditional headers ⇒ always a 200, which is also how
         // the first fetch captures validators for next time. Validators only go to the
         // source that wrote them.
-        let validators = if state.config.nuget.revalidate && (!highest || same_origin) {
+        let validators = if state.config.nuget.revalidate
+            && (same_origin || candidates.iter().filter(|c| !c.local).count() <= 1)
+        {
             read_validators(&state.storage, &storage_key)
                 .await
                 .unwrap_or_default()
@@ -1348,7 +1371,7 @@ async fn version_list(state: AppState, id: &str) -> Response {
                 let storage = state.storage.clone();
                 let key_clone = storage_key.clone();
                 let bump = body.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("nuget", async move {
                     if storage.put(&key_clone, &bump).await.is_ok() {
                         if let Some(origin) = origin {
@@ -1377,7 +1400,7 @@ async fn version_list(state: AppState, id: &str) -> Response {
                 let storage = state.storage.clone();
                 let key_clone = storage_key.clone();
                 let raw_for_cache = raw.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("nuget", async move {
                     if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
                         tracing::warn!(key = %key_clone, error = ?e, "nuget proxy: failed to cache version list");
@@ -1411,6 +1434,210 @@ async fn version_list(state: AppState, id: &str) -> Response {
         return circuit_open_response(&reg);
     }
     serve_stale_or_not_found(&state, cached_data, "version_list", None).await
+}
+
+/// The storage key of a hosted version's file and the digest its record names, when version
+/// `ver` of the package has a record and the file is one of its own. `Ok(None)` for a version
+/// with no record or a file that is not the version's.
+async fn hosted_download_location(
+    state: &AppState,
+    versions: &hosted::Versions,
+    id_lower: &str,
+    ver: &str,
+    filename: &str,
+) -> Result<Option<(String, Option<String>)>, Response> {
+    let ver_lower = ver.to_lowercase();
+    if !versions.listed().iter().any(|v| v == &ver_lower) {
+        return Ok(None);
+    }
+    // The digest the record of a version stored under its digest names: such a version is served
+    // only as bytes that hash to it, its .nuspec read from them (#1210).
+    if versions.in_digest_keys(&ver_lower) {
+        let name = filename.to_lowercase();
+        if name != format!("{id_lower}.{ver_lower}.nupkg") && name != format!("{id_lower}.nuspec") {
+            return Ok(None);
+        }
+        let record_key = hosted_version_key(id_lower, &ver_lower);
+        let record: VersionRecord = match state.storage.get(&record_key).await {
+            Ok(data) => match serde_json::from_slice(&data) {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::error!(key = %record_key, error = %e, "nuget: hosted record not readable");
+                    return Err(crate::registry::storage_unavailable("nuget", &record_key));
+                }
+            },
+            // Deleted since the listing: the version is no longer hosted.
+            Err(crate::storage::StorageError::NotFound) => return Ok(None),
+            Err(e) => {
+                return Err(crate::registry::local_copy_unreadable(
+                    "nuget",
+                    &record_key,
+                    &e,
+                ))
+            }
+        };
+        if record.sha256.len() != 64 || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            tracing::error!(key = %record_key, "nuget: hosted record names no SHA-256");
+            return Err(crate::registry::storage_unavailable("nuget", &record_key));
+        }
+        let sha256 = record.sha256.to_ascii_lowercase();
+        let key = hosted_digest_key(id_lower, &ver_lower, &sha256);
+        return Ok(Some((key, Some(sha256))));
+    }
+    // Its own two files, from where they are stored, and nothing else (#1210).
+    Ok(hosted_file_key(versions, id_lower, &ver_lower, filename).map(|key| (key, None)))
+}
+
+/// Read a stored flat-container file, verifying it when the version is stored under a digest.
+/// The error is a response that must be sent as it is (an unreadable copy); a read failure of a
+/// proxied copy is returned as the second element so the caller can fall back like the cache did.
+async fn read_flatcontainer_cache(
+    state: &AppState,
+    key: &str,
+    recorded_sha256: Option<&str>,
+    filename: &str,
+) -> Result<(Option<Bytes>, Option<crate::storage::StorageError>), Response> {
+    match recorded_sha256 {
+        Some(sha256) => match recorded_bytes(state, key, sha256, filename).await {
+            Ok(data) => Ok((Some(data), None)),
+            Err(response) => Err(response),
+        },
+        None => {
+            use nora_registry::verified::{verified_body, GateOutcome};
+            let (cached, failure) =
+                crate::registry::cached_read(state.storage.get_verified(key).await);
+            let data = cached.map(|outcome| match outcome {
+                GateOutcome::Verified(blob) => verified_body(blob),
+                GateOutcome::Unpinned(blob) => blob.into_inner(),
+            });
+            Ok((data, failure))
+        }
+    }
+}
+
+/// Serve a stored flat-container file with the download gates, range support and immutable
+/// cache headers the download handler always gave it.
+#[allow(clippy::too_many_arguments)]
+async fn serve_cached_flatcontainer(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    data: &Bytes,
+    filename: &str,
+    id_lower: &str,
+    ver: &str,
+    content_type: &'static str,
+    first_seen: Option<i64>,
+    storage_key: &str,
+    recorded_sha256: Option<&str>,
+    hosted: bool,
+) -> Response {
+    if ends_with_ci(filename, ".nupkg") {
+        if let Some(response) = crate::curation::verify_integrity(
+            &state.curation().curation_engine,
+            crate::curation::RegistryType::Nuget,
+            id_lower,
+            Some(ver),
+            data,
+        ) {
+            return response;
+        }
+    }
+
+    state.metrics.record_download("nuget");
+    state.metrics.record_cache_hit("nuget");
+    state.activity.push(ActivityEntry::new(
+        ActionType::CacheHit,
+        format!("{}/{}", id_lower, filename),
+        crate::registry_type::RegistryType::Nuget,
+        "CACHE",
+    ));
+
+    // Track last download time for .nupkg files — of proxied packages only: a hosted one writes
+    // nothing under the proxy's flat-container prefix.
+    if ends_with_ci(filename, ".nupkg") && !hosted {
+        let storage = state.storage.clone();
+        let meta_key = format!("nuget/flatcontainer/{}/.nora-meta.json", id_lower);
+        state.cache_writes.spawn("nuget", async move {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let meta = format!(r#"{{"last_downloaded_at":{}}}"#, now);
+            let _ = storage.put(&meta_key, meta.as_bytes()).await;
+        });
+    }
+
+    let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+        state.config.curation.nuget.quarantine.as_ref().or(state
+            .config
+            .curation
+            .quarantine
+            .as_ref()),
+        state
+            .config
+            .curation
+            .nuget
+            .quarantine_ttl
+            .as_deref()
+            .or(state.config.curation.quarantine_ttl.as_deref()),
+    );
+    if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+        &state.digest_store,
+        "nuget",
+        data,
+        &q_mode,
+        q_secs,
+        "cache",
+        first_seen,
+    ) {
+        return resp;
+    }
+
+    // Resume support: 206 for a `Range` request, 416 when the client asks past the
+    // end. Only the .nupkg package — the .nuspec manifest is a metadata read. It
+    // sits after the gates above because the quarantine digest check needs the whole
+    // object. A partial body cannot be rehashed, so the serve relies on the package
+    // hash the client verifies itself (docker did the same in #657). An
+    // absent/malformed range falls through to the full 200.
+    if ends_with_ci(filename, ".nupkg") {
+        let extra = [(
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".to_string(),
+        )];
+        // A version checked against its record: the range is cut from the bytes just checked,
+        // not read again from the store (#1210).
+        let ranged = if recorded_sha256.is_some() {
+            crate::registry::range::range_of_bytes(headers, data, content_type, &extra)
+        } else {
+            crate::registry::range::range_response(
+                &state.storage,
+                &[storage_key],
+                headers,
+                data.len() as u64,
+                content_type,
+                &extra,
+            )
+            .await
+        };
+        if let Some(response) = ranged {
+            return response;
+        }
+    }
+    let mut response = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        data.to_vec(),
+    )
+        .into_response();
+    if ends_with_ci(filename, ".nupkg") {
+        response
+            .headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    response
 }
 
 // ── Flatcontainer download (nupkg/nuspec, immutable) ───────────────────
@@ -1453,52 +1680,40 @@ async fn flatcontainer_download(
         &id_lower,
     );
 
-    let mut storage_key = format!("nuget/flatcontainer/{}", path.to_lowercase());
+    let base_storage_key = format!("nuget/flatcontainer/{}", path.to_lowercase());
+    let mut storage_key = base_storage_key.clone();
 
     // A hosted package serves the versions it has records of and nothing else: a version without
     // one is no version of it, whatever an upstream served under the id before it was imported.
+    // When `local` is the first candidate and the package is hosted, local answers alone and no
+    // upstream is asked; when local was moved behind an upstream, ranking decides whether the
+    // upstream or the hosted package answers.
     let Some(versions) = hosted_versions(&state, &id_lower).await else {
         return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
     };
-    let hosted = match versions.version(&ver.to_lowercase()) {
-        hosted::Version::Own => true,
-        hosted::Version::Foreign => return StatusCode::NOT_FOUND.into_response(),
-        hosted::Version::Proxied => false,
-    };
-    // The digest the record of a version stored under its digest names: such a version is served
-    // only as bytes that hash to it, its .nuspec read from them (#1210).
+    let local_present = versions.hosted();
+    let candidates = nuget_candidates(&state, &id_lower);
+    let local_shortcut =
+        local_present && candidates.first().is_some_and(|candidate| candidate.local);
+    let ver_lower = ver.to_lowercase();
+    let version_kind = versions.version(&ver_lower);
+    let mut hosted = false;
     let mut recorded_sha256: Option<String> = None;
-    if hosted && versions.in_digest_keys(&ver.to_lowercase()) {
-        let (ver_lower, name) = (ver.to_lowercase(), filename.to_lowercase());
-        if name != format!("{id_lower}.{ver_lower}.nupkg") && name != format!("{id_lower}.nuspec") {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        let record_key = hosted_version_key(&id_lower, &ver_lower);
-        let record: VersionRecord = match state.storage.get(&record_key).await {
-            Ok(data) => match serde_json::from_slice(&data) {
-                Ok(record) => record,
-                Err(e) => {
-                    tracing::error!(key = %record_key, error = %e, "nuget: hosted record not readable");
-                    return crate::registry::storage_unavailable("nuget", &record_key);
-                }
-            },
-            // Deleted since the listing: the version is no longer hosted.
-            Err(crate::storage::StorageError::NotFound) => {
-                return StatusCode::NOT_FOUND.into_response()
-            }
-            Err(e) => return crate::registry::local_copy_unreadable("nuget", &record_key, &e),
+    if local_shortcut {
+        hosted = match version_kind {
+            hosted::Version::Own => true,
+            hosted::Version::Foreign => return StatusCode::NOT_FOUND.into_response(),
+            hosted::Version::Proxied => false,
         };
-        if record.sha256.len() != 64 || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            tracing::error!(key = %record_key, "nuget: hosted record names no SHA-256");
-            return crate::registry::storage_unavailable("nuget", &record_key);
-        }
-        storage_key = hosted_digest_key(&id_lower, &ver_lower, &record.sha256.to_ascii_lowercase());
-        recorded_sha256 = Some(record.sha256.to_ascii_lowercase());
-    } else if hosted {
-        // Its own two files, from where they are stored, and nothing else (#1210).
-        match hosted_file_key(&versions, &id_lower, &ver.to_lowercase(), filename) {
-            Some(key) => storage_key = key,
-            None => return StatusCode::NOT_FOUND.into_response(),
+        if hosted {
+            match hosted_download_location(&state, &versions, &id_lower, ver, filename).await {
+                Ok(Some((key, digest))) => {
+                    storage_key = key;
+                    recorded_sha256 = digest;
+                }
+                Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+                Err(response) => return response,
+            }
         }
     }
 
@@ -1545,130 +1760,38 @@ async fn flatcontainer_download(
     // Immutable cache. get_verified discharges the integrity witness at serve
     // (compile-time guarantee — see crate::verified). A version stored under its digest is
     // checked against the digest its record names instead, whatever pin this process holds.
-    let (cached, read_failure) = match &recorded_sha256 {
-        Some(sha256) => match recorded_bytes(&state, &storage_key, sha256, filename).await {
-            Ok(data) => (Some(data), None),
+    // When the package is hosted and `local` was moved behind an upstream, a hosted version's
+    // own key must be consulted only when local's turn comes in the ranked order; an imported
+    // version whose local content lives at the flat-container key is skipped here too.
+    let local_at_base = matches!(version_kind, hosted::Version::Own)
+        && !versions.in_own_keys(&ver_lower)
+        && !versions.in_digest_keys(&ver_lower);
+    let skip_base_cache = !local_shortcut && !internal && local_at_base;
+    let (cached, read_failure) = if skip_base_cache {
+        (None, None)
+    } else {
+        match read_flatcontainer_cache(&state, &storage_key, recorded_sha256.as_deref(), filename)
+            .await
+        {
+            Ok(pair) => pair,
             Err(response) => return response,
-        },
-        None => {
-            use nora_registry::verified::{verified_body, GateOutcome};
-            let (cached, failure) =
-                crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-            let data = cached.map(|outcome| match outcome {
-                GateOutcome::Verified(blob) => verified_body(blob),
-                GateOutcome::Unpinned(blob) => blob.into_inner(),
-            });
-            (data, failure)
         }
     };
     if let Some(data) = cached {
-        if ends_with_ci(filename, ".nupkg") {
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Nuget,
-                &id_lower,
-                Some(ver),
-                &data,
-            ) {
-                return response;
-            }
-        }
-
-        state.metrics.record_download("nuget");
-        state.metrics.record_cache_hit("nuget");
-        state.activity.push(ActivityEntry::new(
-            ActionType::CacheHit,
-            format!("{}/{}", id_lower, filename),
-            crate::registry_type::RegistryType::Nuget,
-            "CACHE",
-        ));
-
-        // Track last download time for .nupkg files — of proxied packages only: a hosted one writes
-        // nothing under the proxy's flat-container prefix.
-        if ends_with_ci(filename, ".nupkg") && !hosted {
-            let storage = state.storage.clone();
-            let meta_key = format!("nuget/flatcontainer/{}/.nora-meta.json", id_lower);
-            state.cache_writes.spawn("nuget", async move {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let meta = format!(r#"{{"last_downloaded_at":{}}}"#, now);
-                let _ = storage.put(&meta_key, meta.as_bytes()).await;
-            });
-        }
-
-        let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-            state.config.curation.nuget.quarantine.as_ref().or(state
-                .config
-                .curation
-                .quarantine
-                .as_ref()),
-            state
-                .config
-                .curation
-                .nuget
-                .quarantine_ttl
-                .as_deref()
-                .or(state.config.curation.quarantine_ttl.as_deref()),
-        );
-        if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-            &state.digest_store,
-            "nuget",
+        return serve_cached_flatcontainer(
+            &state,
+            &headers,
             &data,
-            &q_mode,
-            q_secs,
-            "cache",
+            filename,
+            &id_lower,
+            ver,
+            content_type,
             first_seen,
-        ) {
-            return resp;
-        }
-
-        // Resume support: 206 for a `Range` request, 416 when the client asks past the
-        // end. Only the .nupkg package — the .nuspec manifest is a metadata read. It
-        // sits after the gates above because the quarantine digest check needs the whole
-        // object. A partial body cannot be rehashed, so the serve relies on the package
-        // hash the client verifies itself (docker did the same in #657). An
-        // absent/malformed range falls through to the full 200.
-        if ends_with_ci(filename, ".nupkg") {
-            let extra = [(
-                header::CACHE_CONTROL,
-                "public, max-age=31536000, immutable".to_string(),
-            )];
-            // A version checked against its record: the range is cut from the bytes just checked,
-            // not read again from the store (#1210).
-            let ranged = if recorded_sha256.is_some() {
-                crate::registry::range::range_of_bytes(&headers, &data, content_type, &extra)
-            } else {
-                crate::registry::range::range_response(
-                    &state.storage,
-                    &[&storage_key],
-                    &headers,
-                    data.len() as u64,
-                    content_type,
-                    &extra,
-                )
-                .await
-            };
-            if let Some(response) = ranged {
-                return response;
-            }
-        }
-        let mut response = (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            data.to_vec(),
+            &storage_key,
+            recorded_sha256.as_deref(),
+            hosted,
         )
-            .into_response();
-        if ends_with_ci(filename, ".nupkg") {
-            response
-                .headers_mut()
-                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        }
-        return response;
+        .await;
     }
 
     // A hosted version NORA cannot read is unavailable, not absent; one it does not hold is not
@@ -1694,21 +1817,54 @@ async fn flatcontainer_download(
     }
 
     // Fetch from upstream — none when the operator switched it off.
-    let highest = nuget_selects_highest(&state);
-    let ups = nuget_upstreams(&state);
-    if ups.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let ranked = match nuget_rank(&state, &id_lower, &ups).await {
+    let ranked = match nuget_rank_candidates(&state, &id_lower, &candidates, local_present).await {
         Ok(ranked) => ranked,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = nuget_attempt_order(&state, &storage_key, &ups, ranked).await;
+    let order = nuget_attempt_order(&state, &base_storage_key, &candidates, ranked).await;
     let mut attempts = NugetAttempts::default();
     for index in order {
-        let Some(up) = ups.get(index) else {
+        let Some(candidate) = candidates.get(index) else {
             continue;
         };
+        if candidate.local {
+            if !local_present || !matches!(version_kind, hosted::Version::Own) {
+                continue;
+            }
+            let (key, digest) =
+                match hosted_download_location(&state, &versions, &id_lower, ver, filename).await {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    Err(response) => return response,
+                };
+            let record_sha = digest.as_deref();
+            let (local_cached, local_failure) =
+                match read_flatcontainer_cache(&state, &key, record_sha, filename).await {
+                    Ok(pair) => pair,
+                    Err(response) => return response,
+                };
+            if let Some(data) = local_cached {
+                return serve_cached_flatcontainer(
+                    &state,
+                    &headers,
+                    &data,
+                    filename,
+                    &id_lower,
+                    ver,
+                    content_type,
+                    first_seen,
+                    &key,
+                    record_sha,
+                    true,
+                )
+                .await;
+            }
+            if let Some(e) = &local_failure {
+                return crate::registry::local_copy_unreadable("nuget", &key, e);
+            }
+            continue;
+        }
+        let up = candidate;
         let url = format!(
             "{}/v3-flatcontainer/{}/{}/{}",
             up.base.trim_end_matches('/'),
@@ -1758,7 +1914,7 @@ async fn flatcontainer_download(
                     &state,
                     storage_key.clone(),
                     Bytes::from(bytes.clone()),
-                    highest.then(|| base.clone()),
+                    Some(base.clone()),
                 );
 
                 // Best-effort: fetch flatcontainer index.json if missing (for local search). Not
@@ -1779,11 +1935,7 @@ async fn flatcontainer_download(
                                 base2.trim_end_matches('/'),
                                 id2
                             );
-                            let scope = if highest {
-                                BreakerScope::upstream(RegistryType::Nuget, &base2)
-                            } else {
-                                BreakerScope::from(RegistryType::Nuget)
-                            };
+                            let scope = BreakerScope::upstream(RegistryType::Nuget, &base2);
                             if let Ok(text) = proxy_fetch_text(
                                 &state2.http_client,
                                 &url,
@@ -1801,14 +1953,12 @@ async fn flatcontainer_download(
                                     .await
                                     .is_ok()
                                 {
-                                    if highest {
-                                        let _ = crate::registry::record_origin(
-                                            &state2.storage,
-                                            &index_key,
-                                            &base2,
-                                        )
-                                        .await;
-                                    }
+                                    let _ = crate::registry::record_origin(
+                                        &state2.storage,
+                                        &index_key,
+                                        &base2,
+                                    )
+                                    .await;
                                     state2.repo_index.invalidate("nuget");
                                 }
                             }
@@ -2259,23 +2409,32 @@ async fn nuget_registration_fetch(
     id: &str,
     doc: RegistrationDoc<'_>,
 ) -> Option<Vec<u8>> {
-    let ups = nuget_upstreams(state);
-    if ups.is_empty() {
+    let id_lower = id.to_lowercase();
+    let candidates = nuget_candidates(state, &id_lower);
+    if !candidates.iter().any(|candidate| !candidate.local) {
         return None;
     }
-    let id_lower = id.to_lowercase();
     let key = match doc {
         RegistrationDoc::Index => format!("nuget/registration/{id_lower}/index.json"),
         RegistrationDoc::Page { lower, upper } => {
             format!("nuget/registration/{id_lower}/page/{lower}/{upper}.json")
         }
     };
-    let ranked = nuget_rank(state, &id_lower, &ups).await.ok()?;
-    let order = nuget_attempt_order(state, &key, &ups, ranked).await;
+    let local_present = hosted_versions(state, &id_lower)
+        .await
+        .is_some_and(|versions| versions.hosted());
+    let ranked = nuget_rank_candidates(state, &id_lower, &candidates, local_present)
+        .await
+        .ok()?;
+    let order = nuget_attempt_order(state, &key, &candidates, ranked).await;
     for index in order {
-        let Some(up) = ups.get(index) else {
+        let Some(candidate) = candidates.get(index) else {
             continue;
         };
+        if candidate.local {
+            break;
+        }
+        let up = candidate;
         let url = registration_url(&up.base, id, doc)?;
         // Inside a rate limit's window the upstream is not asked for the date either: the date is
         // unknown, as for any failed read, and the download that follows answers the 429 (#1325).
@@ -2357,7 +2516,6 @@ pub(crate) fn nuget_version_order(a: &str, b: &str) -> Option<std::cmp::Ordering
 #[derive(Clone)]
 struct NugetUpstream {
     base: String,
-    auth: Option<String>,
 }
 
 /// The configured package sources as `(scheme://authority, auth)`. Empty when the operator
@@ -2374,14 +2532,54 @@ fn nuget_upstreams(state: &AppState) -> Vec<NugetUpstream> {
             }
             Some(NugetUpstream {
                 base: strip_url_path(entry.url()),
-                auth: entry.auth().map(str::to_string),
             })
         })
         .collect()
 }
 
-fn nuget_selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::Nuget) == UpstreamSelection::HighestVersion
+/// One effective source of the NuGet source model: a configured package source or the
+/// built-in `local` source (locally hosted packages from `hosted_ids` or pushes).
+#[derive(Clone)]
+struct NugetCandidate {
+    name: String,
+    /// `scheme://authority` of the package source; empty for `local`.
+    base: String,
+    auth: Option<String>,
+    local: bool,
+    /// Anchor source (`local` or an upstream with `ignore_version = true`).
+    anchor: bool,
+}
+
+/// The candidate sources for package `id_lower` after `package_sources`/`explicit` filtering,
+/// in effective source order (including `local` when allowed).
+fn nuget_candidates(state: &AppState, id_lower: &str) -> Vec<NugetCandidate> {
+    let upstreams = state.config.nuget.upstreams();
+    crate::sources::candidates_for_config(&state.config, RegistryType::Nuget, id_lower)
+        .into_iter()
+        .filter_map(|source| {
+            if source.local {
+                return Some(NugetCandidate {
+                    name: source.name,
+                    base: String::new(),
+                    auth: None,
+                    local: true,
+                    anchor: true,
+                });
+            }
+            let entry = upstreams.get(source.upstream_index?)?;
+            let written = entry.url().trim();
+            if written.is_empty() {
+                return None;
+            }
+            Some(NugetCandidate {
+                name: source.name,
+                base: strip_url_path(written),
+                auth: entry.auth().map(str::to_string),
+                local: false,
+                anchor: source.ignore_version,
+            })
+        })
+        .collect()
 }
 
 /// What the package sources tried for one miss said, to answer it as the single-source code did.
@@ -2426,11 +2624,8 @@ fn nuget_rank_ttls(state: &AppState) -> (Duration, Duration) {
 }
 
 fn nuget_scope<'a>(state: &AppState, base: &'a str) -> BreakerScope<'a> {
-    if nuget_selects_highest(state) {
-        BreakerScope::upstream(RegistryType::Nuget, base)
-    } else {
-        BreakerScope::from(RegistryType::Nuget)
-    }
+    let _ = state;
+    BreakerScope::upstream(RegistryType::Nuget, base)
 }
 
 /// The versions a flat-container `index.json` lists, or `None` when the body is not one.
@@ -2445,26 +2640,61 @@ fn parse_version_list(data: &[u8]) -> Option<Vec<String>> {
     )
 }
 
-/// Rank the package sources for `id` by their flat-container version list.
-async fn nuget_rank(
+/// Rank the candidate sources for `id` by their flat-container version list.
+/// `local_present` controls whether the `local` candidate is kept at its anchor position.
+async fn nuget_rank_candidates(
     state: &AppState,
     id: &str,
-    ups: &[NugetUpstream],
+    candidates: &[NugetCandidate],
+    local_present: bool,
 ) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let urls: Vec<&str> = ups.iter().map(|up| up.base.as_str()).collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // With at most one configured upstream there is no version to rank against: keep the
+    // source order without probing (the single-upstream default behavior).
+    if candidates
+        .iter()
+        .filter(|candidate| !candidate.local)
+        .count()
+        <= 1
+    {
+        return Ok(candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| !candidate.local || local_present)
+            .map(|(index, _)| index)
+            .collect());
+    }
+    let ranked: Vec<RankCandidate<'_>> = candidates
+        .iter()
+        .map(|candidate| RankCandidate {
+            name: candidate.name.as_str(),
+            url: (!candidate.local).then_some(candidate.base.as_str()),
+            anchor: candidate.anchor,
+        })
+        .collect();
     let (ttl, negative_ttl) = nuget_rank_ttls(state);
-    rank_upstreams(
+    rank_candidates(
         state,
         RegistryType::Nuget,
         id,
-        &urls,
+        &ranked,
+        local_present,
         ttl,
         negative_ttl,
         |index, base| {
             let state = state.clone();
-            let auth = ups.get(index).and_then(|up| up.auth.clone());
+            let candidate = candidates.get(index).cloned();
             let id = id.to_string();
             async move {
+                let Some(candidate) = candidate else {
+                    return Ok(ProbeOutcome::Missing);
+                };
+                if candidate.local {
+                    return Ok(ProbeOutcome::Missing);
+                }
+                let auth = candidate.auth.clone();
                 let url = format!(
                     "{}/v3-flatcontainer/{}/index.json",
                     base.trim_end_matches('/'),
@@ -2499,26 +2729,31 @@ async fn nuget_rank(
 async fn nuget_attempt_order(
     state: &AppState,
     key: &str,
-    ups: &[NugetUpstream],
+    candidates: &[NugetCandidate],
     ranked: Vec<usize>,
 ) -> Vec<usize> {
     let mut order = ranked;
-    if nuget_selects_highest(state) {
-        if let Some(recorded) = crate::registry::recorded_origin(&state.storage, key).await {
-            if let Some(index) = ups.iter().position(|up| {
-                crate::registry::origin_identity(RegistryType::Nuget, &up.base) == recorded
-            }) {
-                if order.first() == Some(&index) || order.is_empty() {
-                    order.retain(|&candidate| candidate != index);
-                    order.insert(0, index);
-                } else if !order.contains(&index) {
-                    order.push(index);
-                }
+    if let Some(recorded) = crate::registry::recorded_origin(&state.storage, key).await {
+        if let Some(index) = candidates.iter().position(|candidate| {
+            !candidate.local
+                && crate::registry::origin_identity(RegistryType::Nuget, &candidate.base)
+                    == recorded
+        }) {
+            if order.first() == Some(&index) || order.is_empty() {
+                order.retain(|&candidate| candidate != index);
+                order.insert(0, index);
+            } else if !order.contains(&index) {
+                order.push(index);
             }
         }
     }
     if order.is_empty() {
-        order = (0..ups.len()).collect();
+        order = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| !candidate.local)
+            .map(|(index, _)| index)
+            .collect();
     }
     order
 }
@@ -3407,7 +3642,9 @@ async fn registration_leaf(
     let Some(hosted) = hosted_versions(state, &id_lower).await else {
         return crate::registry::storage_unavailable("nuget", &hosted_prefix(&id_lower));
     };
-    if hosted.hosted() {
+    let local_present = hosted.hosted();
+    let candidates = nuget_candidates(state, &id_lower);
+    if local_present && candidates.first().is_some_and(|candidate| candidate.local) {
         return if hosted.listed().iter().any(|v| v == version) {
             with_json(serde_json::to_vec(&leaf_for(true)).unwrap_or_default())
         } else {
@@ -3435,21 +3672,31 @@ async fn registration_leaf(
     if internal {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ups = nuget_upstreams(state);
-    if ups.is_empty() {
+    if candidates.iter().all(|candidate| candidate.local) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ranked = match nuget_rank(state, &id_lower, &ups).await {
+    let ranked = match nuget_rank_candidates(state, &id_lower, &candidates, local_present).await {
         Ok(ranked) => ranked,
         Err(_) => return crate::upstream_client::refused_response(),
     };
     let leaf_key = format!("nuget/registration/{id_lower}/{version}.json");
-    let order = nuget_attempt_order(state, &leaf_key, &ups, ranked).await;
+    let order = nuget_attempt_order(state, &leaf_key, &candidates, ranked).await;
     let mut attempts = NugetAttempts::default();
     for index in order {
-        let Some(up) = ups.get(index) else {
+        let Some(candidate) = candidates.get(index) else {
             continue;
         };
+        if candidate.local {
+            if local_present {
+                return if hosted.listed().iter().any(|v| v == version) {
+                    with_json(serde_json::to_vec(&leaf_for(true)).unwrap_or_default())
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                };
+            }
+            continue;
+        }
+        let up = candidate;
         let url = format!(
             "{}/v3/registration5-gz-semver2/{}/{}.json",
             up.base.trim_end_matches('/'),
@@ -11959,9 +12206,9 @@ mod upstream_429 {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod multi_upstream_selection_tests {
+mod multi_upstream_tests {
     use super::*;
-    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::config::{PackageSourceRule, Proxy, ProxyEntry};
     use crate::secrets::ProtectedString;
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
@@ -11979,18 +12226,64 @@ mod multi_upstream_selection_tests {
         ProxyEntry::Full(Proxy {
             url,
             auth: Some(ProtectedString::from(auth)),
+            ..Default::default()
         })
     }
 
-    fn context(proxies: Vec<ProxyEntry>, selection: UpstreamSelection) -> TestContext {
+    fn context(proxies: Vec<ProxyEntry>) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.nuget.enabled = true;
             cfg.nuget.proxies = proxies;
-            cfg.nuget.upstream_selection = selection;
             cfg.nuget.metadata_ttl = 300;
             cfg.nuget.revalidate = false;
             cfg.server.trust_upstream_dates = false;
         })
+    }
+
+    fn named(url: String, name: &str, ignore_version: bool, explicit: bool) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url,
+            name: Some(name.to_string()),
+            ignore_version,
+            explicit,
+            ..Default::default()
+        })
+    }
+
+    fn context_with<F>(proxies: Vec<ProxyEntry>, tune: F) -> TestContext
+    where
+        F: FnOnce(&mut crate::config::Config) + Send + 'static,
+    {
+        create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxies = proxies;
+            cfg.nuget.metadata_ttl = 300;
+            cfg.nuget.revalidate = false;
+            cfg.server.trust_upstream_dates = false;
+            tune(cfg);
+        })
+    }
+
+    async fn seed_hosted_package(ctx: &TestContext, id: &str) {
+        let prefix = format!("nuget/hosted/{id}/");
+        ctx.state
+            .storage
+            .put(&format!("{prefix}imported"), b"")
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put(&format!("{prefix}1.0.0.json"), b"{}")
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put(
+                &format!("nuget/flatcontainer/{id}/1.0.0/{id}.1.0.0.nupkg"),
+                b"local-pkg",
+            )
+            .await
+            .unwrap();
     }
 
     async fn mount_index(up: &MockServer, body: String) {
@@ -12061,13 +12354,10 @@ mod multi_upstream_selection_tests {
         mount_index(&low, version_index(&["1.0.0"])).await;
         mount_index(&high, version_index(&["2.0.0"])).await;
         mount_nupkg(&high, "2.0.0", "high-nupkg").await;
-        let ctx = context(
-            vec![
-                ProxyEntry::Simple(low.uri()),
-                ProxyEntry::Simple(high.uri()),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            ProxyEntry::Simple(low.uri()),
+            ProxyEntry::Simple(high.uri()),
+        ]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -12109,10 +12399,7 @@ mod multi_upstream_selection_tests {
         mount_nupkg(&first, "1.0.0", "first").await;
         mount_nupkg(&second, "1.0.0", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let nupkg_path = format!("/nuget/v3/flatcontainer/{ID}/1.0.0/{ID}.1.0.0.nupkg");
         let resp = send(&ctx.app, Method::GET, &nupkg_path, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -12130,10 +12417,7 @@ mod multi_upstream_selection_tests {
         mount_nupkg(&u0, "1.0.0", "first-unknown").await;
         mount_nupkg(&u1, "1.0.0", "second-unknown").await;
         let urls = (u0.uri(), u1.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, &nupkg_path, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first-unknown");
@@ -12148,10 +12432,7 @@ mod multi_upstream_selection_tests {
         mount_index(&next, version_index(&["1.0.0"])).await;
         mount_nupkg(&next, "1.0.0", "from-next").await;
         let urls = (winner.uri(), next.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, &nupkg_path, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"from-next");
@@ -12163,10 +12444,7 @@ mod multi_upstream_selection_tests {
         mount_nupkg_status(&failing, "1.0.0", 503).await;
         mount_nupkg(&healthy, "1.0.0", "healthy").await;
         let urls = (failing.uri(), healthy.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, &nupkg_path, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"healthy");
@@ -12181,7 +12459,6 @@ mod multi_upstream_selection_tests {
         let ctx = create_test_context_with_config(move |cfg| {
             cfg.nuget.enabled = true;
             cfg.nuget.proxies = vec![ProxyEntry::Simple(tripped_url), ProxyEntry::Simple(urls.1)];
-            cfg.nuget.upstream_selection = UpstreamSelection::HighestVersion;
             cfg.nuget.metadata_ttl = 300;
             cfg.nuget.revalidate = false;
             cfg.circuit_breaker.enabled = true;
@@ -12223,13 +12500,10 @@ mod multi_upstream_selection_tests {
             .mount(&high)
             .await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![
-                ProxyEntry::Simple(urls.0.clone()),
-                ProxyEntry::Simple(urls.1.clone()),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            ProxyEntry::Simple(urls.0.clone()),
+            ProxyEntry::Simple(urls.1.clone()),
+        ]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -12262,10 +12536,7 @@ mod multi_upstream_selection_tests {
         mount_index(&low, version_index(&["1.0.0"])).await;
         mount_index(&high, version_index(&["2.0.0"])).await;
         mount_nupkg(&high, "2.0.0", "high").await;
-        let ctx = context(
-            vec![full(low.uri(), auth_a), full(high.uri(), auth_b)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![full(low.uri(), auth_a), full(high.uri(), auth_b)]);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -12308,10 +12579,7 @@ mod multi_upstream_selection_tests {
         mount_nupkg(&high, "1.0.0", "one").await;
         mount_nupkg(&high, "2.0.0", "two").await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         // Keep the background index fill out of the probe count.
         ctx.state
             .storage
@@ -12346,16 +12614,19 @@ mod multi_upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_sends_no_extra_upstream_requests() {
+    async fn ignore_version_anchor_keeps_written_order() {
         let (first, second) = (MockServer::start().await, MockServer::start().await);
         mount_index(&first, version_index(&["1.0.0"])).await;
         mount_index(&second, version_index(&["2.0.0"])).await;
         mount_nupkg(&first, "1.0.0", "first").await;
         mount_nupkg(&second, "1.0.0", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::Order,
+        let ctx = context_with(
+            vec![
+                named(urls.0, "first", true, false),
+                named(urls.1, "second", false, false),
+            ],
+            |_| {},
         );
         let resp = send(
             &ctx.app,
@@ -12368,11 +12639,10 @@ mod multi_upstream_selection_tests {
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
         assert!(body.contains("1.0.0"), "{body}");
         assert!(!body.contains("2.0.0"), "{body}");
-        assert!(second
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .is_empty());
+        // Both candidates are probed; the anchor stays first and the higher version after it
+        // never wins.
+        assert_eq!(index_requests(&first).await, 2);
+        assert_eq!(index_requests(&second).await, 1);
         ctx.state.cache_writes.settled().await;
         let resp = send(
             &ctx.app,
@@ -12383,21 +12653,263 @@ mod multi_upstream_selection_tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first");
-        let mut low_paths: Vec<String> = first
+        assert_eq!(
+            second
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.url.path().ends_with(".nupkg"))
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn package_sources_rule_queries_only_the_named_source() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        mount_index(&first, version_index(&["1.0.0"])).await;
+        mount_index(&second, version_index(&["2.0.0"])).await;
+        let urls = (first.uri(), second.uri());
+        let ctx = context_with(
+            vec![
+                named(urls.0, "alpha", false, false),
+                named(urls.1, "beta", false, false),
+            ],
+            |cfg| {
+                cfg.nuget.package_sources = vec![PackageSourceRule {
+                    pattern: ID.to_string(),
+                    sources: vec!["alpha".to_string()],
+                }];
+            },
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(second
             .received_requests()
             .await
             .unwrap_or_default()
-            .iter()
-            .map(|r| r.url.path().to_string())
-            .collect();
-        low_paths.sort_unstable();
-        let mut expected = vec![
-            INDEX_PATH.to_string(),
-            format!("/v3-flatcontainer/{ID}/1.0.0/{ID}.1.0.0.nupkg"),
-        ];
-        expected.sort_unstable();
-        assert_eq!(low_paths, expected);
-        assert!(second
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn package_sources_rule_local_asks_no_upstream() {
+        let upstream = MockServer::start().await;
+        mount_index(&upstream, version_index(&["2.0.0"])).await;
+        let ctx = context_with(vec![named(upstream.uri(), "remote", false, false)], |cfg| {
+            cfg.nuget.package_sources = vec![PackageSourceRule {
+                pattern: ID.to_string(),
+                sources: vec!["local".to_string()],
+            }];
+        });
+        seed_hosted_package(&ctx, ID).await;
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("2.0.0"), "{body}");
+        assert!(upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_is_not_queried_until_a_rule_names_it() {
+        let (first, secret) = (MockServer::start().await, MockServer::start().await);
+        mount_index(&first, version_index(&["1.0.0"])).await;
+        mount_index(&secret, version_index(&["2.0.0"])).await;
+        let urls = (first.uri(), secret.uri());
+        let ctx = context_with(
+            vec![
+                named(urls.0, "public", false, false),
+                named(urls.1, "private", false, true),
+            ],
+            |_| {},
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(secret
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+
+        let (other, named_secret) = (MockServer::start().await, MockServer::start().await);
+        mount_index(&other, version_index(&["1.0.0"])).await;
+        mount_index(&named_secret, version_index(&["2.0.0"])).await;
+        let urls = (other.uri(), named_secret.uri());
+        let ctx = context_with(
+            vec![
+                named(urls.0, "public", false, false),
+                named(urls.1, "private", false, true),
+            ],
+            |cfg| {
+                cfg.nuget.package_sources = vec![PackageSourceRule {
+                    pattern: ID.to_string(),
+                    sources: vec!["private".to_string()],
+                }];
+            },
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(other
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_keeps_its_place_and_segments_rank_between_anchors() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let mid = MockServer::start().await;
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        mount_index(&a, version_index(&["1.0.0"])).await;
+        mount_index(&b, version_index(&["3.0.0"])).await;
+        mount_index(&mid, version_index(&["9.0.0"])).await;
+        mount_index(&c, version_index(&["2.0.0"])).await;
+        mount_index(&d, version_index(&["4.0.0"])).await;
+        mount_nupkg(&d, "4.0.0", "from-d").await;
+        let ctx = context_with(
+            vec![
+                named(a.uri(), "a", false, false),
+                named(b.uri(), "b", false, false),
+                named(mid.uri(), "mid", true, false),
+                named(c.uri(), "c", false, false),
+                named(d.uri(), "d", false, false),
+            ],
+            |_| {},
+        );
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        // Before the anchor: b (3.0.0) before a (1.0.0); after it: d (4.0.0) before c (2.0.0).
+        // The anchor's own 9.0.0 is never compared and keeps its written position.
+        assert!(body.contains("3.0.0"), "{body}");
+        assert!(!body.contains("9.0.0"), "{body}");
+        assert!(!body.contains("4.0.0"), "{body}");
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/4.0.0/{ID}.4.0.0.nupkg"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"from-d");
+    }
+
+    #[tokio::test]
+    async fn local_moved_after_upstream_allows_upstream_to_override_hosted_package() {
+        let upstream = MockServer::start().await;
+        mount_index(&upstream, version_index(&["2.0.0"])).await;
+        mount_nupkg(&upstream, "2.0.0", "upstream-pkg").await;
+        let url = upstream.uri();
+        let ctx = context_with(vec![named(url, "remote", false, false)], |cfg| {
+            cfg.nuget.source_order = Some(vec!["remote".to_string(), "local".to_string()]);
+        });
+        seed_hosted_package(&ctx, ID).await;
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(!body.contains("1.0.0"), "{body}");
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/2.0.0/{ID}.2.0.0.nupkg"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"upstream-pkg");
+        // A version the upstream does not hold falls back to the hosted copy at local's place.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/1.0.0/{ID}.1.0.0.nupkg"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"local-pkg");
+    }
+
+    #[tokio::test]
+    async fn local_first_serves_hosted_package_without_asking_upstream() {
+        let upstream = MockServer::start().await;
+        mount_index(&upstream, version_index(&["2.0.0"])).await;
+        mount_nupkg(&upstream, "2.0.0", "upstream-pkg").await;
+        let url = upstream.uri();
+        let ctx = context_with(vec![named(url, "remote", false, false)], |_| {});
+        seed_hosted_package(&ctx, ID).await;
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/index.json"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("2.0.0"), "{body}");
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            &format!("/nuget/v3/flatcontainer/{ID}/1.0.0/{ID}.1.0.0.nupkg"),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await.as_ref(), b"local-pkg");
+        assert!(upstream
             .received_requests()
             .await
             .unwrap_or_default()

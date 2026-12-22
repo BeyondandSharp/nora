@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
+use super::{upstream_list_problems, PackageSourceRule};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -59,8 +59,14 @@ pub struct DockerConfig {
     /// `deny` = refuse with 403 `DENIED`.
     #[serde(default)]
     pub default_action: DefaultAction,
-    #[serde(default)]
-    pub(crate) upstream_selection: UpstreamSelection,
+    /// Per-package source rules (first matching rule wins; package names are normalized by the
+    /// handler).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_sources: Vec<PackageSourceRule>,
+    /// Effective source order, including the built-in "local" source; unset means "local" first,
+    /// then the written upstream order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<Vec<String>>,
     #[serde(default = "default_docker_upstreams")]
     pub upstreams: Vec<DockerUpstream>,
 }
@@ -69,7 +75,7 @@ pub struct DockerConfig {
 ///
 /// Unknown keys are rejected: a misspelt `namespaces` would otherwise leave a private
 /// registry in the fallback chain, where a public upstream answers its names (#1188).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DockerUpstream {
     pub url: String,
@@ -95,6 +101,15 @@ pub struct DockerUpstream {
     /// it is stored under (#1222).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_ttl: Option<i64>,
+    /// Source name; blank derives from the URL host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Anchor source: excluded from version comparison, fixed at its source-order position.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub ignore_version: bool,
+    /// Explicit source: only used when a `package_sources` rule names it.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub explicit: bool,
 }
 
 impl DockerUpstream {
@@ -236,6 +251,7 @@ fn default_docker_upstreams() -> Vec<DockerUpstream> {
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        ..Default::default()
     }]
 }
 
@@ -250,7 +266,8 @@ impl Default for DockerConfig {
             serve_stale: true,
             head_tag_rate_limited_as_404: true,
             default_action: DefaultAction::default(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             upstreams: default_docker_upstreams(),
         }
     }
@@ -399,10 +416,6 @@ impl DockerConfig {
                 ),
             }
         }
-        apply_upstream_selection_env(
-            &mut self.upstream_selection,
-            "NORA_DOCKER_UPSTREAM_SELECTION",
-        );
         if let Ok(val) =
             env::var("NORA_DOCKER_PROXIES").or_else(|_| env::var("NORA_DOCKER_UPSTREAMS"))
         {
@@ -445,6 +458,7 @@ impl DockerConfig {
                         namespace: None,
                         prefix,
                         namespaces,
+                        ..Default::default()
                     }
                 })
                 .collect();

@@ -957,6 +957,7 @@ mod tests {
             prefix: None,
             namespaces: Vec::new(),
             metadata_ttl: None,
+            ..Default::default()
         };
         let mut docker = DockerConfig::default();
         docker.upstreams = vec![

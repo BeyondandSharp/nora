@@ -14,11 +14,12 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
-use crate::registry::{
-    circuit_open_response, proxy_fetch, proxy_fetch_text, ProxyError, UpstreamMiss,
-};
+use crate::registry::{proxy_fetch, proxy_fetch_text, ProxyError, UpstreamMiss};
 use crate::registry_type::RegistryType;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::sources::candidates_for_config;
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::validation::ends_with_ci;
 use crate::AppState;
 use axum::body::Bytes;
@@ -284,19 +285,100 @@ async fn handle(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    let mode = state.config.upstream_selection_of(RegistryType::Go);
-    let highest_version = mode == crate::config::UpstreamSelection::HighestVersion;
-    let single_order_error = !highest_version && ups.len() == 1;
-    let indices: Vec<usize> = if !highest_version {
-        (0..ups.len()).collect()
+    // Candidate sources for this module in effective source order; package_sources rules and
+    // explicit flags have already been applied. Go has no locally hosted packages, so the
+    // built-in local source is never present.
+    let candidate_sources = candidates_for_config(&state.config, RegistryType::Go, &module_path);
+    let cand_urls: Vec<Option<String>> = candidate_sources
+        .iter()
+        .map(|source| {
+            source
+                .upstream_index
+                .and_then(|i| ups.get(i))
+                .map(|up| up.url().to_string())
+        })
+        .collect();
+    let cand_indices: Vec<Option<usize>> = candidate_sources
+        .iter()
+        .map(|source| source.upstream_index.filter(|&i| i < ups.len()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = candidate_sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
+    let present: Vec<usize> = cand_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ttl = Duration::from_secs(state.config.go.metadata_ttl.max(0) as u64);
+    let negative_ttl = ttl.min(Duration::from_secs(30));
+    let list_path = format_upstream_path(&module_encoded, "@v/list");
+    let probe_auths: Vec<Option<String>> = cand_indices
+        .iter()
+        .map(|index| {
+            index
+                .and_then(|i| ups.get(i))
+                .and_then(|up| up.auth())
+                .map(str::to_string)
+        })
+        .collect();
+    let indices = if present.len() == 1 {
+        // One candidate: skip the probe; the fetch itself reports its outcome.
+        present
     } else {
-        match rank_go_upstreams(&state, &module_path, &module_encoded, &ups).await {
+        match rank_candidates(
+            &state,
+            RegistryType::Go,
+            &module_path,
+            &cands,
+            false,
+            ttl,
+            negative_ttl,
+            |index, url| {
+                let state = state.clone();
+                let auth = probe_auths.get(index).cloned().flatten();
+                let list_path = list_path.clone();
+                async move {
+                    let fetch_url = format!("{}/{}", url.trim_end_matches('/'), list_path);
+                    match proxy_fetch_text(
+                        &state.http_client,
+                        &fetch_url,
+                        Duration::from_secs(state.config.go.proxy_timeout),
+                        auth.as_deref().map(UpstreamAuth::Basic),
+                        None,
+                        &state.circuit_breaker,
+                        BreakerScope::upstream(RegistryType::Go, &url),
+                    )
+                    .await
+                    {
+                        Ok(text) => Ok(ProbeOutcome::Versions(
+                            text.lines()
+                                .map(str::trim)
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        )),
+                        Err(e) => probe_from_proxy_error(&e, &url),
+                    }
+                }
+            },
+        )
+        .await
+        {
             Ok(ranked) if !ranked.is_empty() => ranked,
-            Ok(_) => (0..ups.len()).collect(),
+            Ok(_) => present,
             Err(_) => return crate::upstream_client::refused_response(),
         }
     };
-    let per_upstream_breaker = highest_version || ups.len() > 1;
 
     // Use longer timeout for .zip files
     let timeout = Duration::from_secs(if ends_with_ci(&file, ".zip") {
@@ -306,21 +388,19 @@ async fn handle(
     });
 
     let mut miss = UpstreamMiss::default();
-    let mut last_error: Option<ProxyError> = None;
     // Fetch: binary for .zip, text for everything else
     for index in indices {
-        let upstream = &ups[index];
+        let Some(up_index) = cand_indices.get(index).copied().flatten() else {
+            continue;
+        };
+        let upstream = &ups[up_index];
         let proxy_url = upstream.url();
         let upstream_url = format!(
             "{}/{}",
             proxy_url.trim_end_matches('/'),
             format_upstream_path(&module_encoded, &file)
         );
-        let scope = if per_upstream_breaker {
-            BreakerScope::upstream(RegistryType::Go, proxy_url)
-        } else {
-            BreakerScope::from(RegistryType::Go)
-        };
+        let scope = BreakerScope::upstream(RegistryType::Go, proxy_url);
         let auth = upstream.auth().map(UpstreamAuth::Basic);
         let data = if ends_with_ci(&file, ".zip") {
             proxy_fetch(
@@ -387,23 +467,13 @@ async fn handle(
                     .log(AuditEntry::new("proxy_fetch", "proxy", "", "go", ""));
 
                 // Background cache: immutable = put_if_absent, mutable = always overwrite
-                if highest_version {
-                    spawn_go_cache(
-                        &state,
-                        storage_key.clone(),
-                        Bytes::from(bytes.clone()),
-                        is_immutable,
-                        Some(proxy_url),
-                    );
-                } else if is_immutable {
-                    state.spawn_cache_immutable(
-                        "go",
-                        storage_key.clone(),
-                        Bytes::from(bytes.clone()),
-                    );
-                } else {
-                    state.spawn_cache("go", storage_key.clone(), Bytes::from(bytes.clone()));
-                }
+                spawn_go_cache(
+                    &state,
+                    storage_key.clone(),
+                    Bytes::from(bytes.clone()),
+                    is_immutable,
+                    Some(proxy_url),
+                );
 
                 // Quarantine only the .zip module archive; metadata endpoints pass through.
                 if ends_with_ci(&file, ".zip") {
@@ -446,7 +516,6 @@ async fn handle(
                     "Go upstream proxy error, trying next ranked upstream"
                 );
                 miss.record(&e);
-                last_error = Some(e);
             }
         }
     }
@@ -466,23 +535,6 @@ async fn handle(
             axum::http::header::HeaderValue::from_static("true"),
         );
         return response;
-    }
-    if single_order_error {
-        if let Some(e) = last_error {
-            return match e {
-                ProxyError::NotFound => StatusCode::NOT_FOUND.into_response(),
-                ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
-                _ => {
-                    tracing::debug!(
-                        module = module_encoded,
-                        file = file,
-                        error = ?e,
-                        "Go upstream proxy error"
-                    );
-                    StatusCode::BAD_GATEWAY.into_response()
-                }
-            };
-        }
     }
     miss.response("go", &format_artifact(&module_encoded, &file))
 }
@@ -628,58 +680,6 @@ fn content_type_for(file: &str) -> &'static str {
 /// Build upstream URL path (uses decoded module path)
 fn format_upstream_path(module_decoded: &str, file: &str) -> String {
     format!("{}/{}", module_decoded, file)
-}
-
-/// Rank the configured Go upstreams by the highest version their `@v/list` names.
-///
-/// `order` mode returns the configured indices without asking any upstream.
-async fn rank_go_upstreams(
-    state: &AppState,
-    module_path: &str,
-    module_encoded: &str,
-    ups: &[crate::config::ProxyEntry],
-) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
-    let ttl = Duration::from_secs(state.config.go.metadata_ttl.max(0) as u64);
-    let negative_ttl = ttl.min(Duration::from_secs(30));
-    let list_path = format_upstream_path(module_encoded, "@v/list");
-    rank_upstreams(
-        state,
-        RegistryType::Go,
-        module_path,
-        &urls,
-        ttl,
-        negative_ttl,
-        |index, url| {
-            let state = state.clone();
-            let auth = ups[index].auth().map(str::to_string);
-            let list_path = list_path.clone();
-            async move {
-                let fetch_url = format!("{}/{}", url.trim_end_matches('/'), list_path);
-                match proxy_fetch_text(
-                    &state.http_client,
-                    &fetch_url,
-                    Duration::from_secs(state.config.go.proxy_timeout),
-                    auth.as_deref().map(UpstreamAuth::Basic),
-                    None,
-                    &state.circuit_breaker,
-                    BreakerScope::upstream(RegistryType::Go, &url),
-                )
-                .await
-                {
-                    Ok(text) => Ok(ProbeOutcome::Versions(
-                        text.lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_string)
-                            .collect(),
-                    )),
-                    Err(e) => probe_from_proxy_error(&e, &url),
-                }
-            }
-        },
-    )
-    .await
 }
 
 /// Cache a Go response in the background and record its origin when it was written.
@@ -1735,8 +1735,7 @@ mod url_fold {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod upstream_selection_tests {
-    use crate::config::UpstreamSelection;
+mod multi_upstream_tests {
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
@@ -1744,13 +1743,35 @@ mod upstream_selection_tests {
 
     const MOD: &str = "example.com/mod";
 
-    fn go_context(a: &str, b: &str, selection: UpstreamSelection, breaker: bool) -> TestContext {
+    fn go_context_entries(proxies: Vec<crate::config::ProxyEntry>, breaker: bool) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.go.proxies = proxies;
+            cfg.go.proxy = None;
+            cfg.go.metadata_ttl = 300;
+            if breaker {
+                cfg.circuit_breaker.enabled = true;
+                cfg.circuit_breaker.failure_threshold = 1;
+                cfg.circuit_breaker.reset_timeout = 300;
+            }
+        })
+    }
+
+    fn go_context(a: &str, b: &str, breaker: bool) -> TestContext {
         let entries = serde_json::json!([a, b]);
+        let proxies: Vec<crate::config::ProxyEntry> = serde_json::from_value(entries).unwrap();
+        go_context_entries(proxies, breaker)
+    }
+
+    fn go_context_with_rules(
+        entries: serde_json::Value,
+        rules: Vec<crate::config::PackageSourceRule>,
+        breaker: bool,
+    ) -> TestContext {
         let proxies: Vec<crate::config::ProxyEntry> = serde_json::from_value(entries).unwrap();
         create_test_context_with_config(move |cfg| {
             cfg.go.proxies = proxies;
             cfg.go.proxy = None;
-            cfg.go.upstream_selection = selection;
+            cfg.go.package_sources = rules;
             cfg.go.metadata_ttl = 300;
             if breaker {
                 cfg.circuit_breaker.enabled = true;
@@ -1787,10 +1808,6 @@ mod upstream_selection_tests {
             .count()
     }
 
-    fn highest() -> UpstreamSelection {
-        UpstreamSelection::HighestVersion
-    }
-
     #[tokio::test]
     async fn higher_version_upstream_wins_for_list_and_artifacts() {
         let a = MockServer::start().await;
@@ -1805,7 +1822,7 @@ mod upstream_selection_tests {
             b"{\"Version\":\"v2.0.0\"}".to_vec(),
         )
         .await;
-        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let ctx = go_context(&a.uri(), &b.uri(), false);
 
         let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1843,7 +1860,7 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_list(&a, "v2.0.0\nv1.0.0\n").await;
         mount_list(&b, "v2.0.0\nv1.2.0\n").await;
-        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let ctx = go_context(&a.uri(), &b.uri(), false);
         let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -1862,7 +1879,7 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_list(&a, "not-a-version-a\n").await;
         mount_list(&b, "not-a-version-b\n").await;
-        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let ctx = go_context(&a.uri(), &b.uri(), false);
         let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -1879,7 +1896,7 @@ mod upstream_selection_tests {
         let zip = format!("/{MOD}/@v/v1.0.0.zip");
         mount_bytes(&a, &zip, 404, Vec::new()).await;
         mount_bytes(&b, &zip, 200, b"ZIP-B".to_vec()).await;
-        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let ctx = go_context(&a.uri(), &b.uri(), false);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -1905,7 +1922,7 @@ mod upstream_selection_tests {
         mount_bytes(&b, &zip1, 200, b"ZIP-B1".to_vec()).await;
         mount_bytes(&a, &zip2, 200, b"ZIP-A2".to_vec()).await;
         mount_bytes(&b, &zip2, 200, b"ZIP-B2".to_vec()).await;
-        let ctx = go_context(&a.uri(), &b.uri(), highest(), true);
+        let ctx = go_context(&a.uri(), &b.uri(), true);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -1937,7 +1954,7 @@ mod upstream_selection_tests {
             let list = format!("/{MOD}/@v/list");
             mount_bytes(&a, &list, status, Vec::new()).await;
             mount_bytes(&b, &list, status, Vec::new()).await;
-            let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+            let ctx = go_context(&a.uri(), &b.uri(), false);
             let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
             let want = if status == 404 {
                 StatusCode::NOT_FOUND
@@ -1963,7 +1980,6 @@ mod upstream_selection_tests {
         let ctx = create_test_context_with_config(move |cfg| {
             cfg.go.proxies = proxies;
             cfg.go.proxy = None;
-            cfg.go.upstream_selection = highest();
         });
         let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2016,7 +2032,7 @@ mod upstream_selection_tests {
             b"module example.com/mod".to_vec(),
         )
         .await;
-        let ctx = go_context(&a.uri(), &b.uri(), highest(), false);
+        let ctx = go_context(&a.uri(), &b.uri(), false);
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -2042,20 +2058,186 @@ mod upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_asks_only_the_first_upstream() {
+    async fn ignore_version_anchors_keep_written_order() {
         let a = MockServer::start().await;
         let b = MockServer::start().await;
         mount_list(&a, "v1.0.0\n").await;
         mount_list(&b, "v2.0.0\n").await;
-        let ctx = go_context(&a.uri(), &b.uri(), UpstreamSelection::Order, false);
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "alpha", "ignore_version": true},
+            {"url": b.uri(), "name": "beta", "ignore_version": true}
+        ]);
+        let ctx = go_context_with_rules(entries, Vec::new(), false);
         let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
         assert!(body.contains("v1.0.0"), "{body}");
-        assert_eq!(count_path(&a, &format!("/{MOD}/@v/list")).await, 1);
+        assert!(!body.contains("v2.0.0"), "{body}");
+        // Both anchors are probed for availability, but the written order decides the answer.
+        assert_eq!(count_path(&a, &format!("/{MOD}/@v/list")).await, 2);
+        assert_eq!(count_path(&b, &format!("/{MOD}/@v/list")).await, 1);
+    }
+
+    #[tokio::test]
+    async fn package_sources_limits_probing_and_serving_to_named_sources() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let list = "/example.com/private/app/@v/list";
+        mount_bytes(&a, list, 200, b"v1.0.0\n".to_vec()).await;
+        mount_bytes(&b, list, 200, b"v2.0.0\n".to_vec()).await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "alpha"},
+            {"url": b.uri(), "name": "beta"}
+        ]);
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "example.com/private/*".to_string(),
+            sources: vec!["beta".to_string()],
+        }];
+        let ctx = go_context_with_rules(entries.clone(), rules, false);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/go/example.com/private/app/@v/list",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v2.0.0"), "{body}");
+        assert!(!b.received_requests().await.unwrap().is_empty());
         assert!(
-            b.received_requests().await.unwrap().is_empty(),
-            "order mode asked another upstream"
+            a.received_requests().await.unwrap().is_empty(),
+            "unnamed upstream was asked"
         );
+
+        let a2 = MockServer::start().await;
+        let b2 = MockServer::start().await;
+        let local_only = vec![crate::config::PackageSourceRule {
+            pattern: "example.com/local/*".to_string(),
+            sources: vec!["local".to_string()],
+        }];
+        let entries2 = serde_json::json!([
+            {"url": a2.uri(), "name": "alpha"},
+            {"url": b2.uri(), "name": "beta"}
+        ]);
+        let ctx = go_context_with_rules(entries2, local_only, false);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/go/example.com/local/pkg/@v/list",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(a2.received_requests().await.unwrap().is_empty());
+        assert!(b2.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_is_only_asked_when_a_rule_names_it() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let list = "/example.com/mod/@v/list";
+        mount_bytes(&a, list, 200, b"v1.0.0\n".to_vec()).await;
+        mount_bytes(&b, list, 200, b"v2.0.0\n".to_vec()).await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "alpha"},
+            {"url": b.uri(), "name": "private", "explicit": true}
+        ]);
+        let ctx = go_context_with_rules(entries.clone(), Vec::new(), false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(b.received_requests().await.unwrap().is_empty());
+        assert!(!a.received_requests().await.unwrap().is_empty());
+
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "example.com/private/*".to_string(),
+            sources: vec!["private".to_string()],
+        }];
+        let a2 = MockServer::start().await;
+        let b2 = MockServer::start().await;
+        let private_list = "/example.com/private/app/@v/list";
+        mount_bytes(&a2, private_list, 200, b"v1.0.0\n".to_vec()).await;
+        mount_bytes(&b2, private_list, 200, b"v2.0.0\n".to_vec()).await;
+        let entries2 = serde_json::json!([
+            {"url": a2.uri(), "name": "alpha"},
+            {"url": b2.uri(), "name": "private", "explicit": true}
+        ]);
+        let ctx = go_context_with_rules(entries2, rules, false);
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/go/example.com/private/app/@v/list",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v2.0.0"), "{body}");
+        assert!(a2.received_requests().await.unwrap().is_empty());
+        assert!(!b2.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_splits_version_comparison_segments() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        mount_list(&a, "v9.0.0\n").await;
+        mount_list(&b, "v1.0.0\n").await;
+        mount_list(&c, "v2.0.0\n").await;
+        mount_list(&d, "v5.0.0\n").await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "alpha"},
+            {"url": b.uri(), "name": "anchor", "ignore_version": true},
+            {"url": c.uri(), "name": "gamma"},
+            {"url": d.uri(), "name": "delta"}
+        ]);
+        let ctx = go_context_with_rules(entries.clone(), Vec::new(), false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // The first segment (before the anchor) holds alpha only; the anchor stays second
+        // although its version is lower.
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v9.0.0"), "{body}");
+
+        // Without alpha, the anchor (v1) stays before gamma/delta even though they rank higher,
+        // and the segment after the anchor orders delta (v5) before gamma (v2): the anchor wins.
+        let a_missing = MockServer::start().await;
+        mount_bytes(&a_missing, &format!("/{MOD}/@v/list"), 404, Vec::new()).await;
+        let b2 = MockServer::start().await;
+        mount_list(&b2, "v1.0.0\n").await;
+        let entries = serde_json::json!([
+            {"url": a_missing.uri(), "name": "alpha"},
+            {"url": b2.uri(), "name": "anchor", "ignore_version": true},
+            {"url": c.uri(), "name": "gamma"},
+            {"url": d.uri(), "name": "delta"}
+        ]);
+        let ctx = go_context_with_rules(entries, Vec::new(), false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v1.0.0"), "{body}");
+        assert_eq!(count_path(&b2, &format!("/{MOD}/@v/list")).await, 2);
+
+        // With the anchor missing too, the non-anchor segment orders delta (v5) before gamma (v2).
+        let b_missing = MockServer::start().await;
+        mount_bytes(&b_missing, &format!("/{MOD}/@v/list"), 404, Vec::new()).await;
+        let c2 = MockServer::start().await;
+        let d2 = MockServer::start().await;
+        mount_list(&c2, "v2.0.0\n").await;
+        mount_list(&d2, "v5.0.0\n").await;
+        let entries = serde_json::json!([
+            {"url": a_missing.uri(), "name": "alpha"},
+            {"url": b_missing.uri(), "name": "anchor", "ignore_version": true},
+            {"url": c2.uri(), "name": "gamma"},
+            {"url": d2.uri(), "name": "delta"}
+        ]);
+        let ctx = go_context_with_rules(entries, Vec::new(), false);
+        let resp = send(&ctx.app, Method::GET, &format!("/go/{MOD}/@v/list"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("v5.0.0"), "{body}");
     }
 }

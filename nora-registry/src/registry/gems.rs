@@ -17,13 +17,16 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{UpstreamAuth, UpstreamSelection};
+use crate::config::UpstreamAuth;
 use crate::registry::{
     circuit_open_response, proxy_fetch, proxy_fetch_conditional, read_validators, write_validators,
     ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::sources::{candidates_for_config, sources_for_config};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -87,14 +90,13 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
     }
 
     // Fetch from upstream — none when the operator switched it off: what is stored is all there is.
-    let ups = gems_upstreams(state);
+    let ups = gems_index_upstreams(state);
     if ups.is_empty() {
         return match cached_data {
             Some(data) => with_binary(data.to_vec(), "application/gzip"),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let highest = gems_selects_highest(state);
     let mut attempts = GemsAttempts::default();
     for up in &ups {
         let url = format!("{}/{}", up.base.trim_end_matches('/'), filename);
@@ -104,7 +106,7 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
             Duration::from_secs(state.config.gems.proxy_timeout),
             up.auth.as_deref().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            gems_scope(state, &up.base),
+            BreakerScope::upstream(RegistryType::Gems, &up.base),
         )
         .await
         {
@@ -126,7 +128,7 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
                     state,
                     storage_key.clone(),
                     Bytes::from(bytes.clone()),
-                    highest.then(|| up.base.clone()),
+                    Some(up.base.clone()),
                 );
                 return with_binary(bytes, "application/gzip");
             }
@@ -223,28 +225,19 @@ async fn compact_index(
     }
 
     let ups = gems_upstreams(&state);
-    if ups.is_empty() {
+    let recorded = crate::registry::recorded_origin(&state.storage, &storage_key).await;
+    let order = match gems_rank(&state, &name, &ups).await {
+        Ok(order) => order,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    if order.is_empty() {
         return match cached_data {
             Some(data) => with_text(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let highest = gems_selects_highest(&state);
-    let recorded = if highest {
-        crate::registry::recorded_origin(&state.storage, &storage_key).await
-    } else {
-        None
-    };
-    let ranked = match gems_rank(&state, &name, &ups).await {
-        Ok(ranked) => ranked,
-        Err(_) => return crate::upstream_client::refused_response(),
-    };
-    let order = gems_attempt_order(&state, &storage_key, &ups, ranked).await;
     let mut attempts = GemsAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let identity = crate::registry::origin_identity(RegistryType::Gems, &up.base);
         let same_origin = recorded.as_deref() == Some(identity.as_str());
         let url = format!("{}/info/{}", up.base.trim_end_matches('/'), name);
@@ -253,7 +246,7 @@ async fn compact_index(
         // a full fetch otherwise. Empty validators ⇒ no conditional headers ⇒ always
         // a 200, which is also how the first fetch captures validators for next time.
         // Validators only go to the source that wrote them.
-        let validators = if state.config.gems.revalidate && (!highest || same_origin) {
+        let validators = if state.config.gems.revalidate && (recorded.is_none() || same_origin) {
             read_validators(&state.storage, &storage_key)
                 .await
                 .unwrap_or_default()
@@ -268,7 +261,7 @@ async fn compact_index(
             up.auth.as_deref().map(UpstreamAuth::Basic),
             &validators,
             &state.circuit_breaker,
-            gems_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::Gems, &up.base),
         )
         .await;
         match result {
@@ -295,7 +288,7 @@ async fn compact_index(
                 let storage = state.storage.clone();
                 let key_clone = storage_key.clone();
                 let body = cached.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("gems", async move {
                     if storage.put(&key_clone, &body).await.is_ok() {
                         if let Some(origin) = origin {
@@ -324,7 +317,7 @@ async fn compact_index(
                 let storage = state.storage.clone();
                 let key_clone = storage_key.clone();
                 let raw_for_cache = raw.clone();
-                let origin = highest.then(|| up.base.clone());
+                let origin = Some(up.base.clone());
                 state.cache_writes.spawn("gems", async move {
                     if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
                         tracing::warn!(key = %key_clone, error = ?e, "gems proxy: failed to cache compact index");
@@ -555,26 +548,21 @@ async fn download_gem(
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
     }
 
-    // Fetch from upstream — none when the operator switched it off.
+    // Fetch from upstream — none when the operator switched it off or no source remains.
     let ups = gems_upstreams(&state);
-    if ups.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let coordinate = identities
         .first()
         .map(|identity| identity.name.clone())
         .unwrap_or_else(|| artifact.clone());
-    let highest = gems_selects_highest(&state);
-    let ranked = match gems_rank(&state, &coordinate, &ups).await {
-        Ok(ranked) => ranked,
+    let order = match gems_rank(&state, &coordinate, &ups).await {
+        Ok(order) => order,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = gems_attempt_order(&state, &storage_key, &ups, ranked).await;
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = GemsAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let url = format!("{}/gems/{}.gem", up.base.trim_end_matches('/'), artifact);
         let result = proxy_fetch(
             &state.http_client,
@@ -582,7 +570,7 @@ async fn download_gem(
             Duration::from_secs(state.config.gems.proxy_timeout),
             up.auth.as_deref().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            gems_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::Gems, &up.base),
         )
         .await;
         match result {
@@ -617,7 +605,7 @@ async fn download_gem(
                     &state,
                     storage_key.clone(),
                     Bytes::from(bytes.clone()),
-                    highest.then(|| up.base.clone()),
+                    Some(up.base.clone()),
                 );
                 if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
                     &state.digest_store,
@@ -735,24 +723,19 @@ async fn download_gemspec(
     }
 
     let ups = gems_upstreams(&state);
-    if ups.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let coordinate = identities
         .first()
         .map(|identity| identity.name.clone())
         .unwrap_or_else(|| artifact.clone());
-    let highest = gems_selects_highest(&state);
-    let ranked = match gems_rank(&state, &coordinate, &ups).await {
-        Ok(ranked) => ranked,
+    let order = match gems_rank(&state, &coordinate, &ups).await {
+        Ok(order) => order,
         Err(_) => return crate::upstream_client::refused_response(),
     };
-    let order = gems_attempt_order(&state, &storage_key, &ups, ranked).await;
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = GemsAttempts::default();
-    for index in order {
-        let Some(up) = ups.get(index) else {
-            continue;
-        };
+    for up in &order {
         let url = format!(
             "{}/quick/Marshal.4.8/{}.gemspec.rz",
             up.base.trim_end_matches('/'),
@@ -764,7 +747,7 @@ async fn download_gemspec(
             Duration::from_secs(state.config.gems.proxy_timeout),
             up.auth.as_deref().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            gems_scope(&state, &up.base),
+            BreakerScope::upstream(RegistryType::Gems, &up.base),
         )
         .await;
         match result {
@@ -785,7 +768,7 @@ async fn download_gemspec(
                     &state,
                     storage_key.clone(),
                     Bytes::from(bytes.clone()),
-                    highest.then(|| up.base.clone()),
+                    Some(up.base.clone()),
                 );
                 let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
                     state.config.curation.gems.quarantine.as_ref().or(state
@@ -844,20 +827,43 @@ fn gems_upstreams(state: &AppState) -> Vec<GemsUpstream> {
         .gems
         .upstreams()
         .into_iter()
-        .filter_map(|entry| {
-            if entry.url().trim().is_empty() {
-                return None;
-            }
-            Some(GemsUpstream {
-                base: entry.url().to_string(),
-                auth: entry.auth().map(str::to_string),
-            })
+        .map(|entry| GemsUpstream {
+            base: entry.url().to_string(),
+            auth: entry.auth().map(str::to_string),
         })
         .collect()
 }
 
-fn gems_selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::Gems) == UpstreamSelection::HighestVersion
+fn gems_has_upstream(state: &AppState) -> bool {
+    gems_upstreams(state)
+        .iter()
+        .any(|up| !up.base.trim().is_empty())
+}
+
+/// Upstreams to try for a request without a single package coordinate (index files): every
+/// non-explicit source in effective source order.
+fn gems_index_upstreams(state: &AppState) -> Vec<GemsUpstream> {
+    let ups = gems_upstreams(state);
+    sources_for_config(&state.config, RegistryType::Gems)
+        .into_iter()
+        .filter(|source| !source.explicit)
+        .filter_map(|source| source.upstream_index)
+        .filter_map(|index| ups.get(index))
+        .filter(|up| !up.base.trim().is_empty())
+        .cloned()
+        .collect()
+}
+
+/// Candidate upstreams for a package in effective source order (no ranking probe).
+fn gems_candidate_upstreams(state: &AppState, package: &str) -> Vec<GemsUpstream> {
+    let ups = gems_upstreams(state);
+    candidates_for_config(&state.config, RegistryType::Gems, package)
+        .into_iter()
+        .filter_map(|source| source.upstream_index)
+        .filter_map(|index| ups.get(index))
+        .filter(|up| !up.base.trim().is_empty())
+        .cloned()
+        .collect()
 }
 
 fn gems_rank_ttls(state: &AppState) -> (Duration, Duration) {
@@ -867,14 +873,6 @@ fn gems_rank_ttls(state: &AppState) -> (Duration, Duration) {
         Duration::ZERO
     };
     (ttl, ttl.min(Duration::from_secs(30)))
-}
-
-fn gems_scope<'a>(state: &AppState, base: &'a str) -> BreakerScope<'a> {
-    if gems_selects_highest(state) {
-        BreakerScope::upstream(RegistryType::Gems, base)
-    } else {
-        BreakerScope::from(RegistryType::Gems)
-    }
 }
 
 #[derive(Default)]
@@ -921,22 +919,65 @@ fn gems_probe_versions(data: &[u8]) -> ProbeOutcome {
 
 async fn gems_rank(
     state: &AppState,
-    name: &str,
+    package: &str,
     ups: &[GemsUpstream],
-) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let urls: Vec<&str> = ups.iter().map(|up| up.base.as_str()).collect();
+) -> Result<Vec<GemsUpstream>, crate::upstream_client::UpstreamError> {
+    let sources = candidates_for_config(&state.config, RegistryType::Gems, package);
+    let candidate_indices: Vec<Option<usize>> = sources
+        .iter()
+        .map(|source| {
+            source
+                .upstream_index
+                .filter(|&index| ups.get(index).is_some_and(|up| !up.base.trim().is_empty()))
+        })
+        .collect();
+    let present: Vec<usize> = candidate_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    if present.len() == 1 {
+        // One candidate: skip the probe; the fetch itself reports its outcome.
+        return Ok(present
+            .into_iter()
+            .filter_map(|i| candidate_indices[i])
+            .map(|index| ups[index].clone())
+            .collect());
+    }
+    let cand_urls: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.map(|i| ups[i].base.clone()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
+    let probe_auths: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.and_then(|i| ups[i].auth.clone()))
+        .collect();
     let (ttl, negative_ttl) = gems_rank_ttls(state);
-    rank_upstreams(
+    let package_owned = package.to_string();
+    let ranked = rank_candidates(
         state,
         RegistryType::Gems,
-        name,
-        &urls,
+        package,
+        &cands,
+        false,
         ttl,
         negative_ttl,
         |index, base| {
             let state = state.clone();
-            let auth = ups.get(index).and_then(|up| up.auth.clone());
-            let name = name.to_string();
+            let auth = probe_auths.get(index).cloned().flatten();
+            let name = package_owned.clone();
             async move {
                 let url = format!("{}/info/{}", base.trim_end_matches('/'), name);
                 let scope = BreakerScope::upstream(RegistryType::Gems, &base);
@@ -959,37 +1000,16 @@ async fn gems_rank(
             }
         },
     )
-    .await
+    .await?;
+    let indices = if ranked.is_empty() { present } else { ranked };
+    Ok(indices
+        .into_iter()
+        .filter_map(|candidate| candidate_indices.get(candidate).copied().flatten())
+        .map(|index| ups[index].clone())
+        .collect())
 }
 
-async fn gems_attempt_order(
-    state: &AppState,
-    key: &str,
-    ups: &[GemsUpstream],
-    ranked: Vec<usize>,
-) -> Vec<usize> {
-    let mut order = ranked;
-    if gems_selects_highest(state) {
-        if let Some(recorded) = crate::registry::recorded_origin(&state.storage, key).await {
-            if let Some(index) = ups.iter().position(|up| {
-                crate::registry::origin_identity(RegistryType::Gems, &up.base) == recorded
-            }) {
-                if order.first() == Some(&index) || order.is_empty() {
-                    order.retain(|&candidate| candidate != index);
-                    order.insert(0, index);
-                } else if !order.contains(&index) {
-                    order.push(index);
-                }
-            }
-        }
-    }
-    if order.is_empty() {
-        order = (0..ups.len()).collect();
-    }
-    order
-}
-
-/// Cache a mutable RubyGems object and record its origin in `highest_version` mode.
+/// Cache a mutable RubyGems object and record its origin.
 fn spawn_gems_cache(state: &AppState, key: String, data: Bytes, origin: Option<String>) {
     let Some(origin) = origin else {
         state.spawn_cache("gems", key, data);
@@ -1008,7 +1028,7 @@ fn spawn_gems_cache(state: &AppState, key: String, data: Bytes, origin: Option<S
     });
 }
 
-/// Cache an immutable gem/gemspec object and record its origin in `highest_version` mode.
+/// Cache an immutable gem/gemspec object and record its origin.
 fn spawn_gems_cache_immutable(state: &AppState, key: String, data: Bytes, origin: Option<String>) {
     let Some(origin) = origin else {
         state.spawn_cache_immutable("gems", key, data);
@@ -1627,7 +1647,7 @@ async fn gem_file_gate(
     // #748/#750: release dates for the quarantine clock. #754: asked only on a cache miss — a
     // cached file's digest is already recorded. Hosted only: when the file was stored.
     let already_cached = state.storage.stat(storage_key).await.is_some();
-    let dated = if gems_upstreams(state).is_empty() {
+    let dated = if !gems_has_upstream(state) {
         let stored =
             crate::curation::extract_mtime_as_publish_date(&state.storage, storage_key).await;
         identities
@@ -1682,12 +1702,11 @@ async fn upstream_gem_release_dates(
     lookup: bool,
 ) -> Vec<(GemFile, Option<i64>)> {
     let mut dated = Vec::with_capacity(identities.len());
-    let ups = gems_upstreams(state);
-    let lookup = lookup && state.config.server.trust_upstream_dates && !ups.is_empty();
+    let lookup = lookup && state.config.server.trust_upstream_dates && gems_has_upstream(state);
     for identity in identities {
         let mut date = None;
         if lookup {
-            for up in &ups {
+            for up in &gems_candidate_upstreams(state, &identity.name) {
                 let found = match up.auth.as_deref() {
                     Some(auth) => {
                         fetch_gems_date_at(
@@ -3580,9 +3599,9 @@ mod gem_file_name_work {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod multi_upstream_selection_tests {
+mod multi_upstream_tests {
     use super::*;
-    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::config::{Proxy, ProxyEntry};
     use crate::secrets::ProtectedString;
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
@@ -3601,14 +3620,14 @@ mod multi_upstream_selection_tests {
         ProxyEntry::Full(Proxy {
             url,
             auth: Some(ProtectedString::from(auth)),
+            ..Default::default()
         })
     }
 
-    fn context(proxies: Vec<ProxyEntry>, selection: UpstreamSelection) -> TestContext {
+    fn context(proxies: Vec<ProxyEntry>) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.gems.enabled = true;
             cfg.gems.proxies = proxies;
-            cfg.gems.upstream_selection = selection;
             cfg.gems.metadata_ttl = 300;
             cfg.gems.revalidate = false;
             cfg.server.trust_upstream_dates = false;
@@ -3621,6 +3640,30 @@ mod multi_upstream_selection_tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(body))
             .mount(up)
             .await;
+    }
+
+    fn named(url: String, name: &str, ignore_version: bool, explicit: bool) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url,
+            name: Some(name.to_string()),
+            ignore_version,
+            explicit,
+            ..Default::default()
+        })
+    }
+
+    fn context_with_rules(
+        proxies: Vec<ProxyEntry>,
+        rules: Vec<crate::config::PackageSourceRule>,
+    ) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.gems.enabled = true;
+            cfg.gems.proxies = proxies;
+            cfg.gems.package_sources = rules;
+            cfg.gems.metadata_ttl = 300;
+            cfg.gems.revalidate = false;
+            cfg.server.trust_upstream_dates = false;
+        })
     }
 
     async fn mount_gem(up: &MockServer, version: &str, body: &str) {
@@ -3654,13 +3697,10 @@ mod multi_upstream_selection_tests {
         mount_compact(&low, compact(&["1.0.0"])).await;
         mount_compact(&high, compact(&["2.0.0"])).await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![
-                ProxyEntry::Simple(urls.0.clone()),
-                ProxyEntry::Simple(urls.1.clone()),
-            ],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![
+            ProxyEntry::Simple(urls.0.clone()),
+            ProxyEntry::Simple(urls.1.clone()),
+        ]);
         let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
@@ -3696,10 +3736,7 @@ mod multi_upstream_selection_tests {
         mount_gem(&first, "1.0.0", "first").await;
         mount_gem(&second, "1.0.0", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first");
@@ -3711,10 +3748,7 @@ mod multi_upstream_selection_tests {
         mount_gem(&u0, "1.0.0", "first-unknown").await;
         mount_gem(&u1, "1.0.0", "second-unknown").await;
         let urls = (u0.uri(), u1.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first-unknown");
@@ -3728,10 +3762,7 @@ mod multi_upstream_selection_tests {
         mount_compact(&next, compact(&["1.0.0"])).await;
         mount_gem(&next, "1.0.0", "from-next").await;
         let urls = (winner.uri(), next.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"from-next");
@@ -3743,10 +3774,7 @@ mod multi_upstream_selection_tests {
         mount_gem_status(&failing, "2.0.0", 503).await;
         mount_gem(&healthy, "2.0.0", "healthy").await;
         let urls = (failing.uri(), healthy.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"healthy");
@@ -3761,7 +3789,6 @@ mod multi_upstream_selection_tests {
         let ctx = create_test_context_with_config(move |cfg| {
             cfg.gems.enabled = true;
             cfg.gems.proxies = vec![ProxyEntry::Simple(tripped_url), ProxyEntry::Simple(urls.1)];
-            cfg.gems.upstream_selection = UpstreamSelection::HighestVersion;
             cfg.gems.metadata_ttl = 300;
             cfg.gems.revalidate = false;
             cfg.circuit_breaker.enabled = true;
@@ -3785,10 +3812,7 @@ mod multi_upstream_selection_tests {
         mount_compact(&low, compact(&["1.0.0"])).await;
         mount_compact(&high, compact(&["2.0.0"])).await;
         mount_gem(&high, "2.0.0", "high").await;
-        let ctx = context(
-            vec![full(low.uri(), auth_a), full(high.uri(), auth_b)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![full(low.uri(), auth_a), full(high.uri(), auth_b)]);
         let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-2.0.0.gem", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let expected_a = crate::config::basic_auth_header(auth_a);
@@ -3823,10 +3847,7 @@ mod multi_upstream_selection_tests {
         mount_gem(&high, "1.0.0", "one").await;
         mount_gem(&high, "2.0.0", "two").await;
         let urls = (low.uri(), high.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::HighestVersion,
-        );
+        let ctx = context(vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)]);
         let first = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
         assert_eq!(first.status(), StatusCode::OK);
         let before = (info_requests(&low).await, info_requests(&high).await);
@@ -3864,7 +3885,6 @@ mod multi_upstream_selection_tests {
         let ctx = create_test_context_with_config(move |cfg| {
             cfg.gems.enabled = true;
             cfg.gems.proxies = vec![full(urls.0.clone(), auth_a), full(urls.1.clone(), auth_b)];
-            cfg.gems.upstream_selection = UpstreamSelection::HighestVersion;
             cfg.gems.metadata_ttl = 300;
             cfg.gems.revalidate = false;
             cfg.server.trust_upstream_dates = true;
@@ -3878,42 +3898,199 @@ mod multi_upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_sends_no_extra_upstream_requests() {
+    async fn ignore_version_sources_keep_written_order() {
         let (first, second) = (MockServer::start().await, MockServer::start().await);
         mount_compact(&first, compact(&["1.0.0"])).await;
         mount_compact(&second, compact(&["2.0.0"])).await;
         mount_gem(&first, "1.0.0", "first").await;
         mount_gem(&second, "1.0.0", "second").await;
         let urls = (first.uri(), second.uri());
-        let ctx = context(
-            vec![ProxyEntry::Simple(urls.0), ProxyEntry::Simple(urls.1)],
-            UpstreamSelection::Order,
-        );
+        let ctx = context(vec![
+            named(urls.0.clone(), "first", true, false),
+            named(urls.1.clone(), "second", true, false),
+        ]);
         let resp = send(&ctx.app, Method::GET, "/gems/gems/rack-1.0.0.gem", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_bytes(resp).await.as_ref(), b"first");
-        let first_paths: Vec<String> = first
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|r| r.url.path().to_string())
-            .collect();
-        assert_eq!(first_paths, vec!["/gems/rack-1.0.0.gem"]);
-        assert!(second
-            .received_requests()
-            .await
-            .unwrap_or_default()
-            .is_empty());
+        // Both anchors are probed for availability, but the written order decides the answer.
+        assert_eq!(info_requests(&first).await, 1);
+        assert_eq!(info_requests(&second).await, 1);
         let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
         assert!(body.contains("1.0.0"), "{body}");
         assert!(!body.contains("2.0.0"), "{body}");
-        assert!(second
+    }
+
+    #[tokio::test]
+    async fn package_sources_limits_probing_and_serving_to_named_sources() {
+        let (alpha, beta) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&alpha, compact(&["1.0.0"])).await;
+        mount_compact(&beta, compact(&["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha.uri(), "alpha", false, false),
+            named(beta.uri(), "beta", false, false),
+        ];
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "*".to_string(),
+            sources: vec!["beta".to_string()],
+        }];
+        let ctx = context_with_rules(proxies, rules);
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(alpha
             .received_requests()
             .await
             .unwrap_or_default()
             .is_empty());
+        assert!(!beta
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+
+        let (alpha2, beta2) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&alpha2, compact(&["1.0.0"])).await;
+        mount_compact(&beta2, compact(&["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha2.uri(), "alpha", false, false),
+            named(beta2.uri(), "beta", false, false),
+        ];
+        let local_only = vec![crate::config::PackageSourceRule {
+            pattern: "*".to_string(),
+            sources: vec!["local".to_string()],
+        }];
+        let ctx = context_with_rules(proxies, local_only);
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(alpha2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        assert!(beta2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_is_only_asked_when_a_rule_names_it() {
+        let (alpha, private) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&alpha, compact(&["1.0.0"])).await;
+        mount_compact(&private, compact(&["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha.uri(), "alpha", false, false),
+            named(private.uri(), "private", false, true),
+        ];
+        let ctx = context_with_rules(proxies.clone(), Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(alpha.received_requests().await.unwrap_or_default().len() > 0);
+        assert!(private
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+
+        let (alpha2, private2) = (MockServer::start().await, MockServer::start().await);
+        mount_compact(&alpha2, compact(&["1.0.0"])).await;
+        mount_compact(&private2, compact(&["2.0.0"])).await;
+        let proxies = vec![
+            named(alpha2.uri(), "alpha", false, false),
+            named(private2.uri(), "private", false, true),
+        ];
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "*".to_string(),
+            sources: vec!["private".to_string()],
+        }];
+        let ctx = context_with_rules(proxies, rules);
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(alpha2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+        assert!(!private2
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_splits_version_comparison_segments() {
+        // Segment before the anchor: alpha (v9). Anchor: beta (v1). Segment after: gamma (v2),
+        // delta (v5).
+        let alpha = MockServer::start().await;
+        mount_compact(&alpha, compact(&["9.0.0"])).await;
+        let beta = MockServer::start().await;
+        mount_compact(&beta, compact(&["1.0.0"])).await;
+        let gamma = MockServer::start().await;
+        mount_compact(&gamma, compact(&["2.0.0"])).await;
+        let delta = MockServer::start().await;
+        mount_compact(&delta, compact(&["5.0.0"])).await;
+        let proxies = vec![
+            named(alpha.uri(), "alpha", false, false),
+            named(beta.uri(), "beta", true, false),
+            named(gamma.uri(), "gamma", false, false),
+            named(delta.uri(), "delta", false, false),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("9.0.0"), "{body}");
+
+        // With alpha missing, the anchor beta stays ahead of gamma/delta despite lower version.
+        let alpha_missing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/info/rack"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&alpha_missing)
+            .await;
+        let beta2 = MockServer::start().await;
+        mount_compact(&beta2, compact(&["1.0.0"])).await;
+        let proxies = vec![
+            named(alpha_missing.uri(), "alpha", false, false),
+            named(beta2.uri(), "beta", true, false),
+            named(gamma.uri(), "gamma", false, false),
+            named(delta.uri(), "delta", false, false),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("5.0.0"), "{body}");
+
+        // With the anchor missing too, delta (v5) ranks ahead of gamma (v2).
+        let beta_missing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/info/rack"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&beta_missing)
+            .await;
+        let gamma2 = MockServer::start().await;
+        mount_compact(&gamma2, compact(&["2.0.0"])).await;
+        let delta2 = MockServer::start().await;
+        mount_compact(&delta2, compact(&["5.0.0"])).await;
+        let proxies = vec![
+            named(alpha_missing.uri(), "alpha", false, false),
+            named(beta_missing.uri(), "beta", true, false),
+            named(gamma2.uri(), "gamma", false, false),
+            named(delta2.uri(), "delta", false, false),
+        ];
+        let ctx = context_with_rules(proxies, Vec::new());
+        let resp = send(&ctx.app, Method::GET, "/gems/info/rack", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+        assert!(body.contains("5.0.0"), "{body}");
     }
 }

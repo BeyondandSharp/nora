@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-use super::{apply_upstream_selection_env, RepoProxyEntry, RepoProxyRef, UpstreamSelection};
+use super::{RepoProxyEntry, RepoProxyRef};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
@@ -22,8 +22,6 @@ pub struct RpmConfig {
     /// is served verbatim under `metadata_ttl`, packages are cached forever.
     #[serde(default)]
     pub proxies: BTreeMap<String, RepoProxyEntry>,
-    #[serde(default)]
-    pub(crate) upstream_selection: UpstreamSelection,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// Staleness window (seconds) for upstream metadata (everything that is
@@ -53,7 +51,6 @@ impl Default for RpmConfig {
             max_file_size: default_rpm_max_file_size(),
             changelog_limit: default_rpm_changelog_limit(),
             proxies: BTreeMap::new(),
-            upstream_selection: UpstreamSelection::Order,
             proxy_timeout: 30,
             metadata_ttl: 300,
             upstream_429_retryable: true,
@@ -114,7 +111,6 @@ impl RpmConfig {
         if let Ok(val) = env::var("NORA_RPM_PROXIES") {
             self.proxies = super::parse_repo_proxies_env(&val);
         }
-        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_RPM_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_RPM_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_RPM_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

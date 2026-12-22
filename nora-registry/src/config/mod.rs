@@ -41,7 +41,6 @@ pub use self::server::{ServerConfig, TlsConfig};
 pub use self::storage::{StorageConfig, StorageMode};
 
 // Registry configs (re-exported from registry/ submodule tree)
-pub(crate) use self::registry::UpstreamSelection;
 pub use self::registry::*;
 
 // Secrets config lives in crate::secrets — just re-export
@@ -785,30 +784,6 @@ impl Config {
                 self.composer.enabled && !self.composer.upstreams().is_empty()
             }
             RegistryType::HuggingFace => self.hf.enabled && !self.hf.upstreams().is_empty(),
-        }
-    }
-
-    /// The upstream-selection mode configured for `reg`.
-    pub(crate) fn upstream_selection_of(&self, reg: RegistryType) -> UpstreamSelection {
-        match reg {
-            RegistryType::Docker => self.docker.upstream_selection,
-            RegistryType::Maven => self.maven.upstream_selection,
-            RegistryType::Npm => self.npm.upstream_selection,
-            RegistryType::Cargo => self.cargo.upstream_selection,
-            RegistryType::PyPI => self.pypi.upstream_selection,
-            RegistryType::Go => self.go.upstream_selection,
-            RegistryType::Raw => UpstreamSelection::Order,
-            RegistryType::Gems => self.gems.upstream_selection,
-            RegistryType::Terraform => self.terraform.upstream_selection,
-            RegistryType::Ansible => self.ansible.upstream_selection,
-            RegistryType::Nuget => self.nuget.upstream_selection,
-            RegistryType::PubDart => self.pub_dart.upstream_selection,
-            RegistryType::Conan => self.conan.upstream_selection,
-            RegistryType::Rpm => self.rpm.upstream_selection,
-            RegistryType::Deb => self.deb.upstream_selection,
-            RegistryType::Cpan => self.cpan.upstream_selection,
-            RegistryType::Composer => self.composer.upstream_selection,
-            RegistryType::HuggingFace => self.hf.upstream_selection,
         }
     }
 
@@ -1795,7 +1770,8 @@ impl Config {
             warnings.extend(w);
             errors.extend(e);
         }
-        errors.extend(registry::upstream_selection_env_problems());
+        // 9c''. Source names, source_order and package_sources of every format.
+        errors.extend(crate::sources::validate_config_sources(self));
 
         // 9d. NuGet push (#1210): it takes packages only from a caller who writes, so it needs
         // authentication, and its limits must let a push through.
@@ -2065,13 +2041,6 @@ impl Config {
         self.curation.apply_env_overrides()?;
         self.circuit_breaker.apply_env_overrides();
         self.audit.apply_env_overrides()?;
-
-        if let Some(problem) = registry::upstream_selection_env_problems()
-            .into_iter()
-            .next()
-        {
-            return Err(problem);
-        }
 
         Ok(())
     }
@@ -2478,44 +2447,22 @@ proxies = [
     }
 
     #[test]
-    fn generic_proxy_env_and_selection_override_apply() {
+    fn generic_proxy_env_override_applies() {
         let _lock = env_lock();
         std::env::set_var(
             "NORA_CARGO_PROXIES",
             "https://a.example,https://b.example|user:pass",
         );
-        std::env::set_var("NORA_CARGO_UPSTREAM_SELECTION", "highest_version");
         let mut config = Config::default();
         config.apply_env_overrides().unwrap();
         std::env::remove_var("NORA_CARGO_PROXIES");
-        std::env::remove_var("NORA_CARGO_UPSTREAM_SELECTION");
         let upstreams = config.cargo.upstreams();
         assert_eq!(upstreams.len(), 2);
         assert_eq!(upstreams[0].url(), "https://a.example");
         assert_eq!(upstreams[0].auth(), None);
         assert_eq!(upstreams[1].url(), "https://b.example");
         assert_eq!(upstreams[1].auth(), Some("user:pass"));
-        assert_eq!(
-            config.cargo.upstream_selection,
-            crate::upstream_select::UpstreamSelection::HighestVersion
-        );
         assert!(config.validate_with_config_path(None).1.is_empty());
-    }
-
-    #[test]
-    fn invalid_selection_env_is_fatal_and_invalid_selection_toml_is_refused() {
-        let _lock = env_lock();
-        std::env::set_var("NORA_GO_UPSTREAM_SELECTION", "newest");
-        let mut config = Config::default();
-        let applied = config.apply_env_overrides();
-        let (_, errors_env) = Config::default().validate_with_config_path(None);
-        std::env::remove_var("NORA_GO_UPSTREAM_SELECTION");
-        assert!(applied.is_err(), "an invalid selection env value is fatal");
-        assert!(
-            errors_env.iter().any(|e| e.contains("upstream_selection")),
-            "{errors_env:?}"
-        );
-        assert!(parse_config("[cargo]\nupstream_selection = \"newest\"\n").is_err());
     }
 
     #[test]
@@ -2843,6 +2790,7 @@ proxies = [
         let entry = MavenProxyEntry::Full(MavenProxy {
             url: "https://private.repo.com".to_string(),
             auth: Some(ProtectedString::from("user:secret")),
+            ..Default::default()
         });
         assert_eq!(entry.url(), "https://private.repo.com");
         assert_eq!(entry.auth(), Some("user:secret"));
@@ -2853,6 +2801,7 @@ proxies = [
         let entry = MavenProxyEntry::Full(MavenProxy {
             url: "https://repo.com".to_string(),
             auth: None,
+            ..Default::default()
         });
         assert_eq!(entry.url(), "https://repo.com");
         assert!(entry.auth().is_none());
@@ -4440,6 +4389,7 @@ proxies = [
                 namespace: None,
                 prefix: prefix.map(str::to_string),
                 namespaces: masks.iter().map(|m| m.to_string()).collect(),
+                ..Default::default()
             })
             .collect();
         let (warnings, errors) = config.validate();
@@ -4520,6 +4470,7 @@ proxies = [
             namespace: Some("_".to_string()),
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
         let (_, errors) = config.validate();
         assert!(
@@ -4546,6 +4497,7 @@ proxies = [
             prefix: None,
             namespaces: Vec::new(),
             metadata_ttl: None,
+            ..Default::default()
         }];
         let (_, errors) = config.validate();
         assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
@@ -6563,7 +6515,8 @@ proxies = [
             enabled: _,
             proxy: _,
             proxies: _,
-            upstream_selection: _,
+            package_sources: _,
+            source_order: _,
             proxy_timeout: _,
             // Host names a file redirect may go to, not a credential.
             cdn_hosts: _,
@@ -7261,5 +7214,164 @@ proxies = [
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod source_model_validation_tests {
+    use super::Config;
+
+    fn parse(toml_src: &str) -> Config {
+        toml::from_str(toml_src).expect("valid config TOML")
+    }
+
+    fn errors(toml_src: &str) -> Vec<String> {
+        let _lock = crate::test_env::env_lock();
+        parse(toml_src).validate_with_config_path(None).1
+    }
+
+    const ALPHA: &str = "[[cargo.proxies]]\nurl = \"https://a.example\"\nname = \"alpha\"\n";
+
+    #[test]
+    fn valid_source_model_config_passes_validation() {
+        let _lock = crate::test_env::env_lock();
+        let config = parse(&format!(
+            "[cargo]\nsource_order = [\"beta\", \"local\", \"alpha\"]\npackage_sources = [{{ pattern = \"foo/*\", sources = [\"beta\", \"local\"] }}, {{ pattern = \"bar/*\", sources = [\"alpha\"] }}]\n{ALPHA}[[cargo.proxies]]\nurl = \"https://b.example\"\nname = \"beta\"\nexplicit = true\nignore_version = false\n"
+        ));
+        let (warnings, errors) = config.validate_with_config_path(None);
+        assert!(
+            errors.is_empty(),
+            "errors: {errors:?} warnings: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_explicit_source_name_is_refused() {
+        let errors = errors(
+            "[[cargo.proxies]]\nurl = \"https://a.example\"\nname = \"dup\"\n[[cargo.proxies]]\nurl = \"https://b.example\"\nname = \"dup\"\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.proxies[1]")
+                    && e.contains("duplicate source name \"dup\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn reserved_local_upstream_name_is_refused() {
+        let errors = errors("[[cargo.proxies]]\nurl = \"https://a.example\"\nname = \"local\"\n");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.proxies[0]") && e.contains("reserved")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_source_order_name_is_refused() {
+        let errors = errors(&format!(
+            "[cargo]\nsource_order = [\"local\", \"alpha\", \"ghost\"]\n{ALPHA}"
+        ));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.source_order")
+                    && e.contains("unknown source name \"ghost\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn source_order_missing_local_is_refused() {
+        let errors = errors(&format!("[cargo]\nsource_order = [\"alpha\"]\n{ALPHA}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.source_order") && e.contains("missing source \"local\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn source_order_missing_upstream_is_refused() {
+        let errors = errors(&format!("[cargo]\nsource_order = [\"local\"]\n{ALPHA}"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("cargo.source_order") && e.contains("missing source \"alpha\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_source_order_entry_is_refused() {
+        let errors = errors(&format!(
+            "[cargo]\nsource_order = [\"local\", \"alpha\", \"alpha\"]\n{ALPHA}"
+        ));
+        assert!(
+            errors.iter().any(|e| e.contains("cargo.source_order")
+                && e.contains("duplicate source name \"alpha\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn package_sources_unknown_source_name_is_refused() {
+        let errors = errors(&format!(
+            "[cargo]\npackage_sources = [{{ pattern = \"*\", sources = [\"local\", \"ghost\"] }}]\n{ALPHA}"
+        ));
+        assert!(
+            errors.iter().any(|e| e.contains("cargo.package_sources[0]")
+                && e.contains("unknown source name \"ghost\"")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn package_sources_empty_pattern_is_refused() {
+        let errors = errors(&format!(
+            "[cargo]\npackage_sources = [{{ pattern = \"\", sources = [\"local\"] }}]\n{ALPHA}"
+        ));
+        assert!(
+            errors.iter().any(|e| e.contains("cargo.package_sources[0]")
+                && e.contains("pattern must not be empty")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn package_sources_empty_sources_is_refused() {
+        let errors = errors(&format!(
+            "[cargo]\npackage_sources = [{{ pattern = \"*\", sources = [] }}]\n{ALPHA}"
+        ));
+        assert!(
+            errors.iter().any(|e| e.contains("cargo.package_sources[0]")
+                && e.contains("sources must not be empty")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn new_fields_deserialize_for_every_entry_shape() {
+        let config = parse(
+            "[cargo]\n[[cargo.proxies]]\nurl = \"https://c.example\"\nname = \" c \"\nignore_version = true\nexplicit = true\n\n[maven]\n[[maven.proxies]]\nurl = \"https://maven.example\"\nname = \"central\"\nignore_version = true\n\n[npm]\n[[npm.proxies]]\nurl = \"https://npm.example\"\nname = \"npmjs\"\nexplicit = true\n\n[docker]\n[[docker.upstreams]]\nurl = \"https://docker.example\"\nname = \"hub\"\nignore_version = true\n\n[rpm]\n[rpm.proxies]\nfedora = { url = \"https://rpm.example\", name = \"fedora\", ignore_version = true, explicit = true }\n",
+        );
+        let cargo = config.cargo.proxies[0].clone();
+        assert_eq!(cargo.name(), Some(" c "));
+        assert!(cargo.ignore_version());
+        assert!(cargo.explicit());
+        assert_eq!(config.maven.proxies[0].name(), Some("central"));
+        assert!(config.maven.proxies[0].ignore_version());
+        assert_eq!(config.npm.proxies[0].name(), Some("npmjs"));
+        assert!(config.npm.proxies[0].explicit());
+        assert_eq!(config.docker.upstreams[0].name.as_deref(), Some("hub"));
+        assert!(config.docker.upstreams[0].ignore_version);
+        let rpm_entries = config.rpm.proxies["fedora"].entries();
+        assert_eq!(rpm_entries[0].name, Some("fedora"));
+        assert!(rpm_entries[0].ignore_version);
+        assert!(rpm_entries[0].explicit);
     }
 }

@@ -15,11 +15,12 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
-use crate::registry::{circuit_open_response, proxy_fetch, proxy_fetch_on_429, On429, ProxyError};
+use crate::config::{ProxyEntry, UpstreamAuth};
+use crate::registry::{circuit_open_response, proxy_fetch_on_429, On429, ProxyError};
 use crate::registry_type::RegistryType;
+use crate::sources::{candidates_for_config, sources_for_config};
 use crate::upstream_client::UpstreamError;
-use crate::upstream_select::{rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{rank_candidates, ProbeOutcome, RankCandidate};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -87,25 +88,30 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
 
     // No upstream when the operator switched it off: what is stored is all there is.
     let ups = configured_upstreams(state);
-    if ups.is_empty() {
+    if !ups.iter().any(|up| !up.url().trim().is_empty()) {
         return match cached_data {
             Some(data) => with_index_response(data.to_vec()),
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
 
-    let highest = selects_highest(state);
-    let order = match attempt_order(state, &ups, &storage_key, filename).await {
+    let order = match attempt_order(state, &ups, &storage_key, filename, None).await {
         Ok(order) => order,
         Err(response) => return response,
     };
+    if order.is_empty() {
+        return match cached_data {
+            Some(data) => with_index_response(data.to_vec()),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
     let mut attempts = CpanAttempts::default();
     for index in order {
         let Some(up) = ups.get(index) else {
             continue;
         };
         let url = format!("{}/{}", up.url().trim_end_matches('/'), filename);
-        match fetch_bytes(state, up, &url, highest).await {
+        match fetch_bytes(state, up, &url).await {
             Ok(bytes) => {
                 state.metrics.record_download("cpan");
                 state.metrics.record_cache_miss("cpan");
@@ -122,7 +128,7 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
                     state,
                     storage_key,
                     Bytes::from(bytes.clone()),
-                    highest.then_some(up.url()),
+                    Some(up.url()),
                 )
                 .await;
                 return with_index_response(bytes);
@@ -310,22 +316,25 @@ async fn distribution_proxy(
 
     // Fetch from upstream — none when the operator switched it off.
     let ups = configured_upstreams(&state);
-    if ups.is_empty() {
+    if !ups.iter().any(|up| !up.url().trim().is_empty()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = selects_highest(&state);
     let object_path = format!("authors/id/{}", dist_path);
-    let order = match attempt_order(&state, &ups, &storage_key, &object_path).await {
+    let order = match attempt_order(&state, &ups, &storage_key, &object_path, Some(dist_name)).await
+    {
         Ok(order) => order,
         Err(response) => return response,
     };
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut attempts = CpanAttempts::default();
     for index in order {
         let Some(up) = ups.get(index) else {
             continue;
         };
         let url = format!("{}/{}", up.url().trim_end_matches('/'), object_path);
-        match fetch_bytes(&state, up, &url, highest).await {
+        match fetch_bytes(&state, up, &url).await {
             Ok(bytes) => {
                 // The allowlist's pinned integrity holds on the first download too, before anything is cached:
                 // the cache-hit branch checks the same rule.
@@ -353,7 +362,7 @@ async fn distribution_proxy(
                     &state,
                     storage_key,
                     Bytes::from(bytes.clone()),
-                    highest.then_some(up.url()),
+                    Some(up.url()),
                 )
                 .await;
                 if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
@@ -455,21 +464,10 @@ async fn distribution_proxy(
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
-/// The effective upstream list in written order: `proxies` when set, else the legacy single
-/// `proxy`. A blank entry — an empty `NORA_CPAN_PROXY`, or a blank URL in the list — switches
-/// proxying off for that entry: nothing is asked of it.
+/// The configured upstream list in written order (indices match the format's effective list).
+/// A blank entry switches proxying off for that entry: nothing is asked of it.
 fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
-    state
-        .config
-        .cpan
-        .upstreams()
-        .into_iter()
-        .filter(|entry| !entry.url().trim().is_empty())
-        .collect()
-}
-
-fn selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::Cpan) == UpstreamSelection::HighestVersion
+    state.config.cpan.upstreams()
 }
 
 /// Rank cache TTLs from `metadata_ttl`: no cache when it is not positive, otherwise the
@@ -481,16 +479,6 @@ fn rank_ttls(state: &AppState) -> (Duration, Duration) {
     }
     let ttl = Duration::from_secs(secs as u64);
     (ttl, ttl.min(Duration::from_secs(30)))
-}
-
-/// The breaker scope of an upstream call: the format breaker in `order` mode (unchanged from the
-/// single-upstream behavior), the upstream's own breaker in `highest_version` mode.
-fn cpan_scope<'a>(highest: bool, upstream_url: &'a str) -> BreakerScope<'a> {
-    if highest {
-        BreakerScope::upstream(RegistryType::Cpan, upstream_url)
-    } else {
-        BreakerScope::from(RegistryType::Cpan)
-    }
 }
 
 /// The upstream URL without userinfo and trailing slash, as `recorded_origin_url` writes it.
@@ -565,25 +553,74 @@ async fn probe_existence(
     }
 }
 
-/// Rank the configured upstreams for `coordinate` (the object's path). In `order` mode this is
-/// never called, so no upstream is asked.
+/// Rank the candidate upstreams for `package` by the existence probe of `coordinate` (the
+/// object's path). Returns indices into `ups`; empty means no upstream candidate remains.
 async fn rank_cpan_upstreams(
     state: &AppState,
     coordinate: &str,
+    package: Option<&str>,
     ups: &[ProxyEntry],
 ) -> Result<Vec<usize>, UpstreamError> {
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let sources = match package {
+        Some(package) => candidates_for_config(&state.config, RegistryType::Cpan, package),
+        None => sources_for_config(&state.config, RegistryType::Cpan)
+            .into_iter()
+            .filter(|source| !source.explicit)
+            .collect(),
+    };
+    let candidate_indices: Vec<Option<usize>> = sources
+        .iter()
+        .map(|source| {
+            source
+                .upstream_index
+                .filter(|&index| ups.get(index).is_some_and(|up| !up.url().trim().is_empty()))
+        })
+        .collect();
+    let present: Vec<usize> = candidate_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    if present.len() == 1 {
+        // One candidate: skip the existence probe; the fetch itself reports its outcome.
+        return Ok(present
+            .iter()
+            .filter_map(|&i| candidate_indices[i])
+            .collect());
+    }
+    let cand_urls: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.map(|i| ups[i].url().to_string()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
     let (ttl, negative_ttl) = rank_ttls(state);
-    rank_upstreams(
+    let ranked = rank_candidates(
         state,
         RegistryType::Cpan,
         coordinate,
-        &urls,
+        &cands,
+        false,
         ttl,
         negative_ttl,
         |index, _url| {
             let state = state.clone();
-            let upstream = ups.get(index).cloned();
+            let upstream = candidate_indices
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|raw| ups.get(raw))
+                .cloned();
             let object_path = coordinate.to_string();
             async move {
                 let Some(upstream) = upstream else {
@@ -593,11 +630,17 @@ async fn rank_cpan_upstreams(
             }
         },
     )
-    .await
+    .await?;
+    let indices = if ranked.is_empty() { present } else { ranked };
+    Ok(indices
+        .into_iter()
+        .filter_map(|candidate| candidate_indices.get(candidate).copied().flatten())
+        .collect())
 }
 
-/// In `highest_version` mode, ask the recorded upstream first while it answers, falling back to
-/// the ranking when the sidecar is missing, names an upstream no longer configured, or fails.
+/// Ask the recorded upstream first while it is still a candidate, falling back to the ranking
+/// when the sidecar is missing, names an upstream no longer configured, or names a source the
+/// package rules excluded.
 async fn prefer_recorded_origin(
     state: &AppState,
     key: &str,
@@ -613,6 +656,9 @@ async fn prefer_recorded_origin(
     else {
         return order;
     };
+    if !order.contains(&chosen) {
+        return order;
+    }
     let mut reordered = Vec::with_capacity(order.len() + 1);
     reordered.push(chosen);
     for index in order {
@@ -623,63 +669,46 @@ async fn prefer_recorded_origin(
     reordered
 }
 
-/// Candidates to walk for one object: only the first upstream in `order` mode; in
-/// `highest_version` mode the ranking (or every configured upstream when none ranked, so the
-/// failure semantics are those of the upstreams actually asked), with the recorded origin first.
+/// Candidates to walk for one distribution: the anchored ranking of the candidate sources (or
+/// the candidate sources in written order when none ranked, so failures match the upstreams
+/// actually asked), with the recorded origin first while it stays a candidate.
 async fn attempt_order(
     state: &AppState,
     ups: &[ProxyEntry],
     storage_key: &str,
     object_path: &str,
+    package: Option<&str>,
 ) -> Result<Vec<usize>, Response> {
-    if !selects_highest(state) {
-        return Ok(vec![0]);
-    }
-    let ranked = match rank_cpan_upstreams(state, object_path, ups).await {
+    let order = match rank_cpan_upstreams(state, object_path, package, ups).await {
         Ok(ranked) => ranked,
         Err(_) => return Err(crate::upstream_client::refused_response()),
     };
-    let order = if ranked.is_empty() {
-        (0..ups.len()).collect()
-    } else {
-        ranked
-    };
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
     Ok(prefer_recorded_origin(state, storage_key, ups, order).await)
 }
 
-/// Fetch one object from one upstream: `order` mode keeps the unchanged plain fetch; in
-/// `highest_version` mode a 429 is a failed candidate the next ranked upstream may replace.
+/// Fetch one object from one upstream: a 429 is a failed candidate the next ranked upstream may
+/// replace, under the upstream's own breaker.
 async fn fetch_bytes(
     state: &AppState,
     upstream: &ProxyEntry,
     url: &str,
-    highest: bool,
 ) -> Result<Vec<u8>, ProxyError> {
     let timeout = Duration::from_secs(state.config.cpan.proxy_timeout);
     let auth = upstream.auth().map(UpstreamAuth::Basic);
-    let scope = cpan_scope(highest, upstream.url());
-    if highest {
-        proxy_fetch_on_429(
-            &state.http_client,
-            url,
-            timeout,
-            auth,
-            &state.circuit_breaker,
-            scope,
-            On429::RateLimited,
-        )
-        .await
-    } else {
-        proxy_fetch(
-            &state.http_client,
-            url,
-            timeout,
-            auth,
-            &state.circuit_breaker,
-            scope,
-        )
-        .await
-    }
+    let scope = BreakerScope::upstream(RegistryType::Cpan, upstream.url());
+    proxy_fetch_on_429(
+        &state.http_client,
+        url,
+        timeout,
+        auth,
+        &state.circuit_breaker,
+        scope,
+        On429::RateLimited,
+    )
+    .await
 }
 
 /// Store a mutable CPAN index. In `highest_version` mode the write is synchronous and records
@@ -1999,7 +2028,7 @@ mod url_fold {
 #[allow(clippy::unwrap_used)]
 mod multi_upstream {
     use super::*;
-    use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+    use crate::config::{Proxy, ProxyEntry};
     use crate::secrets::ProtectedString;
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::Method;
@@ -2019,26 +2048,45 @@ mod multi_upstream {
         ProxyEntry::Full(Proxy {
             url: up.uri(),
             auth: Some(ProtectedString::new(credentials.to_string())),
+            ..Default::default()
         })
     }
 
-    fn context(
-        proxies: Vec<ProxyEntry>,
-        selection: UpstreamSelection,
-        metadata_ttl: i64,
-        breaker: bool,
-    ) -> TestContext {
+    fn context(proxies: Vec<ProxyEntry>, metadata_ttl: i64, breaker: bool) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.cpan.enabled = true;
             cfg.cpan.proxies = proxies;
             cfg.cpan.proxy = None;
-            cfg.cpan.upstream_selection = selection;
             cfg.cpan.metadata_ttl = metadata_ttl;
             if breaker {
                 cfg.circuit_breaker.enabled = true;
                 cfg.circuit_breaker.failure_threshold = 1;
                 cfg.circuit_breaker.reset_timeout = 300;
             }
+        })
+    }
+
+    fn named(up: &MockServer, name: &str, ignore_version: bool, explicit: bool) -> ProxyEntry {
+        ProxyEntry::Full(Proxy {
+            url: up.uri(),
+            name: Some(name.to_string()),
+            ignore_version,
+            explicit,
+            ..Default::default()
+        })
+    }
+
+    fn context_with_rules(
+        proxies: Vec<ProxyEntry>,
+        rules: Vec<crate::config::PackageSourceRule>,
+        metadata_ttl: i64,
+    ) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.cpan.enabled = true;
+            cfg.cpan.proxies = proxies;
+            cfg.cpan.proxy = None;
+            cfg.cpan.package_sources = rules;
+            cfg.cpan.metadata_ttl = metadata_ttl;
         })
     }
 
@@ -2084,12 +2132,7 @@ mod multi_upstream {
         mount_head(&b, INDEX_PATH, 200).await;
         mount_get(&a, INDEX_PATH, 200, gzip.clone()).await;
         mount_get(&b, INDEX_PATH, 200, b"other-index".to_vec()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, false);
 
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2122,12 +2165,7 @@ mod multi_upstream {
         mount_head(&b, INDEX_PATH, 200).await;
         mount_get(&a, INDEX_PATH, 404, Vec::new()).await;
         mount_get(&b, INDEX_PATH, 200, b"index-b".to_vec()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, false);
 
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2154,12 +2192,7 @@ mod multi_upstream {
         mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
         mount_head(&b, SECOND_PATH, 200).await;
         mount_get(&b, SECOND_PATH, 200, b"from-b-1.1".to_vec()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            true,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, true);
 
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -2187,12 +2220,7 @@ mod multi_upstream {
         mount_head(&b, DIST_PATH, 404).await;
         mount_get(&a, DIST_PATH, 404, Vec::new()).await;
         mount_get(&b, DIST_PATH, 404, Vec::new()).await;
-        let missing = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let missing = context(vec![simple(&a), simple(&b)], 300, false);
         let resp = send(&missing.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
@@ -2202,12 +2230,7 @@ mod multi_upstream {
         mount_head(&d, DIST_PATH, 503).await;
         mount_get(&c, DIST_PATH, 503, Vec::new()).await;
         mount_get(&d, DIST_PATH, 503, Vec::new()).await;
-        let failed = context(
-            vec![simple(&c), simple(&d)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let failed = context(vec![simple(&c), simple(&d)], 300, false);
         let resp = send(&failed.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
@@ -2220,12 +2243,7 @@ mod multi_upstream {
         mount_head(&b, INDEX_PATH, 200).await;
         mount_get(&a, INDEX_PATH, 503, Vec::new()).await;
         mount_get(&b, INDEX_PATH, 503, Vec::new()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            0,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 0, false);
         ctx.state
             .storage
             .put("cpan/modules/02packages.details.txt.gz", b"STALE-INDEX")
@@ -2254,7 +2272,7 @@ mod multi_upstream {
             authenticated(&a, "alice:secret"),
             authenticated(&b, "bob:other"),
         ];
-        let ctx = context(proxies, UpstreamSelection::HighestVersion, 300, false);
+        let ctx = context(proxies, 300, false);
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"from-a");
@@ -2294,12 +2312,7 @@ mod multi_upstream {
         let body_b = format!("DISTRIBUTION-FROM-B {}", b.uri()).into_bytes();
         mount_get(&a, DIST_PATH, 200, body_a.clone()).await;
         mount_get(&b, DIST_PATH, 200, body_b).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, false);
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_bytes(resp).await;
@@ -2319,12 +2332,7 @@ mod multi_upstream {
         mount_head(&b, DIST_PATH, 200).await;
         mount_get(&a, DIST_PATH, 404, Vec::new()).await;
         mount_get(&b, DIST_PATH, 404, Vec::new()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, false);
         for _ in 0..2 {
             let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -2336,36 +2344,162 @@ mod multi_upstream {
     }
 
     #[tokio::test]
-    async fn order_mode_asks_only_the_first_upstream_and_never_probes() {
-        const MISSING_PATH: &str = "/authors/id/F/FO/FOO/Foo-9.9.tar.gz";
-        const MISSING_URI: &str = "/cpan/authors/id/F/FO/FOO/Foo-9.9.tar.gz";
+    async fn ignore_version_sources_keep_written_order() {
         let a = MockServer::start().await;
         let b = MockServer::start().await;
-        mount_get(&a, DIST_PATH, 200, b"order-a".to_vec()).await;
-        mount_get(&a, MISSING_PATH, 404, Vec::new()).await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 200, b"from-a".to_vec()).await;
         mount_get(&b, DIST_PATH, 200, b"fallback-b".to_vec()).await;
-        mount_get(&b, MISSING_PATH, 200, b"fallback-b-9".to_vec()).await;
         let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::Order,
+            vec![
+                named(&a, "alpha", true, false),
+                named(&b, "beta", true, false),
+            ],
             300,
             false,
         );
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(&body_bytes(resp).await[..], b"order-a");
-        assert_eq!(a.received_requests().await.unwrap_or_default().len(), 1);
-        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 0);
+        assert_eq!(&body_bytes(resp).await[..], b"from-a");
+        // Both anchors are probed for availability, but the written order decides the answer.
+        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&b, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&a, "GET", DIST_PATH).await, 1);
+        assert_eq!(count(&b, "GET", DIST_PATH).await, 0);
+    }
+
+    #[tokio::test]
+    async fn package_sources_limits_probing_and_serving_to_named_sources() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 200, b"from-a".to_vec()).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "Foo".to_string(),
+            sources: vec!["beta".to_string()],
+        }];
+        let ctx = context_with_rules(
+            vec![
+                named(&a, "alpha", false, false),
+                named(&b, "beta", false, false),
+            ],
+            rules,
+            300,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b");
+        assert!(a.received_requests().await.unwrap_or_default().is_empty());
+        assert!(!b.received_requests().await.unwrap_or_default().is_empty());
+
+        let a2 = MockServer::start().await;
+        let b2 = MockServer::start().await;
+        mount_get(&a2, INDEX_PATH, 200, b"from-a".to_vec()).await;
+        mount_get(&b2, INDEX_PATH, 200, b"from-b".to_vec()).await;
+        let local_only = vec![crate::config::PackageSourceRule {
+            pattern: "Foo".to_string(),
+            sources: vec!["local".to_string()],
+        }];
+        let ctx = context_with_rules(
+            vec![
+                named(&a2, "alpha", false, false),
+                named(&b2, "beta", false, false),
+            ],
+            local_only,
+            300,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+        assert!(b2.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_only_asked_when_named() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_head(&a, DIST_PATH, 200).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_get(&a, DIST_PATH, 200, b"from-a".to_vec()).await;
+        mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
+        let ctx = context_with_rules(
+            vec![
+                named(&a, "alpha", false, false),
+                named(&b, "private", false, true),
+            ],
+            Vec::new(),
+            300,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-a");
         assert!(b.received_requests().await.unwrap_or_default().is_empty());
 
-        let resp = send(&ctx.app, Method::GET, MISSING_URI, "").await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        assert_eq!(count(&a, "HEAD", MISSING_PATH).await, 0);
-        assert_eq!(count(&a, "GET", MISSING_PATH).await, 1);
-        assert!(
-            b.received_requests().await.unwrap_or_default().is_empty(),
-            "order mode asked a later upstream"
+        let a2 = MockServer::start().await;
+        let b2 = MockServer::start().await;
+        mount_head(&a2, DIST_PATH, 200).await;
+        mount_head(&b2, DIST_PATH, 200).await;
+        mount_get(&a2, DIST_PATH, 200, b"from-a".to_vec()).await;
+        mount_get(&b2, DIST_PATH, 200, b"from-b".to_vec()).await;
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "Foo".to_string(),
+            sources: vec!["private".to_string()],
+        }];
+        let ctx = context_with_rules(
+            vec![
+                named(&a2, "alpha", false, false),
+                named(&b2, "private", false, true),
+            ],
+            rules,
+            300,
         );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-b");
+        assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+        assert!(!b2.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_stays_fixed_and_missing_is_excluded() {
+        const SECOND_PATH: &str = "/authors/id/F/FO/FOO/Foo-2.0.tar.gz";
+        const SECOND_URI: &str = "/cpan/authors/id/F/FO/FOO/Foo-2.0.tar.gz";
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let c = MockServer::start().await;
+        // The anchor (beta) stays at its source-order slot between alpha and gamma; alpha is
+        // missing, so beta answers before gamma without any version comparison.
+        mount_head(&a, DIST_PATH, 404).await;
+        mount_head(&b, DIST_PATH, 200).await;
+        mount_head(&c, DIST_PATH, 200).await;
+        mount_get(&b, DIST_PATH, 200, b"from-anchor".to_vec()).await;
+        mount_get(&c, DIST_PATH, 200, b"from-gamma".to_vec()).await;
+        mount_head(&b, SECOND_PATH, 200).await;
+        mount_head(&c, SECOND_PATH, 200).await;
+        mount_get(&b, SECOND_PATH, 200, b"anchor-2".to_vec()).await;
+        mount_get(&c, SECOND_PATH, 200, b"gamma-2".to_vec()).await;
+        let ctx = context_with_rules(
+            vec![
+                named(&a, "alpha", false, false),
+                named(&b, "beta", true, false),
+                named(&c, "gamma", false, false),
+            ],
+            Vec::new(),
+            300,
+        );
+        let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"from-anchor");
+        assert_eq!(count(&a, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&b, "HEAD", DIST_PATH).await, 1);
+        assert_eq!(count(&c, "HEAD", DIST_PATH).await, 1);
+
+        let resp = send(&ctx.app, Method::GET, SECOND_URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"anchor-2");
     }
 
     #[tokio::test]
@@ -2383,7 +2517,6 @@ mod multi_upstream {
             cfg.cpan.enabled = true;
             cfg.cpan.proxies = proxies;
             cfg.cpan.proxy = None;
-            cfg.cpan.upstream_selection = UpstreamSelection::HighestVersion;
             cfg.curation.internal_namespaces =
                 vec!["internal-*".to_string(), "I/IN/INTERNAL/**".to_string()];
         });
@@ -2426,12 +2559,7 @@ mod multi_upstream {
         mount_head(&b, DIST_PATH, 200).await;
         mount_get(&a, DIST_PATH, 404, Vec::new()).await;
         mount_get(&b, DIST_PATH, 200, b"from-b".to_vec()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, false);
         let resp = send(&ctx.app, Method::GET, DIST_URI, "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"from-b");
@@ -2473,12 +2601,7 @@ mod multi_upstream {
                 .await;
         }
         const KEY: &str = "cpan/authors/id/F/FO/FOO/Foo-1.0.tar.gz";
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            300,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 300, false);
         ctx.state.storage.put(KEY, b"LOCAL-COPY").await.unwrap();
         crate::registry::record_origin(&ctx.state.storage, KEY, &a.uri())
             .await
@@ -2509,12 +2632,7 @@ mod multi_upstream {
         mount_head(&b, INDEX_PATH, 200).await;
         mount_get(&a, INDEX_PATH, 200, b"FROM-A".to_vec()).await;
         mount_get(&b, INDEX_PATH, 200, b"FROM-B".to_vec()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            0,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 0, false);
         ctx.state.storage.put(KEY, b"OLD").await.unwrap();
         crate::registry::record_origin(&ctx.state.storage, KEY, &b.uri())
             .await
@@ -2541,12 +2659,7 @@ mod multi_upstream {
         mount_head(&b, INDEX_PATH, 200).await;
         mount_get(&a, INDEX_PATH, 200, b"FROM-A".to_vec()).await;
         mount_get(&b, INDEX_PATH, 404, Vec::new()).await;
-        let ctx = context(
-            vec![simple(&a), simple(&b)],
-            UpstreamSelection::HighestVersion,
-            0,
-            false,
-        );
+        let ctx = context(vec![simple(&a), simple(&b)], 0, false);
         ctx.state.storage.put(KEY, b"OLD").await.unwrap();
         crate::registry::record_origin(&ctx.state.storage, KEY, &b.uri())
             .await

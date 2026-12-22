@@ -5,7 +5,7 @@ use crate::registry::{head_response, ServedMetadata};
 use crate::registry_type::RegistryType;
 use crate::storage::{Storage, StorageError};
 use crate::upstream_client::UpstreamError;
-use crate::upstream_select::{rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{rank_candidates, ProbeOutcome, RankCandidate};
 use crate::AppState;
 use axum::body::Bytes;
 use axum::http::{header, StatusCode};
@@ -150,6 +150,12 @@ pub(crate) fn immutable_response(content_type: &'static str, body: Bytes) -> Res
 pub(crate) struct RepoUpstream {
     pub(crate) url: String,
     pub(crate) auth: Option<String>,
+    /// Effective source name (configured name or derived from the URL host), used as the
+    /// ranked candidate identity.
+    pub(crate) name: String,
+    /// Anchor source (`ignore_version = true`): fixed at its written position and never
+    /// compared by version.
+    pub(crate) anchor: bool,
 }
 
 /// Every upstream of `entry`, in configured order.
@@ -160,6 +166,11 @@ pub(crate) fn repo_upstreams(entry: &RepoProxyEntry) -> Vec<RepoUpstream> {
         .map(|upstream| RepoUpstream {
             url: upstream.url().to_string(),
             auth: upstream.auth().map(str::to_string),
+            name: upstream
+                .name()
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::sources::default_source_name(upstream.url())),
+            anchor: upstream.ignore_version(),
         })
         .collect()
 }
@@ -191,8 +202,30 @@ where
     F: Fn(usize, String) -> Fut,
     Fut: Future<Output = Result<ProbeOutcome, UpstreamError>>,
 {
-    let urls: Vec<&str> = upstreams.iter().map(|u| u.url.as_str()).collect();
-    match rank_upstreams(state, rt, coordinate, &urls, ttl, negative_ttl, probe).await {
+    // One upstream has no version to rank against: keep it without probing.
+    if upstreams.len() <= 1 {
+        return Ok((0..upstreams.len()).collect());
+    }
+    let candidates: Vec<RankCandidate<'_>> = upstreams
+        .iter()
+        .map(|u| RankCandidate {
+            name: u.name.as_str(),
+            url: Some(u.url.as_str()),
+            anchor: u.anchor,
+        })
+        .collect();
+    match rank_candidates(
+        state,
+        rt,
+        coordinate,
+        &candidates,
+        false,
+        ttl,
+        negative_ttl,
+        probe,
+    )
+    .await
+    {
         Ok(ranked) if ranked.is_empty() => Ok((0..upstreams.len()).collect()),
         Ok(ranked) => Ok(ranked),
         Err(_) => Err(crate::upstream_client::refused_response()),

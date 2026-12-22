@@ -3624,6 +3624,7 @@ mod first_download_integrity {
                     namespace: None,
                     prefix: None,
                     namespaces: Vec::new(),
+                    ..Default::default()
                 }];
             },
         )
@@ -3720,6 +3721,7 @@ mod first_download_integrity {
                     namespace: None,
                     prefix: None,
                     namespaces: Vec::new(),
+                    ..Default::default()
                 }];
             },
         )
@@ -4848,6 +4850,7 @@ mod upstream_failure_matrix {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                ..Default::default()
             })
             .collect();
         cfg.docker.proxy_timeout = 1;
@@ -4898,7 +4901,7 @@ mod upstream_failure_matrix {
 
     const CARGO: Format = Format {
         configure: cargo,
-        key: Some(|_| "cargo".to_string()),
+        key: Some(|url| crate::circuit_breaker::upstream_key("cargo", url)),
         several: false,
         open_beside_an_answer: StatusCode::NOT_FOUND,
     };
@@ -4912,7 +4915,7 @@ mod upstream_failure_matrix {
 
     const TERRAFORM: Format = Format {
         configure: terraform,
-        key: Some(|_| "terraform".to_string()),
+        key: Some(|url| crate::circuit_breaker::upstream_key("terraform", url)),
         several: false,
         open_beside_an_answer: StatusCode::NOT_FOUND,
     };
@@ -5458,6 +5461,7 @@ mod repo_proxy_upstream_429 {
                     RepoProxyEntry::Full(RepoProxy {
                         url: a,
                         auth: Some("probe:Probe-secret-9".into()),
+                        ..Default::default()
                     }),
                 ),
                 ("b".to_string(), RepoProxyEntry::Simple(b)),

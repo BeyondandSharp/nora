@@ -27,10 +27,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value as TomlValue};
 
-use crate::config::{Config, EnableSpec, StorageMode};
+use crate::config::{Config, EnableSpec, PackageSourceRule, StorageMode};
 use crate::log_redact::KnownTexts;
 use crate::registry_type::RegistryType;
-use crate::upstream_select::UpstreamSelection;
+use crate::sources::LOCAL_SOURCE_NAME;
 use crate::AppState;
 
 /// The placeholder shown in place of an upstream credential. Never a real value.
@@ -101,8 +101,11 @@ pub(crate) struct SettingsView {
 #[derive(Serialize, Debug)]
 pub(crate) struct UpstreamEntry {
     pub index: usize,
+    pub name: String,
     pub url: String,
     pub auth: Option<String>,
+    pub ignore_version: bool,
+    pub explicit: bool,
     pub extra: Value,
 }
 
@@ -118,16 +121,45 @@ pub(crate) struct UpstreamGroup {
 pub(crate) struct UpstreamsView {
     pub format: String,
     pub supported: bool,
-    pub selection: String,
-    pub selection_env: Vec<String>,
-    pub selection_overridden: bool,
+    /// Every effective source in effective order (flat formats include the built-in local
+    /// source; rpm/deb show their repositories in groups instead).
+    pub sources: Vec<UpstreamSource>,
+    /// Selectable source names (flat formats include "local"), for package_sources rules.
+    pub source_names: Vec<String>,
+    /// The format's package_sources rules, in declaration order.
+    pub rules: Vec<PackageRuleView>,
     pub env: Vec<String>,
     pub overridden: bool,
     pub groups: Vec<UpstreamGroup>,
     pub add_fields: Vec<Field>,
     pub apply: Apply,
-    /// The saved upstreams or selection differ from the running configuration.
+    /// The saved sources, order or rules differ from the running configuration.
     pub pending_restart: bool,
+}
+
+/// One effective source of a flat format, as the upstream panel shows it.
+#[derive(Serialize, Debug)]
+pub(crate) struct UpstreamSource {
+    pub name: String,
+    pub local: bool,
+    /// The URL, credentials masked; always null for the built-in local source.
+    pub url: Option<String>,
+    /// Never a real credential: Some("••••") when one is configured.
+    pub auth: Option<String>,
+    pub ignore_version: bool,
+    pub explicit: bool,
+    /// Index in the format's effective upstream list; None for the local source.
+    pub upstream_index: Option<usize>,
+    /// Format-specific fields (npm scopes/auth_bearer_env, docker prefix/namespace/...).
+    pub extra: Value,
+}
+
+/// One package_sources rule as the panel shows it.
+#[derive(Serialize, Debug)]
+pub(crate) struct PackageRuleView {
+    pub index: usize,
+    pub pattern: String,
+    pub sources: Vec<String>,
 }
 
 /// What a write applied, and what still waits for a restart.
@@ -1818,6 +1850,9 @@ enum ListStyle {
 struct EntryData {
     url: String,
     auth: Option<String>,
+    name: Option<String>,
+    ignore_version: bool,
+    explicit: bool,
     scopes: Vec<String>,
     auth_bearer_env: Option<String>,
     prefix: Option<String>,
@@ -1897,29 +1932,6 @@ fn proxies_env_vars(format: RegistryType) -> &'static [&'static str] {
     }
 }
 
-fn selection_env_var(format: RegistryType) -> Option<&'static str> {
-    match format {
-        RegistryType::Docker => Some("NORA_DOCKER_UPSTREAM_SELECTION"),
-        RegistryType::Maven => Some("NORA_MAVEN_UPSTREAM_SELECTION"),
-        RegistryType::Npm => Some("NORA_NPM_UPSTREAM_SELECTION"),
-        RegistryType::Cargo => Some("NORA_CARGO_UPSTREAM_SELECTION"),
-        RegistryType::PyPI => Some("NORA_PYPI_UPSTREAM_SELECTION"),
-        RegistryType::Go => Some("NORA_GO_UPSTREAM_SELECTION"),
-        RegistryType::Raw => None,
-        RegistryType::Gems => Some("NORA_GEMS_UPSTREAM_SELECTION"),
-        RegistryType::Terraform => Some("NORA_TF_UPSTREAM_SELECTION"),
-        RegistryType::Ansible => Some("NORA_ANSIBLE_UPSTREAM_SELECTION"),
-        RegistryType::Nuget => Some("NORA_NUGET_UPSTREAM_SELECTION"),
-        RegistryType::PubDart => Some("NORA_PUB_UPSTREAM_SELECTION"),
-        RegistryType::Conan => Some("NORA_CONAN_UPSTREAM_SELECTION"),
-        RegistryType::Rpm => Some("NORA_RPM_UPSTREAM_SELECTION"),
-        RegistryType::Deb => Some("NORA_DEB_UPSTREAM_SELECTION"),
-        RegistryType::Cpan => Some("NORA_CPAN_UPSTREAM_SELECTION"),
-        RegistryType::Composer => Some("NORA_COMPOSER_UPSTREAM_SELECTION"),
-        RegistryType::HuggingFace => Some("NORA_HF_UPSTREAM_SELECTION"),
-    }
-}
-
 fn legacy_proxy_env(format: RegistryType) -> (Option<&'static str>, Option<&'static str>) {
     match format {
         RegistryType::Cargo => (Some("NORA_CARGO_PROXY"), Some("NORA_CARGO_PROXY_AUTH")),
@@ -1946,6 +1958,9 @@ fn proxy_entry_data(entry: &crate::config::ProxyEntry) -> EntryData {
     EntryData {
         url: entry.url().to_string(),
         auth: entry.auth().map(str::to_string),
+        name: entry.name().map(str::to_string),
+        ignore_version: entry.ignore_version(),
+        explicit: entry.explicit(),
         ..EntryData::default()
     }
 }
@@ -1984,6 +1999,9 @@ fn flat_entries(cfg: &Config, format: RegistryType) -> Vec<EntryData> {
             .map(|proxy| EntryData {
                 url: proxy.url().to_string(),
                 auth: proxy.auth().map(str::to_string),
+                name: proxy.name().map(str::to_string),
+                ignore_version: proxy.ignore_version(),
+                explicit: proxy.explicit(),
                 ..EntryData::default()
             })
             .collect(),
@@ -1994,6 +2012,9 @@ fn flat_entries(cfg: &Config, format: RegistryType) -> Vec<EntryData> {
             .map(|proxy| EntryData {
                 url: proxy.url().to_string(),
                 auth: proxy.auth().map(str::to_string),
+                name: proxy.name().map(str::to_string),
+                ignore_version: proxy.ignore_version(),
+                explicit: proxy.explicit(),
                 ..EntryData::default()
             })
             .collect(),
@@ -2004,6 +2025,9 @@ fn flat_entries(cfg: &Config, format: RegistryType) -> Vec<EntryData> {
             .map(|proxy| EntryData {
                 url: proxy.url().to_string(),
                 auth: proxy.auth().map(str::to_string),
+                name: proxy.name().map(str::to_string),
+                ignore_version: proxy.ignore_version(),
+                explicit: proxy.explicit(),
                 ..EntryData::default()
             })
             .collect(),
@@ -2029,6 +2053,9 @@ fn flat_entries(cfg: &Config, format: RegistryType) -> Vec<EntryData> {
                         crate::config::NpmProxyEntry::Full(proxy) => EntryData {
                             url: proxy.url.clone(),
                             auth: crate::secrets::expose_opt(&proxy.auth).map(str::to_string),
+                            name: proxy.name.clone(),
+                            ignore_version: proxy.ignore_version,
+                            explicit: proxy.explicit,
                             scopes: proxy.scopes.clone(),
                             auth_bearer_env: proxy.auth_bearer_env.clone(),
                             ..EntryData::default()
@@ -2044,6 +2071,9 @@ fn flat_entries(cfg: &Config, format: RegistryType) -> Vec<EntryData> {
             .map(|upstream| EntryData {
                 url: upstream.url.clone(),
                 auth: crate::secrets::expose_opt(&upstream.auth).map(str::to_string),
+                name: upstream.name.clone(),
+                ignore_version: upstream.ignore_version,
+                explicit: upstream.explicit,
                 prefix: upstream.prefix.clone(),
                 namespace: upstream.namespace.clone(),
                 namespaces: upstream.namespaces.clone(),
@@ -2069,6 +2099,9 @@ fn repo_entries(cfg: &Config, format: RegistryType) -> Vec<(String, Vec<EntryDat
                 .map(|upstream| EntryData {
                     url: upstream.url.to_string(),
                     auth: upstream.auth.map(str::to_string),
+                    name: upstream.name.map(str::to_string),
+                    ignore_version: upstream.ignore_version,
+                    explicit: upstream.explicit,
                     ..EntryData::default()
                 })
                 .collect();
@@ -2125,13 +2158,21 @@ fn upstream_extra(format: RegistryType, entry: &EntryData) -> Value {
     }
 }
 
-fn build_entry(format: RegistryType, index: usize, entry: &EntryData) -> UpstreamEntry {
+fn build_entry(
+    format: RegistryType,
+    index: usize,
+    name: String,
+    entry: &EntryData,
+) -> UpstreamEntry {
     let has_credential =
         entry.auth.is_some() || (format == RegistryType::Npm && entry.auth_bearer_env.is_some());
     UpstreamEntry {
         index,
+        name,
         url: crate::url_userinfo::masked(&entry.url).into_owned(),
         auth: has_credential.then(|| CREDENTIAL_MASK.to_string()),
+        ignore_version: entry.ignore_version,
+        explicit: entry.explicit,
         extra: upstream_extra(format, entry),
     }
 }
@@ -2158,6 +2199,19 @@ fn add_fields(format: RegistryType) -> Vec<Field> {
     }
     fields.push(add_field("url", FieldKind::Text, Value::Null, false));
     fields.push(add_field("auth", FieldKind::Text, Value::Null, true));
+    fields.push(add_field("name", FieldKind::Text, Value::Null, false));
+    fields.push(add_field(
+        "ignore_version",
+        FieldKind::Bool,
+        Value::Bool(false),
+        false,
+    ));
+    fields.push(add_field(
+        "explicit",
+        FieldKind::Bool,
+        Value::Bool(false),
+        false,
+    ));
     match format {
         RegistryType::Npm => {
             fields.push(add_field(
@@ -2194,6 +2248,92 @@ fn add_fields(format: RegistryType) -> Vec<Field> {
     fields
 }
 
+fn package_sources_of(cfg: &Config, format: RegistryType) -> &[PackageSourceRule] {
+    match format {
+        RegistryType::Docker => &cfg.docker.package_sources,
+        RegistryType::Maven => &cfg.maven.package_sources,
+        RegistryType::Npm => &cfg.npm.package_sources,
+        RegistryType::Cargo => &cfg.cargo.package_sources,
+        RegistryType::PyPI => &cfg.pypi.package_sources,
+        RegistryType::Go => &cfg.go.package_sources,
+        RegistryType::Gems => &cfg.gems.package_sources,
+        RegistryType::Terraform => &cfg.terraform.package_sources,
+        RegistryType::Ansible => &cfg.ansible.package_sources,
+        RegistryType::Nuget => &cfg.nuget.package_sources,
+        RegistryType::PubDart => &cfg.pub_dart.package_sources,
+        RegistryType::Conan => &cfg.conan.package_sources,
+        RegistryType::Cpan => &cfg.cpan.package_sources,
+        RegistryType::Composer => &cfg.composer.package_sources,
+        RegistryType::HuggingFace => &cfg.hf.package_sources,
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Raw => &[],
+    }
+}
+
+fn source_order_of(cfg: &Config, format: RegistryType) -> Option<&[String]> {
+    match format {
+        RegistryType::Docker => cfg.docker.source_order.as_deref(),
+        RegistryType::Maven => cfg.maven.source_order.as_deref(),
+        RegistryType::Npm => cfg.npm.source_order.as_deref(),
+        RegistryType::Cargo => cfg.cargo.source_order.as_deref(),
+        RegistryType::PyPI => cfg.pypi.source_order.as_deref(),
+        RegistryType::Go => cfg.go.source_order.as_deref(),
+        RegistryType::Gems => cfg.gems.source_order.as_deref(),
+        RegistryType::Terraform => cfg.terraform.source_order.as_deref(),
+        RegistryType::Ansible => cfg.ansible.source_order.as_deref(),
+        RegistryType::Nuget => cfg.nuget.source_order.as_deref(),
+        RegistryType::PubDart => cfg.pub_dart.source_order.as_deref(),
+        RegistryType::Conan => cfg.conan.source_order.as_deref(),
+        RegistryType::Cpan => cfg.cpan.source_order.as_deref(),
+        RegistryType::Composer => cfg.composer.source_order.as_deref(),
+        RegistryType::HuggingFace => cfg.hf.source_order.as_deref(),
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Raw => None,
+    }
+}
+
+fn source_model_pending(format: RegistryType, running: &Config, saved: &Config) -> bool {
+    if is_repo_map(format) {
+        return repo_entries(running, format) != repo_entries(saved, format);
+    }
+    flat_entries(running, format) != flat_entries(saved, format)
+        || crate::sources::effective_source_names_for_config(running, format)
+            != crate::sources::effective_source_names_for_config(saved, format)
+        || package_sources_of(running, format) != package_sources_of(saved, format)
+}
+
+fn build_source_view(
+    format: RegistryType,
+    source: crate::sources::Source,
+    entry: Option<&EntryData>,
+) -> UpstreamSource {
+    if source.local {
+        return UpstreamSource {
+            name: source.name,
+            local: true,
+            url: None,
+            auth: None,
+            ignore_version: true,
+            explicit: false,
+            upstream_index: None,
+            extra: Value::Object(Map::new()),
+        };
+    }
+    let has_credential = entry.is_some_and(|entry| {
+        entry.auth.is_some() || (format == RegistryType::Npm && entry.auth_bearer_env.is_some())
+    });
+    UpstreamSource {
+        name: source.name,
+        local: false,
+        url: entry.map(|entry| crate::url_userinfo::masked(&entry.url).into_owned()),
+        auth: has_credential.then(|| CREDENTIAL_MASK.to_string()),
+        ignore_version: source.ignore_version,
+        explicit: source.explicit,
+        upstream_index: source.upstream_index,
+        extra: entry
+            .map(|entry| upstream_extra(format, entry))
+            .unwrap_or_else(|| Value::Object(Map::new())),
+    }
+}
+
 /// The upstream panel view for one format. It shows the saved configuration file when it
 /// can be read (so a change that still needs a restart is visible), and falls back to the
 /// running configuration when the list is overridden by its environment variable or the
@@ -2211,78 +2351,90 @@ pub(crate) fn upstreams_view(
         .map(|name| (*name).to_string())
         .collect();
     let overridden = env.iter().any(|name| env_is_set(name));
-    let selection_env: Vec<String> = selection_env_var(format)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let selection_overridden = selection_env.iter().any(|name| env_is_set(name));
     let saved_file = if supported { load_saved_file() } else { None };
-    let file_config = saved_file.as_ref().map(|file| &file.cfg);
     let entries_config: &Config = if overridden {
         &state.config
     } else {
-        file_config.unwrap_or_else(|| state.config.as_ref())
-    };
-    let selection_config: &Config = if selection_overridden {
-        &state.config
-    } else {
-        file_config.unwrap_or_else(|| state.config.as_ref())
-    };
-    let selection = match format {
-        RegistryType::Raw => UpstreamSelection::Order,
-        _ => selection_config.upstream_selection_of(format),
+        saved_file
+            .as_ref()
+            .map(|file| &file.cfg)
+            .unwrap_or_else(|| state.config.as_ref())
     };
     let pending_restart = if !supported {
         false
     } else {
-        let list_pending = match &saved_file {
-            Some(file) if !overridden => {
-                if is_repo_map(format) {
-                    repo_entries(&state.config, format) != repo_entries(&file.cfg, format)
-                } else {
-                    flat_entries(&state.config, format) != flat_entries(&file.cfg, format)
-                }
-            }
+        match &saved_file {
+            Some(file) if !overridden => source_model_pending(format, &state.config, &file.cfg),
             _ => false,
-        };
-        let selection_pending = match &saved_file {
-            Some(file) if !selection_overridden => {
-                file.cfg.upstream_selection_of(format) != state.config.upstream_selection_of(format)
-            }
-            _ => false,
-        };
-        list_pending || selection_pending
+        }
+    };
+    let flat_entries_for_view = if supported && !is_repo_map(format) {
+        flat_entries(entries_config, format)
+    } else {
+        Vec::new()
+    };
+    let sources: Vec<UpstreamSource> = if supported && !is_repo_map(format) {
+        crate::sources::sources_for_config(entries_config, format)
+            .into_iter()
+            .map(|source| {
+                let entry = source
+                    .upstream_index
+                    .and_then(|index| flat_entries_for_view.get(index));
+                build_source_view(format, source, entry)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let source_names: Vec<String> = sources.iter().map(|source| source.name.clone()).collect();
+    let rules: Vec<PackageRuleView> = if supported && !is_repo_map(format) {
+        package_sources_of(entries_config, format)
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| PackageRuleView {
+                index,
+                pattern: rule.pattern.clone(),
+                sources: rule.sources.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
     };
     let groups = if !supported {
         Vec::new()
     } else if is_repo_map(format) {
+        let repo_sources = crate::sources::sources_for_config(entries_config, format);
+        let mut offset = 0usize;
         repo_entries(entries_config, format)
             .into_iter()
-            .map(|(repo, entries)| UpstreamGroup {
-                name: Some(repo),
-                entries: entries
+            .map(|(repo, entries)| {
+                let group_entries = entries
                     .iter()
                     .enumerate()
-                    .map(|(index, entry)| build_entry(format, index, entry))
-                    .collect(),
+                    .map(|(index, entry)| {
+                        let name = repo_sources
+                            .get(offset + index)
+                            .map(|source| source.name.clone())
+                            .unwrap_or_else(|| default_entry_name(entry, offset + index));
+                        build_entry(format, index, name, entry)
+                    })
+                    .collect();
+                offset += entries.len();
+                UpstreamGroup {
+                    name: Some(repo),
+                    entries: group_entries,
+                }
             })
             .collect()
     } else {
-        vec![UpstreamGroup {
-            name: None,
-            entries: flat_entries(entries_config, format)
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| build_entry(format, index, entry))
-                .collect(),
-        }]
+        Vec::new()
     };
     Ok(UpstreamsView {
         format: format.as_str().to_string(),
         supported,
-        selection: selection.as_str().to_string(),
-        selection_env,
-        selection_overridden,
+        sources,
+        source_names,
+        rules,
         env,
         overridden,
         groups,
@@ -2296,6 +2448,25 @@ pub(crate) fn upstreams_view(
     })
 }
 
+fn default_entry_name(entry: &EntryData, index: usize) -> String {
+    match entry
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => name.to_string(),
+        None => {
+            let base = crate::sources::default_source_name(&entry.url);
+            if base == "upstream" {
+                format!("upstream-{}", index + 1)
+            } else {
+                base
+            }
+        }
+    }
+}
+
 fn unsupported_upstreams(format: RegistryType) -> SettingsError {
     SettingsError::Invalid(vec![format!(
         "{} has no configurable upstreams",
@@ -2307,11 +2478,6 @@ fn upstream_list_key(format: RegistryType) -> String {
     let table = format_table_key(format).unwrap_or(format.as_str());
     let field = flat_list_key(format).unwrap_or("proxies");
     format!("{table}.{field}")
-}
-
-fn upstream_selection_key(format: RegistryType) -> String {
-    let table = format_table_key(format).unwrap_or(format.as_str());
-    format!("{table}.upstream_selection")
 }
 
 fn reject_env_override(key: String, vars: &[&str]) -> Result<(), SettingsError> {
@@ -2358,6 +2524,16 @@ fn finish_upstream_write(
 struct AddPayload {
     group: Option<String>,
     entry: EntryData,
+}
+
+struct UpdatePayload {
+    group: Option<String>,
+    /// None keeps the current name, Some(None) clears the explicit name, Some(Some(name)) sets it.
+    name: Option<Option<String>>,
+    /// Some(auth) replaces the credential; None keeps the stored one.
+    auth: Option<String>,
+    ignore_version: Option<bool>,
+    explicit: Option<bool>,
 }
 
 fn body_trimmed_string(
@@ -2451,13 +2627,24 @@ fn body_optional_i64(
     }
 }
 
+fn body_bool(body: &Map<String, Value>, key: &str, errors: &mut Vec<String>) -> Option<bool> {
+    match body.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            errors.push(format!("{key} must be a boolean"));
+            None
+        }
+    }
+}
+
 fn parse_add_payload(
     format: RegistryType,
     group: Option<&str>,
     body: &Map<String, Value>,
 ) -> Result<AddPayload, SettingsError> {
     let mut errors = Vec::new();
-    let mut allowed: Vec<&str> = vec!["group", "url", "auth"];
+    let mut allowed: Vec<&str> = vec!["group", "url", "auth", "name", "ignore_version", "explicit"];
     match format {
         RegistryType::Npm => allowed.extend(["scopes", "auth_bearer_env"]),
         RegistryType::Docker => {
@@ -2501,9 +2688,15 @@ fn parse_add_payload(
         }
     };
     let auth = body_trimmed_string(body, "auth", &mut errors);
+    let name = body_trimmed_string(body, "name", &mut errors);
+    let ignore_version = body_bool(body, "ignore_version", &mut errors).unwrap_or(false);
+    let explicit = body_bool(body, "explicit", &mut errors).unwrap_or(false);
     let mut entry = EntryData {
         url,
         auth,
+        name,
+        ignore_version,
+        explicit,
         ..EntryData::default()
     };
     match format {
@@ -2539,8 +2732,84 @@ fn parse_add_payload(
     Ok(AddPayload { group, entry })
 }
 
+fn parse_update_payload(
+    format: RegistryType,
+    group: Option<&str>,
+    body: &Map<String, Value>,
+) -> Result<UpdatePayload, SettingsError> {
+    let mut errors = Vec::new();
+    let allowed: Vec<&str> = vec!["group", "name", "auth", "ignore_version", "explicit"];
+    for key in body.keys() {
+        if !allowed.contains(&key.as_str()) {
+            errors.push(format!("unknown field: {key}"));
+        }
+    }
+    let group_param = group
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let group_body = body_trimmed_string(body, "group", &mut errors);
+    if let (Some(left), Some(right)) = (&group_param, &group_body) {
+        if left != right {
+            errors.push("group is given twice with different values".to_string());
+        }
+    }
+    let effective_group = group_param.or(group_body);
+    let name = match body.get("name") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            Some((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => {
+            errors.push("name must be a string".to_string());
+            None
+        }
+    };
+    let auth = body_trimmed_string(body, "auth", &mut errors);
+    let ignore_version = body_bool(body, "ignore_version", &mut errors);
+    let explicit = body_bool(body, "explicit", &mut errors);
+    let group = if is_repo_map(format) {
+        match effective_group {
+            Some(repo) => Some(repo),
+            None => {
+                errors.push("group (repository name) is required".to_string());
+                None
+            }
+        }
+    } else {
+        if effective_group.is_some() {
+            errors.push("this format has no repository groups".to_string());
+        }
+        None
+    };
+    if !errors.is_empty() {
+        return Err(SettingsError::Invalid(errors));
+    }
+    Ok(UpdatePayload {
+        group,
+        name,
+        auth,
+        ignore_version,
+        explicit,
+    })
+}
+
 fn string_array_toml(items: &[String]) -> TomlValue {
     string_array(items)
+}
+
+fn insert_entry_meta<F: FnMut(&str, TomlValue)>(mut insert: F, entry: &EntryData) {
+    if let Some(name) = &entry.name {
+        insert("name", TomlValue::from(name.clone()));
+    }
+    if entry.ignore_version {
+        insert("ignore_version", TomlValue::from(true));
+    }
+    if entry.explicit {
+        insert("explicit", TomlValue::from(true));
+    }
 }
 
 fn insert_docker_fields<F: FnMut(&str, TomlValue)>(mut insert: F, entry: &EntryData) {
@@ -2560,12 +2829,19 @@ fn insert_docker_fields<F: FnMut(&str, TomlValue)>(mut insert: F, entry: &EntryD
     if let Some(ttl) = entry.metadata_ttl {
         insert("metadata_ttl", TomlValue::from(ttl));
     }
+    insert_entry_meta(insert, entry);
 }
 
 fn entry_to_value(format: RegistryType, entry: &EntryData) -> TomlValue {
     match format {
         RegistryType::Npm => {
-            if entry.auth.is_none() && entry.auth_bearer_env.is_none() && entry.scopes.is_empty() {
+            if entry.auth.is_none()
+                && entry.auth_bearer_env.is_none()
+                && entry.scopes.is_empty()
+                && entry.name.is_none()
+                && !entry.ignore_version
+                && !entry.explicit
+            {
                 TomlValue::from(entry.url.clone())
             } else {
                 let mut table = InlineTable::new();
@@ -2582,6 +2858,12 @@ fn entry_to_value(format: RegistryType, entry: &EntryData) -> TomlValue {
                         TomlValue::from(env_name.clone()),
                     );
                 }
+                insert_entry_meta(
+                    |key, value| {
+                        table.insert(key.to_string(), value);
+                    },
+                    entry,
+                );
                 TomlValue::InlineTable(table)
             }
         }
@@ -2596,10 +2878,22 @@ fn entry_to_value(format: RegistryType, entry: &EntryData) -> TomlValue {
             TomlValue::InlineTable(table)
         }
         _ => {
-            if let Some(auth) = &entry.auth {
+            if entry.auth.is_some()
+                || entry.name.is_some()
+                || entry.ignore_version
+                || entry.explicit
+            {
                 let mut table = InlineTable::new();
                 table.insert("url".to_string(), TomlValue::from(entry.url.clone()));
-                table.insert("auth".to_string(), TomlValue::from(auth.clone()));
+                if let Some(auth) = &entry.auth {
+                    table.insert("auth".to_string(), TomlValue::from(auth.clone()));
+                }
+                insert_entry_meta(
+                    |key, value| {
+                        table.insert(key.to_string(), value);
+                    },
+                    entry,
+                );
                 TomlValue::InlineTable(table)
             } else {
                 TomlValue::from(entry.url.clone())
@@ -2631,11 +2925,29 @@ fn entry_to_table(format: RegistryType, entry: &EntryData) -> Table {
                     Item::Value(TomlValue::from(env_name.clone())),
                 );
             }
+            if let Some(name) = &entry.name {
+                table.insert("name", Item::Value(TomlValue::from(name.clone())));
+            }
+            if entry.ignore_version {
+                table.insert("ignore_version", Item::Value(TomlValue::from(true)));
+            }
+            if entry.explicit {
+                table.insert("explicit", Item::Value(TomlValue::from(true)));
+            }
         }
         _ => {
             table.insert("url", Item::Value(TomlValue::from(entry.url.clone())));
             if let Some(auth) = &entry.auth {
                 table.insert("auth", Item::Value(TomlValue::from(auth.clone())));
+            }
+            if let Some(name) = &entry.name {
+                table.insert("name", Item::Value(TomlValue::from(name.clone())));
+            }
+            if entry.ignore_version {
+                table.insert("ignore_version", Item::Value(TomlValue::from(true)));
+            }
+            if entry.explicit {
+                table.insert("explicit", Item::Value(TomlValue::from(true)));
             }
         }
     }
@@ -2666,6 +2978,376 @@ fn invalid_list_shape(format: RegistryType) -> SettingsError {
         "{} upstreams in the configuration file are not a list",
         format.as_str()
     )])
+}
+
+fn parse_config_from_doc(doc: &DocumentMut) -> Result<Config, SettingsError> {
+    let content = doc.to_string();
+    toml::from_str::<Config>(&content).map_err(|error| {
+        SettingsError::Invalid(vec![masked_toml_error(
+            &content,
+            error.message(),
+            error.span(),
+        )])
+    })
+}
+
+fn source_names_by_index(cfg: &Config, format: RegistryType) -> HashMap<usize, String> {
+    crate::sources::sources_for_config(cfg, format)
+        .into_iter()
+        .filter_map(|source| source.upstream_index.map(|index| (index, source.name)))
+        .collect()
+}
+
+/// Translate old effective source names into new ones. The index map says where each old
+/// upstream index went (None: removed); names at unchanged indexes may still change when
+/// an explicit name shadows a derived one, so the mapping is by upstream identity, not by
+/// string equality.
+fn source_name_map(
+    old_cfg: &Config,
+    new_cfg: &Config,
+    format: RegistryType,
+    index_map: &HashMap<usize, Option<usize>>,
+) -> HashMap<String, Option<String>> {
+    let old_sources = crate::sources::sources_for_config(old_cfg, format);
+    let new_names = source_names_by_index(new_cfg, format);
+    let mut map = HashMap::new();
+    map.insert(
+        LOCAL_SOURCE_NAME.to_string(),
+        Some(LOCAL_SOURCE_NAME.to_string()),
+    );
+    for source in old_sources {
+        let mapped = match source.upstream_index {
+            None => Some(LOCAL_SOURCE_NAME.to_string()),
+            Some(index) => index_map
+                .get(&index)
+                .copied()
+                .flatten()
+                .and_then(|new_index| new_names.get(&new_index).cloned()),
+        };
+        map.insert(source.name, mapped);
+    }
+    map
+}
+
+fn translate_source_order(
+    doc: &mut DocumentMut,
+    format: RegistryType,
+    map: &HashMap<String, Option<String>>,
+    append: Option<&str>,
+) -> Result<bool, SettingsError> {
+    let Some(table_key) = format_table_key(format) else {
+        return Ok(false);
+    };
+    let Some(table) = doc
+        .as_table_mut()
+        .get_mut(table_key)
+        .and_then(|item| match item {
+            Item::Table(table) => Some(table),
+            _ => None,
+        })
+    else {
+        return Ok(false);
+    };
+    let Some(Item::Value(TomlValue::Array(array))) = table.get_mut("source_order") else {
+        return Ok(false);
+    };
+    let old: Vec<String> = array
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    let mut new_names: Vec<String> = Vec::with_capacity(old.len() + usize::from(append.is_some()));
+    for name in &old {
+        match map.get(name) {
+            Some(Some(new_name)) => new_names.push(new_name.clone()),
+            Some(None) => {}
+            None => new_names.push(name.clone()),
+        }
+    }
+    if let Some(extra) = append {
+        new_names.push(extra.to_string());
+    }
+    if new_names == old {
+        return Ok(false);
+    }
+    let mut new_array = Array::new();
+    for name in new_names {
+        new_array.push(TomlValue::from(name));
+    }
+    *array = new_array;
+    Ok(true)
+}
+
+fn translate_rule_sources(sources: &mut Array, map: &HashMap<String, Option<String>>) -> bool {
+    let old: Vec<String> = sources
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    let mut new_names: Vec<String> = Vec::with_capacity(old.len());
+    for name in &old {
+        match map.get(name) {
+            Some(Some(new_name)) => new_names.push(new_name.clone()),
+            Some(None) => {}
+            None => new_names.push(name.clone()),
+        }
+    }
+    if new_names == old {
+        return false;
+    }
+    let mut new_array = Array::new();
+    for name in new_names {
+        new_array.push(TomlValue::from(name));
+    }
+    *sources = new_array;
+    true
+}
+
+fn translate_package_rules(
+    doc: &mut DocumentMut,
+    format: RegistryType,
+    map: &HashMap<String, Option<String>>,
+) -> Result<bool, SettingsError> {
+    let Some(table_key) = format_table_key(format) else {
+        return Ok(false);
+    };
+    let Some(table) = doc
+        .as_table_mut()
+        .get_mut(table_key)
+        .and_then(|item| match item {
+            Item::Table(table) => Some(table),
+            _ => None,
+        })
+    else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    let mut remove_key = false;
+    {
+        let Some(item) = table.get_mut("package_sources") else {
+            return Ok(false);
+        };
+        match item {
+            Item::ArrayOfTables(tables) => {
+                let mut drop_indices = Vec::new();
+                for (index, rule) in tables.iter_mut().enumerate() {
+                    let Some(Item::Value(TomlValue::Array(sources))) = rule.get_mut("sources")
+                    else {
+                        continue;
+                    };
+                    if translate_rule_sources(sources, map) {
+                        changed = true;
+                    }
+                    if sources.is_empty() {
+                        drop_indices.push(index);
+                    }
+                }
+                for index in drop_indices.into_iter().rev() {
+                    let _ = tables.remove(index);
+                    changed = true;
+                }
+                if tables.is_empty() {
+                    remove_key = true;
+                }
+            }
+            Item::Value(TomlValue::Array(array)) => {
+                let old: Vec<TomlValue> = array.iter().cloned().collect();
+                let mut new_array = Array::new();
+                for mut rule in old {
+                    let mut drop_rule = false;
+                    if let TomlValue::InlineTable(inline) = &mut rule {
+                        if let Some(TomlValue::Array(sources)) = inline.get_mut("sources") {
+                            if translate_rule_sources(sources, map) {
+                                changed = true;
+                            }
+                            if sources.is_empty() {
+                                drop_rule = true;
+                            }
+                        }
+                    }
+                    if drop_rule {
+                        changed = true;
+                    } else {
+                        new_array.push(rule);
+                    }
+                }
+                if changed {
+                    *array = new_array;
+                }
+                if array.is_empty() {
+                    remove_key = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if remove_key {
+        table.remove("package_sources");
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn write_source_order(
+    doc: &mut DocumentMut,
+    format: RegistryType,
+    names: &[String],
+) -> Result<(), SettingsError> {
+    let Some(table_key) = format_table_key(format) else {
+        return Err(unsupported_upstreams(format));
+    };
+    let table = ensure_table(doc.as_table_mut(), table_key)?;
+    set_table_entry(table, "source_order", Item::Value(string_array(names)));
+    Ok(())
+}
+
+fn package_rule_table(pattern: &str, sources: &[String]) -> Table {
+    let mut table = Table::new();
+    table.insert("pattern", Item::Value(TomlValue::from(pattern.to_string())));
+    table.insert("sources", Item::Value(string_array(sources)));
+    table
+}
+
+fn write_package_rules(
+    doc: &mut DocumentMut,
+    format: RegistryType,
+    rules: &[PackageSourceRule],
+) -> Result<(), SettingsError> {
+    let Some(table_key) = format_table_key(format) else {
+        return Err(unsupported_upstreams(format));
+    };
+    let table = ensure_table(doc.as_table_mut(), table_key)?;
+    if rules.is_empty() {
+        table.remove("package_sources");
+        return Ok(());
+    }
+    let mut tables = ArrayOfTables::new();
+    for rule in rules {
+        tables.push(package_rule_table(&rule.pattern, &rule.sources));
+    }
+    set_table_entry(table, "package_sources", Item::ArrayOfTables(tables));
+    Ok(())
+}
+
+fn replace_flat_entry(
+    doc: &mut DocumentMut,
+    format: RegistryType,
+    index: usize,
+    entry: &EntryData,
+) -> Result<(), SettingsError> {
+    let Some(table_key) = format_table_key(format) else {
+        return Err(unsupported_upstreams(format));
+    };
+    let Some(list_key) = flat_list_key(format) else {
+        return Err(unsupported_upstreams(format));
+    };
+    let table = ensure_table(doc.as_table_mut(), table_key)?;
+    match table.get_mut(list_key) {
+        Some(Item::Value(TomlValue::Array(array))) => {
+            if index >= array.len() {
+                return Err(SettingsError::NotFound(format!(
+                    "upstream index {index} is out of range (the list has {} entries)",
+                    array.len()
+                )));
+            }
+            if let Some(slot) = array.get_mut(index) {
+                let decor = slot.decor().clone();
+                let mut new_value = entry_to_value(format, entry);
+                *new_value.decor_mut() = decor;
+                *slot = new_value;
+            }
+        }
+        Some(Item::ArrayOfTables(tables)) => {
+            if index >= tables.len() {
+                return Err(SettingsError::NotFound(format!(
+                    "upstream index {index} is out of range (the list has {} entries)",
+                    tables.len()
+                )));
+            }
+            let position = tables.get(index).and_then(Table::position);
+            if let Some(slot) = tables.get_mut(index) {
+                let mut new_table = entry_to_table(format, entry);
+                new_table.set_position(position);
+                *slot = new_table;
+            }
+        }
+        Some(Item::None) | None => {
+            return Err(SettingsError::NotFound(format!(
+                "upstream index {index} is out of range (the list has 0 entries)"
+            )));
+        }
+        Some(_) => return Err(invalid_list_shape(format)),
+    }
+    Ok(())
+}
+
+fn replace_repo_entry(
+    doc: &mut DocumentMut,
+    format: RegistryType,
+    group: &str,
+    index: usize,
+    entry: &EntryData,
+) -> Result<(), SettingsError> {
+    let proxies = ensure_repo_proxies(doc, format)?;
+    let Some(item) = proxies.get_mut(group) else {
+        return Err(SettingsError::NotFound(format!(
+            "repository group not found: {group}"
+        )));
+    };
+    match item {
+        Item::Value(TomlValue::Array(array)) => {
+            if index >= array.len() {
+                return Err(SettingsError::NotFound(format!(
+                    "upstream index {index} is out of range for repository {group}"
+                )));
+            }
+            if let Some(slot) = array.get_mut(index) {
+                let decor = slot.decor().clone();
+                let mut new_value = entry_to_value(format, entry);
+                *new_value.decor_mut() = decor;
+                *slot = new_value;
+            }
+        }
+        Item::ArrayOfTables(tables) => {
+            if index >= tables.len() {
+                return Err(SettingsError::NotFound(format!(
+                    "upstream index {index} is out of range for repository {group}"
+                )));
+            }
+            let position = tables.get(index).and_then(Table::position);
+            if let Some(slot) = tables.get_mut(index) {
+                let mut new_table = entry_to_table(format, entry);
+                new_table.set_position(position);
+                *slot = new_table;
+            }
+        }
+        Item::Value(TomlValue::String(_))
+        | Item::Value(TomlValue::InlineTable(_))
+        | Item::Table(_) => {
+            if index != 0 {
+                return Err(SettingsError::NotFound(format!(
+                    "upstream index {index} is out of range for repository {group}"
+                )));
+            }
+            let is_table = matches!(item, Item::Table(_));
+            let position = match item {
+                Item::Table(table) => table.position(),
+                _ => None,
+            };
+            *item = if is_table {
+                let mut new_table = entry_to_table(format, entry);
+                new_table.set_position(position);
+                Item::Table(new_table)
+            } else {
+                Item::Value(entry_to_value(format, entry))
+            };
+        }
+        _ => {
+            return Err(SettingsError::Invalid(vec![format!(
+                "{} repository entry is not a valid upstream",
+                format.as_str()
+            )]));
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_materialized_entries(
@@ -3196,7 +3878,140 @@ pub(crate) async fn add_upstream(
         };
         add_repo_entry(&mut doc, format, repo, &payload.entry)?;
     } else {
+        ensure_flat_list(&mut doc, state, format)?;
+        let old_cfg = parse_config_from_doc(&doc)?;
+        let old_len = flat_entries(&old_cfg, format).len();
         append_flat_entry(&mut doc, state, format, &payload.entry)?;
+        let new_cfg = parse_config_from_doc(&doc)?;
+        let index_map: HashMap<usize, Option<usize>> =
+            (0..old_len).map(|index| (index, Some(index))).collect();
+        let map = source_name_map(&old_cfg, &new_cfg, format, &index_map);
+        let new_names = source_names_by_index(&new_cfg, format);
+        let new_name = new_names.get(&old_len).cloned();
+        if source_order_of(&new_cfg, format).is_some() {
+            translate_source_order(&mut doc, format, &map, new_name.as_deref())?;
+        }
+        translate_package_rules(&mut doc, format, &map)?;
+    }
+    finish_upstream_write(&path, &existing, &doc)
+}
+
+/// Update one upstream of `format` (within `group` for rpm/deb): its explicit name, source
+/// flags and credential. Renaming keeps source_order and package_sources references in sync.
+pub(crate) async fn update_upstream(
+    state: &AppState,
+    format: RegistryType,
+    group: Option<&str>,
+    index: usize,
+    body: &Map<String, Value>,
+) -> Result<Applied, SettingsError> {
+    let _ = state;
+    if matches!(format, RegistryType::Raw) {
+        return Err(unsupported_upstreams(format));
+    }
+    let _guard = write_lock();
+    reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
+    let payload = parse_update_payload(format, group, body)?;
+    let (path, existing, mut doc) = read_for_upstream_write(format)?;
+    let old_cfg = if is_repo_map(format) {
+        parse_config_from_doc(&doc)?
+    } else {
+        ensure_flat_list(&mut doc, state, format)?;
+        parse_config_from_doc(&doc)?
+    };
+    let (old_entry, flat_index) = if is_repo_map(format) {
+        let Some(repo) = payload.group.as_deref() else {
+            return Err(SettingsError::Invalid(vec![
+                "group (repository name) is required".to_string(),
+            ]));
+        };
+        let groups = repo_entries(&old_cfg, format);
+        let mut offset = 0usize;
+        let mut found = None;
+        for (name, entries) in &groups {
+            if name == repo {
+                let entry = entries.get(index).cloned().ok_or_else(|| {
+                    SettingsError::NotFound(format!(
+                        "upstream index {index} is out of range for repository {repo}"
+                    ))
+                })?;
+                found = Some((entry, offset + index));
+                break;
+            }
+            offset += entries.len();
+        }
+        let Some(found) = found else {
+            return Err(SettingsError::NotFound(format!(
+                "repository group not found: {repo}"
+            )));
+        };
+        found
+    } else {
+        let entries = flat_entries(&old_cfg, format);
+        let entry = entries.get(index).cloned().ok_or_else(|| {
+            SettingsError::NotFound(format!(
+                "upstream index {index} is out of range (the list has {} entries)",
+                entries.len()
+            ))
+        })?;
+        (entry, index)
+    };
+    let old_sources = crate::sources::sources_for_config(&old_cfg, format);
+    let target_name = old_sources
+        .iter()
+        .find(|source| source.upstream_index == Some(flat_index))
+        .map(|source| source.name.clone());
+    if let Some(Some(new_name)) = &payload.name {
+        if new_name == LOCAL_SOURCE_NAME {
+            return Err(SettingsError::Invalid(vec![format!(
+                "source name \"{LOCAL_SOURCE_NAME}\" is reserved for the built-in local source"
+            )]));
+        }
+        if old_sources
+            .iter()
+            .any(|source| Some(&source.name) != target_name.as_ref() && &source.name == new_name)
+        {
+            return Err(SettingsError::Invalid(vec![format!(
+                "duplicate source name \"{new_name}\""
+            )]));
+        }
+    }
+    let mut new_entry = old_entry.clone();
+    if let Some(name) = &payload.name {
+        new_entry.name.clone_from(name);
+    }
+    if let Some(auth) = &payload.auth {
+        new_entry.auth = Some(auth.clone());
+    }
+    if let Some(ignore_version) = payload.ignore_version {
+        new_entry.ignore_version = ignore_version;
+    }
+    if let Some(explicit) = payload.explicit {
+        new_entry.explicit = explicit;
+    }
+    if new_entry == old_entry {
+        return Ok(no_changes());
+    }
+    if is_repo_map(format) {
+        let Some(repo) = payload.group.as_deref() else {
+            return Err(SettingsError::Invalid(vec![
+                "group (repository name) is required".to_string(),
+            ]));
+        };
+        replace_repo_entry(&mut doc, format, repo, index, &new_entry)?;
+    } else {
+        replace_flat_entry(&mut doc, format, index, &new_entry)?;
+    }
+    if !is_repo_map(format) {
+        let new_cfg = parse_config_from_doc(&doc)?;
+        let old_len = flat_entries(&old_cfg, format).len();
+        let index_map: HashMap<usize, Option<usize>> =
+            (0..old_len).map(|index| (index, Some(index))).collect();
+        let map = source_name_map(&old_cfg, &new_cfg, format, &index_map);
+        if source_order_of(&old_cfg, format).is_some() {
+            translate_source_order(&mut doc, format, &map, None)?;
+        }
+        translate_package_rules(&mut doc, format, &map)?;
     }
     finish_upstream_write(&path, &existing, &doc)
 }
@@ -3223,13 +4038,36 @@ pub(crate) async fn remove_upstream(
         };
         remove_repo_entry(&mut doc, format, repo, index)?;
     } else {
+        ensure_flat_list(&mut doc, state, format)?;
+        let old_cfg = parse_config_from_doc(&doc)?;
+        let old_len = flat_entries(&old_cfg, format).len();
         remove_flat_entry(&mut doc, state, format, index)?;
+        let new_cfg = parse_config_from_doc(&doc)?;
+        let index_map: HashMap<usize, Option<usize>> = (0..old_len)
+            .map(|old_index| {
+                let mapped = if old_index == index {
+                    None
+                } else if old_index < index {
+                    Some(old_index)
+                } else {
+                    Some(old_index - 1)
+                };
+                (old_index, mapped)
+            })
+            .collect();
+        let map = source_name_map(&old_cfg, &new_cfg, format, &index_map);
+        if source_order_of(&old_cfg, format).is_some() {
+            translate_source_order(&mut doc, format, &map, None)?;
+        }
+        translate_package_rules(&mut doc, format, &map)?;
     }
     finish_upstream_write(&path, &existing, &doc)
 }
 
 /// Reorder the upstreams of `format` (within `group` for rpm/deb) to `order`,
-/// which must be a permutation of every 0-based index.
+/// which must be a permutation of every 0-based index. For flat formats this also writes
+/// `source_order`: the local source keeps its position in the effective order and the
+/// upstreams follow the new written order.
 pub(crate) async fn reorder_upstreams(
     state: &AppState,
     format: RegistryType,
@@ -3243,56 +4081,254 @@ pub(crate) async fn reorder_upstreams(
     reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
     check_flat_group(format, group)?;
     let (path, existing, mut doc) = read_for_upstream_write(format)?;
-    let changed = if is_repo_map(format) {
+    if is_repo_map(format) {
         let Some(repo) = group.map(str::trim).filter(|value| !value.is_empty()) else {
             return Err(SettingsError::Invalid(vec![
                 "group (repository name) is required".to_string(),
             ]));
         };
-        reorder_repo_entries(&mut doc, format, repo, order)?
-    } else {
-        reorder_flat_entries(&mut doc, state, format, order)?
+        let changed = reorder_repo_entries(&mut doc, format, repo, order)?;
+        if !changed {
+            return Ok(no_changes());
+        }
+        return finish_upstream_write(&path, &existing, &doc);
+    }
+    ensure_flat_list(&mut doc, state, format)?;
+    let original = doc.to_string();
+    let old_cfg = parse_config_from_doc(&doc)?;
+    let old_len = flat_entries(&old_cfg, format).len();
+    validate_order(order, old_len)?;
+    let old_sources = crate::sources::sources_for_config(&old_cfg, format);
+    let old_effective_names: Vec<String> = old_sources
+        .iter()
+        .map(|source| source.name.clone())
+        .collect();
+    reorder_flat_entries(&mut doc, state, format, order)?;
+    let new_cfg = parse_config_from_doc(&doc)?;
+    let new_names = source_names_by_index(&new_cfg, format);
+    let new_written_names: Vec<String> = (0..old_len)
+        .filter_map(|index| new_names.get(&index).cloned())
+        .collect();
+    let mut desired_order = Vec::with_capacity(old_effective_names.len());
+    let mut upstreams = new_written_names.iter();
+    for name in &old_effective_names {
+        if name == LOCAL_SOURCE_NAME {
+            desired_order.push(name.clone());
+        } else if let Some(next) = upstreams.next() {
+            desired_order.push(next.clone());
+        }
+    }
+    let mut index_map: HashMap<usize, Option<usize>> = HashMap::new();
+    for (new_index, &old_index) in order.iter().enumerate() {
+        index_map.insert(old_index, Some(new_index));
+    }
+    let map = source_name_map(&old_cfg, &new_cfg, format, &index_map);
+    translate_package_rules(&mut doc, format, &map)?;
+    let old_order = source_order_of(&old_cfg, format).map(|order| order.to_vec());
+    let write_order = match &old_order {
+        Some(existing) => existing != &desired_order,
+        None => desired_order != old_effective_names,
     };
-    if !changed {
+    if write_order {
+        write_source_order(&mut doc, format, &desired_order)?;
+    }
+    if doc.to_string() == original {
         return Ok(no_changes());
     }
     finish_upstream_write(&path, &existing, &doc)
 }
 
-/// Set the upstream-selection mode of `format` (`order` or `highest_version`).
-pub(crate) async fn set_selection(
+/// Set the effective source order of a flat format to `names`, which must list every
+/// effective source (the built-in local source included) exactly once.
+pub(crate) async fn reorder_sources(
     state: &AppState,
     format: RegistryType,
-    mode: UpstreamSelection,
+    names: &[String],
 ) -> Result<Applied, SettingsError> {
+    let _ = state;
     if matches!(format, RegistryType::Raw) {
         return Err(unsupported_upstreams(format));
     }
+    if is_repo_map(format) {
+        return Err(SettingsError::Invalid(vec![
+            "reorder_sources is not supported for rpm/deb repositories; reorder the repository's upstreams instead".to_string(),
+        ]));
+    }
     let _guard = write_lock();
-    let selection_vars: Vec<&'static str> = selection_env_var(format).into_iter().collect();
-    let selection_key = upstream_selection_key(format);
-    reject_env_override(selection_key.clone(), &selection_vars)?;
-    // Compare against the value the upstream panel shows: the saved file's selection when
-    // it names the key, else the running selection.
-    let shown = match load_saved_file() {
-        Some(file) if table_key_present(&file.table, &selection_key) => {
-            file.cfg.upstream_selection_of(format)
-        }
-        _ => state.config.upstream_selection_of(format),
-    };
-    if shown == mode {
+    reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
+    let (path, existing, mut doc) = read_for_upstream_write(format)?;
+    let cfg = parse_config_from_doc(&doc)?;
+    let current: Vec<String> = crate::sources::sources_for_config(&cfg, format)
+        .into_iter()
+        .map(|source| source.name)
+        .collect();
+    let mut expected = current.clone();
+    expected.sort();
+    let mut given = names.to_vec();
+    given.sort();
+    if given != expected {
+        return Err(SettingsError::Invalid(vec![format!(
+            "names must list each source exactly once: {}",
+            current.join(", ")
+        )]));
+    }
+    if names == current.as_slice() {
         return Ok(no_changes());
+    }
+    write_source_order(&mut doc, format, names)?;
+    finish_upstream_write(&path, &existing, &doc)
+}
+
+fn ensure_rule_format(format: RegistryType) -> Result<(), SettingsError> {
+    if matches!(format, RegistryType::Raw) {
+        return Err(unsupported_upstreams(format));
+    }
+    if is_repo_map(format) {
+        return Err(SettingsError::Invalid(vec![format!(
+            "{} has no package_sources rules",
+            format.as_str()
+        )]));
+    }
+    Ok(())
+}
+
+/// Append a package_sources rule: packages matching `pattern` may use only `sources`.
+pub(crate) async fn add_package_rule(
+    state: &AppState,
+    format: RegistryType,
+    pattern: &str,
+    sources: &[String],
+) -> Result<Applied, SettingsError> {
+    let _ = state;
+    ensure_rule_format(format)?;
+    let _guard = write_lock();
+    reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
+    let pattern = pattern.trim().to_string();
+    let sources: Vec<String> = sources.iter().map(|name| name.trim().to_string()).collect();
+    if pattern.is_empty() {
+        return Err(SettingsError::Invalid(vec![
+            "pattern must not be empty".to_string()
+        ]));
+    }
+    if sources.is_empty() {
+        return Err(SettingsError::Invalid(vec![
+            "sources must not be empty".to_string()
+        ]));
+    }
+    if sources.iter().any(String::is_empty) {
+        return Err(SettingsError::Invalid(vec![
+            "sources must not contain empty source names".to_string(),
+        ]));
     }
     let (path, existing, mut doc) = read_for_upstream_write(format)?;
     let Some(table_key) = format_table_key(format) else {
         return Err(unsupported_upstreams(format));
     };
-    let table = ensure_table(doc.as_table_mut(), table_key)?;
-    set_table_entry(
-        table,
-        "upstream_selection",
-        Item::Value(TomlValue::from(mode.as_str().to_string())),
-    );
+    let old_cfg = parse_config_from_doc(&doc)?;
+    let existing_is_tables = doc
+        .as_table()
+        .get(table_key)
+        .and_then(|item| match item {
+            Item::Table(table) => table.get("package_sources"),
+            _ => None,
+        })
+        .is_some_and(|item| matches!(item, Item::ArrayOfTables(_)));
+    let pushed = if existing_is_tables {
+        let table = ensure_table(doc.as_table_mut(), table_key)?;
+        match table.get_mut("package_sources") {
+            Some(Item::ArrayOfTables(tables)) => {
+                tables.push(package_rule_table(&pattern, &sources));
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if !pushed {
+        let mut rules = package_sources_of(&old_cfg, format).to_vec();
+        rules.push(PackageSourceRule { pattern, sources });
+        write_package_rules(&mut doc, format, &rules)?;
+    }
+    finish_upstream_write(&path, &existing, &doc)
+}
+
+/// Remove the package_sources rule at `index`.
+pub(crate) async fn remove_package_rule(
+    state: &AppState,
+    format: RegistryType,
+    index: usize,
+) -> Result<Applied, SettingsError> {
+    let _ = state;
+    ensure_rule_format(format)?;
+    let _guard = write_lock();
+    reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
+    let (path, existing, mut doc) = read_for_upstream_write(format)?;
+    let old_cfg = parse_config_from_doc(&doc)?;
+    let len = package_sources_of(&old_cfg, format).len();
+    if index >= len {
+        return Err(SettingsError::NotFound(format!(
+            "package rule index {index} is out of range (there are {len} rules)"
+        )));
+    }
+    let Some(table_key) = format_table_key(format) else {
+        return Err(unsupported_upstreams(format));
+    };
+    let mut remove_key = false;
+    {
+        let Some(table) = doc
+            .as_table_mut()
+            .get_mut(table_key)
+            .and_then(|item| match item {
+                Item::Table(table) => Some(table),
+                _ => None,
+            })
+        else {
+            return Err(SettingsError::NotFound(format!(
+                "package rule index {index} is out of range (there are {len} rules)"
+            )));
+        };
+        let Some(item) = table.get_mut("package_sources") else {
+            return Err(SettingsError::NotFound(format!(
+                "package rule index {index} is out of range (there are {len} rules)"
+            )));
+        };
+        match item {
+            Item::ArrayOfTables(tables) => {
+                if index < tables.len() {
+                    let _ = tables.remove(index);
+                }
+                if tables.is_empty() {
+                    remove_key = true;
+                }
+            }
+            Item::Value(TomlValue::Array(array)) => {
+                if index < array.len() {
+                    let _ = array.remove(index);
+                }
+                if array.is_empty() {
+                    remove_key = true;
+                }
+            }
+            _ => {
+                return Err(SettingsError::Invalid(vec![
+                    "package_sources in the configuration file is not a list".to_string(),
+                ]));
+            }
+        }
+    }
+    if remove_key {
+        if let Some(table) = doc
+            .as_table_mut()
+            .get_mut(table_key)
+            .and_then(|item| match item {
+                Item::Table(table) => Some(table),
+                _ => None,
+            })
+        {
+            table.remove("package_sources");
+        }
+    }
     finish_upstream_write(&path, &existing, &doc)
 }
 
@@ -3497,9 +4533,11 @@ mod tests {
         let ctx = create_test_context();
         let raw = upstreams_view(&ctx.state, RegistryType::Raw).expect("raw view");
         assert!(!raw.supported);
+        assert!(raw.sources.is_empty());
+        assert!(raw.source_names.is_empty());
+        assert!(raw.rules.is_empty());
         assert!(raw.groups.is_empty());
         assert!(raw.add_fields.is_empty());
-        assert_eq!(raw.selection, "order");
         assert!(raw.env.is_empty());
         let npm = upstreams_view(&ctx.state, RegistryType::Npm).expect("npm view");
         assert!(npm.env.is_empty());
@@ -3731,18 +4769,25 @@ mod tests {
             SettingsError::EnvOverridden { ref key, ref env }
                 if key == "cargo.proxies" && env == "NORA_CARGO_PROXIES"
         ));
-        let _sel_env = EnvGuard::set("NORA_CARGO_UPSTREAM_SELECTION", "highest_version");
-        let err = set_selection(
+        let err = reorder_sources(
             &ctx.state,
             RegistryType::Cargo,
-            UpstreamSelection::HighestVersion,
+            &["local".to_string(), "env-up.example".to_string()],
         )
         .await
         .expect_err("env override");
         assert!(matches!(
             err,
             SettingsError::EnvOverridden { ref key, ref env }
-                if key == "cargo.upstream_selection" && env == "NORA_CARGO_UPSTREAM_SELECTION"
+                if key == "cargo.proxies" && env == "NORA_CARGO_PROXIES"
+        ));
+        let err = add_package_rule(&ctx.state, RegistryType::Cargo, "*", &["local".to_string()])
+            .await
+            .expect_err("env override");
+        assert!(matches!(
+            err,
+            SettingsError::EnvOverridden { ref key, ref env }
+                if key == "cargo.proxies" && env == "NORA_CARGO_PROXIES"
         ));
     }
 
@@ -3797,10 +4842,15 @@ mod tests {
         let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
         let ctx = context_for_file(&path);
         let view = upstreams_view(&ctx.state, RegistryType::Npm).expect("view");
-        assert_eq!(view.groups.len(), 1);
-        let entry = &view.groups[0].entries[0];
+        assert!(view.groups.is_empty());
+        assert_eq!(view.sources.len(), 2);
+        let entry = &view.sources[1];
         assert_eq!(entry.auth.as_deref(), Some(CREDENTIAL_MASK));
-        assert!(entry.url.contains("***@"), "{}", entry.url);
+        assert!(
+            entry.url.as_deref().is_some_and(|url| url.contains("***@")),
+            "{:?}",
+            entry.url
+        );
         let serialized = serde_json::to_string(&view).expect("serialize view");
         for secret in ["urlsecret", "npmuser", "authsecret", "authuser"] {
             assert!(
@@ -3869,7 +4919,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generic_upstreams_add_reorder_remove_and_selection() {
+    async fn generic_upstreams_add_reorder_remove_and_source_order() {
         let _lock = crate::test_env::env_lock();
         let content = [
             "# keep me",
@@ -3885,18 +4935,34 @@ mod tests {
         let ctx = context_for_file(&path);
         let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
         assert!(view.supported);
-        assert_eq!(view.selection, "order");
         assert_eq!(view.env, vec!["NORA_CARGO_PROXIES"]);
         assert_eq!(view.apply, Apply::Restart);
         assert!(!view.pending_restart);
-        let group = &view.groups[0];
-        assert!(group.name.is_none());
-        assert_eq!(group.entries.len(), 2);
-        assert_eq!(group.entries[0].url, "https://a.example");
-        assert!(group.entries[0].auth.is_none());
-        assert_eq!(group.entries[1].url, "https://b.example");
-        assert_eq!(group.entries[1].auth.as_deref(), Some(CREDENTIAL_MASK));
-        assert_eq!(group.entries[0].extra, Value::Object(Map::new()));
+        assert!(view.groups.is_empty());
+        assert_eq!(view.sources.len(), 3);
+        let local = &view.sources[0];
+        assert_eq!(local.name, "local");
+        assert!(local.local);
+        assert!(local.url.is_none());
+        assert!(local.auth.is_none());
+        assert!(local.ignore_version);
+        assert!(!local.explicit);
+        assert_eq!(local.upstream_index, None);
+        assert_eq!(local.extra, Value::Object(Map::new()));
+        assert_eq!(view.sources[1].name, "a.example");
+        assert!(!view.sources[1].local);
+        assert_eq!(view.sources[1].url.as_deref(), Some("https://a.example"));
+        assert!(view.sources[1].auth.is_none());
+        assert!(!view.sources[1].ignore_version);
+        assert!(!view.sources[1].explicit);
+        assert_eq!(view.sources[1].upstream_index, Some(0));
+        assert_eq!(view.sources[2].name, "b.example");
+        assert_eq!(view.sources[2].url.as_deref(), Some("https://b.example"));
+        assert_eq!(view.sources[2].auth.as_deref(), Some(CREDENTIAL_MASK));
+        assert_eq!(view.sources[2].upstream_index, Some(1));
+        assert_eq!(view.sources[1].extra, Value::Object(Map::new()));
+        assert_eq!(view.source_names, vec!["local", "a.example", "b.example"]);
+        assert!(view.rules.is_empty());
 
         let body = patch(&[
             ("url", Value::String("https://c.example".to_string())),
@@ -3923,11 +4989,9 @@ mod tests {
         assert_eq!(entries[2].auth(), Some("u:p"));
         let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
         assert!(view.pending_restart);
-        assert_eq!(view.groups[0].entries.len(), 3);
-        assert_eq!(
-            view.groups[0].entries[2].auth.as_deref(),
-            Some(CREDENTIAL_MASK)
-        );
+        assert_eq!(view.sources.len(), 4);
+        assert_eq!(view.sources[3].auth.as_deref(), Some(CREDENTIAL_MASK));
+        assert_eq!(view.sources[3].name, "c.example");
 
         let applied = reorder_upstreams(&ctx.state, RegistryType::Cargo, None, &[2, 0, 1])
             .await
@@ -3944,9 +5008,25 @@ mod tests {
                 "https://b.example"
             ]
         );
+        assert_eq!(
+            saved.cargo.source_order.as_deref(),
+            Some(
+                ["local", "c.example", "a.example", "b.example"]
+                    .map(str::to_string)
+                    .as_slice()
+            )
+        );
         assert!(fs::read_to_string(&path)
             .expect("read")
             .contains("# keep me"));
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(
+            view.sources
+                .iter()
+                .map(|source| source.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["local", "c.example", "a.example", "b.example"]
+        );
 
         remove_upstream(&ctx.state, RegistryType::Cargo, None, 1)
             .await
@@ -3956,27 +5036,19 @@ mod tests {
         let urls: Vec<&str> = entries.iter().map(|entry| entry.url()).collect();
         assert_eq!(urls, vec!["https://c.example", "https://b.example"]);
         assert_eq!(entries[1].auth(), Some("user:pass"));
+        assert_eq!(
+            saved.cargo.source_order.as_deref(),
+            Some(
+                ["local", "c.example", "b.example"]
+                    .map(str::to_string)
+                    .as_slice()
+            )
+        );
         let err = remove_upstream(&ctx.state, RegistryType::Cargo, None, 9)
             .await
             .expect_err("out of range");
         assert_eq!(err.status(), 404);
 
-        let applied = set_selection(
-            &ctx.state,
-            RegistryType::Cargo,
-            UpstreamSelection::HighestVersion,
-        )
-        .await
-        .expect("selection");
-        assert!(applied.restart_required);
-        let saved = saved_config(&path);
-        assert_eq!(
-            saved.upstream_selection_of(RegistryType::Cargo),
-            UpstreamSelection::HighestVersion
-        );
-        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
-        assert_eq!(view.selection, "highest_version");
-        assert!(view.pending_restart);
         let err = reorder_upstreams(&ctx.state, RegistryType::Cargo, None, &[0, 0])
             .await
             .expect_err("not a permutation");
@@ -3996,12 +5068,12 @@ mod tests {
         let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
         let ctx = context_for_file(&path);
         let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
-        assert_eq!(view.groups[0].entries.len(), 1);
-        assert_eq!(view.groups[0].entries[0].url, "https://legacy.example");
+        assert_eq!(view.sources.len(), 2);
         assert_eq!(
-            view.groups[0].entries[0].auth.as_deref(),
-            Some(CREDENTIAL_MASK)
+            view.sources[1].url.as_deref(),
+            Some("https://legacy.example")
         );
+        assert_eq!(view.sources[1].auth.as_deref(), Some(CREDENTIAL_MASK));
         let body = patch(&[("url", Value::String("https://new.example".to_string()))]);
         add_upstream(&ctx.state, RegistryType::Cargo, None, &body)
             .await
@@ -4011,6 +5083,7 @@ mod tests {
         let urls: Vec<&str> = entries.iter().map(|entry| entry.url()).collect();
         assert_eq!(urls, vec!["https://legacy.example", "https://new.example"]);
         assert_eq!(entries[0].auth(), Some("user:pass"));
+        assert!(saved.cargo.source_order.is_none());
         remove_upstream(&ctx.state, RegistryType::Cargo, None, 1)
             .await
             .expect("remove new");
@@ -4028,10 +5101,24 @@ mod tests {
         let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
         let ctx = context_for_file(&path);
         let view = upstreams_view(&ctx.state, RegistryType::Npm).expect("npm view");
-        assert_eq!(view.add_fields.len(), 4);
+        assert_eq!(view.add_fields.len(), 7);
         let keys: Vec<&str> = view.add_fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, vec!["url", "auth", "scopes", "auth_bearer_env"]);
+        assert_eq!(
+            keys,
+            vec![
+                "url",
+                "auth",
+                "name",
+                "ignore_version",
+                "explicit",
+                "scopes",
+                "auth_bearer_env"
+            ]
+        );
         assert!(view.add_fields[1].secret);
+        assert_eq!(view.add_fields[3].kind, FieldKind::Bool);
+        assert_eq!(view.add_fields[4].kind, FieldKind::Bool);
+        assert_eq!(view.source_names, vec!["local", "registry.npmjs.org"]);
         let body = patch(&[
             ("url", Value::String("https://vendor.example".to_string())),
             ("scopes", serde_json::json!(["@vendor"])),
@@ -4043,8 +5130,10 @@ mod tests {
         let saved = saved_config(&path);
         assert_eq!(saved.npm.proxies.len(), 2);
         let view = upstreams_view(&ctx.state, RegistryType::Npm).expect("npm view");
-        let entry = &view.groups[0].entries[1];
-        assert_eq!(entry.url, "https://vendor.example");
+        assert_eq!(view.sources.len(), 3);
+        let entry = &view.sources[2];
+        assert_eq!(entry.name, "vendor.example");
+        assert_eq!(entry.url.as_deref(), Some("https://vendor.example"));
         assert_eq!(entry.auth.as_deref(), Some(CREDENTIAL_MASK));
         assert_eq!(entry.extra["scopes"], serde_json::json!(["@vendor"]));
         assert_eq!(entry.extra["auth_bearer_env"], Value::Null);
@@ -4062,7 +5151,8 @@ mod tests {
             .await
             .expect("add npm bearer");
         let view = upstreams_view(&ctx.state, RegistryType::Npm).expect("npm view");
-        let entry = &view.groups[0].entries[2];
+        let entry = &view.sources[3];
+        assert_eq!(entry.name, "vendor2.example");
         assert_eq!(
             entry.extra["auth_bearer_env"],
             Value::String("NORA_NPM_VENDOR_TOKEN".to_string())
@@ -4091,12 +5181,17 @@ mod tests {
             vec![
                 "url",
                 "auth",
+                "name",
+                "ignore_version",
+                "explicit",
                 "prefix",
                 "namespace",
                 "namespaces",
                 "metadata_ttl"
             ]
         );
+        assert_eq!(view.sources.len(), 2);
+        assert_eq!(view.sources[0].name, "local");
         let body = patch(&[
             ("url", Value::String("https://ghcr.io".to_string())),
             ("auth", Value::String("user:pass".to_string())),
@@ -4118,22 +5213,23 @@ mod tests {
         assert_eq!(added.metadata_ttl, Some(120));
         assert!(added.auth.is_some());
         let view = upstreams_view(&docker_ctx.state, RegistryType::Docker).expect("docker view");
-        let entries = &view.groups[0].entries;
-        assert_eq!(entries.len(), 2);
+        assert_eq!(view.sources.len(), 3);
+        let entries = &view.sources[2..];
+        assert_eq!(entries.len(), 1);
         assert_eq!(
-            entries[1].extra["prefix"],
+            entries[0].extra["prefix"],
             Value::String("ghcr".to_string())
         );
         assert_eq!(
-            entries[1].extra["namespace"],
+            entries[0].extra["namespace"],
             Value::String("ghcr-io".to_string())
         );
         assert_eq!(
-            entries[1].extra["namespaces"],
+            entries[0].extra["namespaces"],
             serde_json::json!(["team-*"])
         );
-        assert_eq!(entries[1].extra["metadata_ttl"], Value::from(120));
-        assert_eq!(entries[1].auth.as_deref(), Some(CREDENTIAL_MASK));
+        assert_eq!(entries[0].extra["metadata_ttl"], Value::from(120));
+        assert_eq!(entries[0].auth.as_deref(), Some(CREDENTIAL_MASK));
     }
 
     #[tokio::test]
@@ -4144,7 +5240,10 @@ mod tests {
         let ctx = context_for_file(&path);
         let view = upstreams_view(&ctx.state, RegistryType::Rpm).expect("rpm view");
         let add_keys: Vec<&str> = view.add_fields.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(add_keys, vec!["group", "url", "auth"]);
+        assert_eq!(
+            add_keys,
+            vec!["group", "url", "auth", "name", "ignore_version", "explicit"]
+        );
         let body = patch(&[
             ("group", Value::String("fedora".to_string())),
             (
@@ -4175,10 +5274,39 @@ mod tests {
         assert_eq!(view.groups.len(), 1);
         assert_eq!(view.groups[0].name.as_deref(), Some("fedora"));
         assert_eq!(view.groups[0].entries.len(), 2);
+        assert!(view.sources.is_empty());
+        assert!(view.source_names.is_empty());
+        assert!(view.rules.is_empty());
+        assert_eq!(view.groups[0].entries[0].name, "rpm.example");
+        assert_eq!(view.groups[0].entries[1].name, "mirror.example");
+        assert!(!view.groups[0].entries[0].ignore_version);
+        assert!(!view.groups[0].entries[0].explicit);
         assert_eq!(
             view.groups[0].entries[1].auth.as_deref(),
             Some(CREDENTIAL_MASK)
         );
+        update_upstream(
+            &ctx.state,
+            RegistryType::Rpm,
+            Some("fedora"),
+            1,
+            &patch(&[
+                ("name", Value::String("mirror".to_string())),
+                ("ignore_version", Value::Bool(true)),
+                ("explicit", Value::Bool(true)),
+            ]),
+        )
+        .await
+        .expect("update rpm flags");
+        let saved = saved_config(&path);
+        let fedora = saved.rpm.proxies.get("fedora").expect("fedora repo");
+        assert_eq!(fedora.entries()[1].name(), Some("mirror"));
+        assert!(fedora.entries()[1].ignore_version());
+        assert!(fedora.entries()[1].explicit());
+        let view = upstreams_view(&ctx.state, RegistryType::Rpm).expect("rpm view");
+        assert_eq!(view.groups[0].entries[1].name, "mirror");
+        assert!(view.groups[0].entries[1].ignore_version);
+        assert!(view.groups[0].entries[1].explicit);
         reorder_upstreams(&ctx.state, RegistryType::Rpm, Some("fedora"), &[1, 0])
             .await
             .expect("reorder rpm");
@@ -4226,6 +5354,10 @@ mod tests {
         let view = upstreams_view(&ctx.state, RegistryType::Deb).expect("deb view");
         assert_eq!(view.groups.len(), 1);
         assert_eq!(view.groups[0].name.as_deref(), Some("debian"));
+        assert_eq!(view.groups[0].entries.len(), 1);
+        assert_eq!(view.groups[0].entries[0].name, "deb.example");
+        assert!(!view.groups[0].entries[0].ignore_version);
+        assert!(!view.groups[0].entries[0].explicit);
         remove_upstream(&ctx.state, RegistryType::Deb, Some("debian"), 0)
             .await
             .expect("remove deb");
@@ -4334,7 +5466,6 @@ mod tests {
         let _lock = crate::test_env::env_lock();
         let content = [
             "[npm]",
-            "upstream_selection = \"order\"",
             "",
             "[[npm.proxies]]",
             "url = \"https://a.example/npm\"",
@@ -4357,6 +5488,16 @@ mod tests {
         let saved = saved_config(&path);
         let urls: Vec<&str> = saved.npm.proxies.iter().map(|entry| entry.url()).collect();
         assert_eq!(urls, vec!["https://b.example/npm", "https://a.example/npm"]);
+        assert_eq!(
+            saved.npm.source_order.as_deref(),
+            Some(
+                ["local", "b.example", "a.example"]
+                    .map(str::to_string)
+                    .as_slice()
+            )
+        );
+        let view = upstreams_view(&ctx.state, RegistryType::Npm).expect("view");
+        assert_eq!(view.source_names, vec!["local", "b.example", "a.example"]);
     }
 
     #[tokio::test]
@@ -4990,6 +6131,527 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn source_view_shows_saved_order_flags_and_rules() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "# header comment",
+            "[cargo]",
+            "# order comment",
+            "source_order = [\"beta\", \"local\", \"alpha\"]",
+            "",
+            "[[cargo.package_sources]]",
+            "pattern = \"foo/*\"",
+            "sources = [\"alpha\", \"local\"]",
+            "",
+            "[[cargo.proxies]]",
+            "url = \"https://a.example\"",
+            "name = \"alpha\"",
+            "ignore_version = true",
+            "",
+            "[[cargo.proxies]]",
+            "url = \"https://b.example\"",
+            "name = \"beta\"",
+            "explicit = true",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.cargo.proxy = Some("https://crates.io".to_string());
+            cfg.cargo.proxies = Vec::new();
+            cfg.cargo.source_order = None;
+            cfg.cargo.package_sources = Vec::new();
+        });
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert!(view.supported);
+        assert!(view.pending_restart);
+        assert_eq!(view.source_names, vec!["beta", "local", "alpha"]);
+        assert_eq!(view.sources.len(), 3);
+        let beta = &view.sources[0];
+        assert_eq!(beta.name, "beta");
+        assert!(!beta.local);
+        assert_eq!(beta.url.as_deref(), Some("https://b.example"));
+        assert!(beta.auth.is_none());
+        assert!(!beta.ignore_version);
+        assert!(beta.explicit);
+        assert_eq!(beta.upstream_index, Some(1));
+        assert_eq!(beta.extra, Value::Object(Map::new()));
+        let local = &view.sources[1];
+        assert_eq!(local.name, "local");
+        assert!(local.local);
+        assert!(local.url.is_none());
+        assert!(local.ignore_version);
+        assert!(!local.explicit);
+        assert_eq!(local.upstream_index, None);
+        let alpha = &view.sources[2];
+        assert_eq!(alpha.name, "alpha");
+        assert_eq!(alpha.url.as_deref(), Some("https://a.example"));
+        assert!(alpha.ignore_version);
+        assert!(!alpha.explicit);
+        assert_eq!(alpha.upstream_index, Some(0));
+        assert_eq!(view.rules.len(), 1);
+        assert_eq!(view.rules[0].index, 0);
+        assert_eq!(view.rules[0].pattern, "foo/*");
+        assert_eq!(view.rules[0].sources, vec!["alpha", "local"]);
+        assert!(view.groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_update_rename_remove_sync_source_references() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "# keep comment",
+            "[cargo]",
+            "source_order = [\"beta\", \"local\", \"alpha\"]",
+            "",
+            "[[cargo.package_sources]]",
+            "pattern = \"foo/*\"",
+            "sources = [\"alpha\", \"local\"]",
+            "",
+            "[[cargo.proxies]]",
+            "url = \"https://a.example\"",
+            "name = \"alpha\"",
+            "",
+            "[[cargo.proxies]]",
+            "url = \"https://b.example\"",
+            "name = \"beta\"",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let body = patch(&[
+            ("url", Value::String("https://c.example".to_string())),
+            ("auth", Value::String("u:p".to_string())),
+            ("name", Value::String("gamma".to_string())),
+            ("ignore_version", Value::Bool(true)),
+            ("explicit", Value::Bool(true)),
+        ]);
+        let applied = add_upstream(&ctx.state, RegistryType::Cargo, None, &body)
+            .await
+            .expect("add");
+        assert!(applied.restart_required);
+        let saved = saved_config(&path);
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "beta".to_string(),
+                "local".to_string(),
+                "alpha".to_string(),
+                "gamma".to_string()
+            ])
+        );
+        let entries = saved.cargo.upstreams();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].name(), Some("gamma"));
+        assert_eq!(entries[2].auth(), Some("u:p"));
+        assert!(entries[2].ignore_version());
+        assert!(entries[2].explicit());
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains("# keep comment"), "{written}");
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert!(view.pending_restart);
+        assert_eq!(view.source_names, vec!["beta", "local", "alpha", "gamma"]);
+        let gamma = &view.sources[3];
+        assert_eq!(gamma.name, "gamma");
+        assert_eq!(gamma.url.as_deref(), Some("https://c.example"));
+        assert_eq!(gamma.auth.as_deref(), Some(CREDENTIAL_MASK));
+        assert!(gamma.ignore_version);
+        assert!(gamma.explicit);
+        assert_eq!(gamma.upstream_index, Some(2));
+
+        // Renaming an upstream rewrites source_order and package_sources references.
+        update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            0,
+            &patch(&[("name", Value::String("delta".to_string()))]),
+        )
+        .await
+        .expect("rename");
+        let saved = saved_config(&path);
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "beta".to_string(),
+                "local".to_string(),
+                "delta".to_string(),
+                "gamma".to_string()
+            ])
+        );
+        assert_eq!(saved.cargo.upstreams()[0].name(), Some("delta"));
+        assert_eq!(saved.cargo.package_sources.len(), 1);
+        assert_eq!(
+            saved.cargo.package_sources[0].sources,
+            vec!["delta", "local"]
+        );
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.source_names, vec!["beta", "local", "delta", "gamma"]);
+
+        // Editing the flags keeps the order and rule references untouched.
+        update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            1,
+            &patch(&[
+                ("ignore_version", Value::Bool(true)),
+                ("explicit", Value::Bool(true)),
+            ]),
+        )
+        .await
+        .expect("flags");
+        let saved = saved_config(&path);
+        let entries = saved.cargo.upstreams();
+        assert!(entries[1].ignore_version());
+        assert!(entries[1].explicit());
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "beta".to_string(),
+                "local".to_string(),
+                "delta".to_string(),
+                "gamma".to_string()
+            ])
+        );
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert!(view.sources[0].ignore_version);
+        assert!(view.sources[0].explicit);
+        assert_eq!(view.sources[0].name, "beta");
+
+        // A blank credential keeps the stored one and is not a change.
+        let before = fs::read_to_string(&path).expect("read");
+        let applied = update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            1,
+            &patch(&[("auth", Value::String("   ".to_string()))]),
+        )
+        .await
+        .expect("blank auth");
+        assert!(!applied.restart_required);
+        assert_eq!(applied.message, "No changes.");
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            0,
+            &patch(&[("auth", Value::String("new:pass".to_string()))]),
+        )
+        .await
+        .expect("replace auth");
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.upstreams()[0].auth(), Some("new:pass"));
+
+        // Duplicate and reserved names are refused and leave the file unchanged.
+        let before = fs::read_to_string(&path).expect("read");
+        let err = update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            2,
+            &patch(&[("name", Value::String("beta".to_string()))]),
+        )
+        .await
+        .expect_err("duplicate name");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            2,
+            &patch(&[("name", Value::String("local".to_string()))]),
+        )
+        .await
+        .expect_err("reserved local");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+
+        // Clearing the explicit name returns the source to its derived URL host name.
+        update_upstream(
+            &ctx.state,
+            RegistryType::Cargo,
+            None,
+            2,
+            &patch(&[("name", Value::String(String::new()))]),
+        )
+        .await
+        .expect("clear name");
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.upstreams()[2].name(), None);
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "beta".to_string(),
+                "local".to_string(),
+                "delta".to_string(),
+                "c.example".to_string()
+            ])
+        );
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.sources[3].name, "c.example");
+
+        // Removing an upstream drops it from source_order and rules; a rule left with no
+        // sources is removed entirely.
+        add_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            "bar/*",
+            &["delta".to_string()],
+        )
+        .await
+        .expect("rule");
+        remove_upstream(&ctx.state, RegistryType::Cargo, None, 0)
+            .await
+            .expect("remove");
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.upstreams().len(), 2);
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "beta".to_string(),
+                "local".to_string(),
+                "c.example".to_string()
+            ])
+        );
+        assert_eq!(saved.cargo.package_sources.len(), 1);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "foo/*");
+        assert_eq!(saved.cargo.package_sources[0].sources, vec!["local"]);
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains("# keep comment"), "{written}");
+    }
+
+    #[tokio::test]
+    async fn reorder_sources_moves_local_and_rejects_bad_names() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "[cargo]",
+            "# order comment",
+            "source_order = [\"local\", \"a.example\", \"b.example\"]",
+            "proxies = [\"https://a.example\", \"https://b.example\"]",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.source_names, vec!["local", "a.example", "b.example"]);
+        assert!(!view.pending_restart);
+
+        let moved = [
+            "a.example".to_string(),
+            "b.example".to_string(),
+            "local".to_string(),
+        ];
+        let applied = reorder_sources(&ctx.state, RegistryType::Cargo, &moved)
+            .await
+            .expect("move local");
+        assert!(applied.restart_required);
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.source_order, Some(moved.to_vec()));
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains("# order comment"), "{written}");
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.source_names, vec!["a.example", "b.example", "local"]);
+        assert!(view.pending_restart);
+        assert_eq!(view.sources[2].name, "local");
+        assert!(view.sources[2].local);
+        assert_eq!(view.sources[2].upstream_index, None);
+
+        let applied = reorder_sources(&ctx.state, RegistryType::Cargo, &moved)
+            .await
+            .expect("same order");
+        assert!(!applied.restart_required);
+        let before = fs::read_to_string(&path).expect("read");
+        for names in [
+            vec!["a.example".to_string(), "b.example".to_string()],
+            vec![
+                "local".to_string(),
+                "a.example".to_string(),
+                "b.example".to_string(),
+                "ghost".to_string(),
+            ],
+            vec![
+                "local".to_string(),
+                "local".to_string(),
+                "a.example".to_string(),
+            ],
+        ] {
+            let err = reorder_sources(&ctx.state, RegistryType::Cargo, &names)
+                .await
+                .expect_err("invalid names");
+            assert_eq!(err.status(), 422);
+            assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        }
+        let err = reorder_sources(&ctx.state, RegistryType::Rpm, &["x".to_string()])
+            .await
+            .expect_err("rpm has no source_order");
+        assert_eq!(err.status(), 422);
+
+        // Reordering the written upstream list keeps local at its current source_order slot.
+        reorder_upstreams(&ctx.state, RegistryType::Cargo, None, &[1, 0])
+            .await
+            .expect("reorder upstreams");
+        let saved = saved_config(&path);
+        let entries = saved.cargo.upstreams();
+        let urls: Vec<&str> = entries.iter().map(|e| e.url()).collect();
+        assert_eq!(urls, vec!["https://b.example", "https://a.example"]);
+        assert_eq!(
+            saved.cargo.source_order,
+            Some(vec![
+                "b.example".to_string(),
+                "a.example".to_string(),
+                "local".to_string()
+            ])
+        );
+        let applied = reorder_upstreams(&ctx.state, RegistryType::Cargo, None, &[0, 1])
+            .await
+            .expect("identity reorder");
+        assert!(!applied.restart_required);
+        assert_eq!(applied.message, "No changes.");
+    }
+
+    #[tokio::test]
+    async fn package_rules_add_remove_and_validate() {
+        let _lock = crate::test_env::env_lock();
+        let content = [
+            "# rules comment",
+            "[cargo]",
+            "proxies = [\"https://a.example\"]",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.source_names, vec!["local", "a.example"]);
+        assert!(view.rules.is_empty());
+
+        add_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            "foo/*",
+            &["local".to_string(), "a.example".to_string()],
+        )
+        .await
+        .expect("add rule");
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.package_sources.len(), 1);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "foo/*");
+        assert_eq!(
+            saved.cargo.package_sources[0].sources,
+            vec!["local", "a.example"]
+        );
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains("# rules comment"), "{written}");
+        assert!(written.contains("[[cargo.package_sources]]"), "{written}");
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert!(view.pending_restart);
+        assert_eq!(view.rules.len(), 1);
+        assert_eq!(view.rules[0].index, 0);
+        assert_eq!(view.rules[0].pattern, "foo/*");
+        assert_eq!(view.rules[0].sources, vec!["local", "a.example"]);
+
+        add_package_rule(&ctx.state, RegistryType::Cargo, "*", &["local".to_string()])
+            .await
+            .expect("second rule");
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.package_sources.len(), 2);
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.rules.len(), 2);
+        assert_eq!(view.rules[1].index, 1);
+        assert_eq!(view.rules[1].pattern, "*");
+
+        remove_package_rule(&ctx.state, RegistryType::Cargo, 0)
+            .await
+            .expect("remove rule");
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.package_sources.len(), 1);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "*");
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.rules.len(), 1);
+        assert_eq!(view.rules[0].index, 0);
+        let err = remove_package_rule(&ctx.state, RegistryType::Cargo, 5)
+            .await
+            .expect_err("out of range");
+        assert_eq!(err.status(), 404);
+
+        let before = fs::read_to_string(&path).expect("read");
+        let err = add_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            "   ",
+            &["local".to_string()],
+        )
+        .await
+        .expect_err("empty pattern");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = add_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            "x/*",
+            &["ghost".to_string()],
+        )
+        .await
+        .expect_err("unknown source");
+        assert_eq!(err.status(), 422);
+        assert!(
+            err.errors()
+                .iter()
+                .any(|error| error.contains("unknown source name")),
+            "{:?}",
+            err.errors()
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = add_package_rule(&ctx.state, RegistryType::Cargo, "x/*", &[])
+            .await
+            .expect_err("empty sources");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = add_package_rule(&ctx.state, RegistryType::Rpm, "*", &["local".to_string()])
+            .await
+            .expect_err("rpm has no rules");
+        assert_eq!(err.status(), 422);
+    }
+
+    #[tokio::test]
+    async fn legacy_source_mode_key_is_not_exposed_or_rewritten() {
+        let _lock = crate::test_env::env_lock();
+        let legacy_key = concat!("upstream", "_selection");
+        let legacy_line = format!("{legacy_key} = \"highest_version\"");
+        let content = [
+            "[cargo]",
+            legacy_line.as_str(),
+            "proxies = [\"https://a.example\"]",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.source_names, vec!["local", "a.example"]);
+        let serialized = serde_json::to_string(&view).expect("serialize");
+        assert!(!serialized.contains("selection"), "{serialized}");
+        add_package_rule(&ctx.state, RegistryType::Cargo, "*", &["local".to_string()])
+            .await
+            .expect("rule");
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(
+            written.contains(&format!("{legacy_key} = \"highest_version\"")),
+            "{written}"
+        );
+        assert!(
+            !written.contains(&format!("{legacy_key} = \"order\"")),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
     async fn pending_registries_enable_can_revert_to_running_value() {
         let _lock = crate::test_env::env_lock();
         let _enable_env = EnvGuard::unset("NORA_REGISTRIES_ENABLE");
@@ -5046,56 +6708,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_upstream_selection_can_revert_to_running_value() {
+    async fn pending_source_order_can_revert_to_running_value() {
         let _lock = crate::test_env::env_lock();
-        let _selection_env = EnvGuard::unset("NORA_CARGO_UPSTREAM_SELECTION");
         let _proxies_env = EnvGuard::unset("NORA_CARGO_PROXIES");
-        let content = "[cargo]\nupstream_selection = \"highest_version\"\n";
+        let content = "[cargo]\nsource_order = [\"crates.io\", \"local\"]\n";
         let (_dir, path) = config_dir(content);
         let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
-        // Match the file's default crates.io upstream so only the selection is pending.
+        // Match the file's default crates.io upstream so only the order is pending.
         let ctx = create_test_context_with_config(|cfg| {
             cfg.cargo.proxy = Some("https://crates.io".to_string());
+            cfg.cargo.source_order = None;
         });
         let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
-        assert_eq!(view.selection, "highest_version");
+        assert_eq!(view.source_names, vec!["crates.io", "local"]);
         assert!(view.pending_restart);
 
-        // Selecting the mode already shown is a no-op.
-        let applied = set_selection(
+        // Saving the order already shown is a no-op.
+        let applied = reorder_sources(
             &ctx.state,
             RegistryType::Cargo,
-            UpstreamSelection::HighestVersion,
+            &["crates.io".to_string(), "local".to_string()],
         )
         .await
-        .expect("same selection");
+        .expect("same order");
         assert!(!applied.restart_required);
         assert_eq!(applied.message, "No changes.");
         assert_eq!(fs::read_to_string(&path).expect("read"), content);
 
-        // Reverting to the running order mode writes the file and clears pending_restart.
-        let applied = set_selection(&ctx.state, RegistryType::Cargo, UpstreamSelection::Order)
-            .await
-            .expect("revert selection");
+        // Reverting to the running order writes the file and clears pending_restart.
+        let applied = reorder_sources(
+            &ctx.state,
+            RegistryType::Cargo,
+            &["local".to_string(), "crates.io".to_string()],
+        )
+        .await
+        .expect("revert order");
         assert!(applied.restart_required);
         let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
-        assert_eq!(view.selection, "order");
+        assert_eq!(view.source_names, vec!["local", "crates.io"]);
         assert!(!view.pending_restart);
         let saved = saved_config(&path);
         assert_eq!(
-            saved.upstream_selection_of(RegistryType::Cargo),
-            UpstreamSelection::Order
+            saved.cargo.source_order,
+            Some(vec!["local".to_string(), "crates.io".to_string()])
         );
         let written = fs::read_to_string(&path).expect("read");
-        assert!(
-            written.contains("upstream_selection = \"order\""),
-            "{written}"
-        );
+        assert!(written.contains("source_order"), "{written}");
 
-        // Re-selecting the now-saved order mode is a no-op again.
-        let applied = set_selection(&ctx.state, RegistryType::Cargo, UpstreamSelection::Order)
-            .await
-            .expect("same order selection");
+        // Saving the now-saved order is a no-op again.
+        let applied = reorder_sources(
+            &ctx.state,
+            RegistryType::Cargo,
+            &["local".to_string(), "crates.io".to_string()],
+        )
+        .await
+        .expect("same order");
         assert!(!applied.restart_required);
         assert_eq!(fs::read_to_string(&path).expect("read"), written);
     }

@@ -3,9 +3,11 @@
 
 //! Upstream ranking shared by every proxy format.
 //!
-//! `order` keeps the configured precedence and never asks an extra upstream. `highest_version`
-//! probes every candidate's version list concurrently, ranks them, and caches the ranking under
-//! (registry, coordinate) with single-flight so concurrent requests share one round of probes.
+//! Every candidate with a URL is probed concurrently for the highest version it lists, and the
+//! ranking is cached under (registry, coordinate) with single-flight so concurrent requests share
+//! one round of probes. Anchor sources (the built-in `local` source and upstreams with
+//! `ignore_version`) keep their source-order position; the non-anchor sources between anchors are
+//! ranked by version.
 
 use crate::metrics::UPSTREAM_SELECTION_TOTAL;
 use crate::proxy_coalesce::{follower_budget, InflightMap};
@@ -14,7 +16,6 @@ use crate::upstream_client::UpstreamError;
 use crate::AppState;
 use futures::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -22,36 +23,6 @@ use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Which upstream answers a coordinate when several are configured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum UpstreamSelection {
-    /// Configured order (the default): behavior is unchanged and no extra upstream is asked.
-    #[default]
-    Order,
-    /// The upstream whose version list has the highest version wins; ties and unparseable
-    /// versions fall back to the configured order.
-    HighestVersion,
-}
-
-impl UpstreamSelection {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Order => "order",
-            Self::HighestVersion => "highest_version",
-        }
-    }
-
-    /// Parse the setting (TOML value or environment override).
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "order" => Some(Self::Order),
-            "highest_version" => Some(Self::HighestVersion),
-            _ => None,
-        }
-    }
-}
 
 /// What one candidate's metadata probe said about its version list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +37,19 @@ pub(crate) enum ProbeOutcome {
     Failed,
 }
 
-/// A refusal of the egress guard, as the final error of [`rank_upstreams`].
+/// One candidate source for the anchored ranker.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RankCandidate<'a> {
+    pub name: &'a str,
+    /// "None" = the locally hosted "local" source (its availability comes from
+    /// "local_present"; it is never probed).
+    pub url: Option<&'a str>,
+    /// Anchor sources ("local" or an upstream with "ignore_version = true") do not take part
+    /// in version comparison and stay at their source-order position.
+    pub anchor: bool,
+}
+
+/// A refusal of the egress guard, as the final error of [`rank_candidates`].
 pub(crate) fn refused_error(upstream_url: &str) -> UpstreamError {
     let host = crate::url_userinfo::written_host(upstream_url).unwrap_or_default();
     UpstreamError::Refused(crate::upstream_client::Refusal {
@@ -126,20 +109,44 @@ fn ranking_max(registry: RegistryType, versions: &[String]) -> Option<String> {
     best.map(str::to_string)
 }
 
-pub(crate) fn rank(registry: RegistryType, candidates: &[(usize, Option<String>)]) -> Vec<usize> {
-    let mut sorted: Vec<(usize, Option<String>)> = candidates.to_vec();
-    sorted.sort_unstable_by(|(a_index, a_version), (b_index, b_version)| {
-        match (a_version, b_version) {
-            (Some(a), Some(b)) => ranking_compare(registry, a, b)
-                .map(|ord| ord.reverse())
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| a_index.cmp(b_index)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => a_index.cmp(b_index),
+fn compare_ranked(
+    registry: RegistryType,
+    (a_index, a_version): &(usize, Option<String>),
+    (b_index, b_version): &(usize, Option<String>),
+) -> Ordering {
+    match (a_version, b_version) {
+        (Some(a), Some(b)) => ranking_compare(registry, a, b)
+            .map(|ord| ord.reverse())
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a_index.cmp(b_index)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a_index.cmp(b_index),
+    }
+}
+
+/// Rank candidates in segment order: anchor entries stay fixed at their written positions,
+/// and each run of non-anchor entries between anchors is ranked by version (highest first,
+/// known before unknown, equal/incomparable and unknown by their original index). Anchor
+/// entries are never compared by version.
+pub(crate) fn rank_anchored(
+    registry: RegistryType,
+    entries: &[(usize, Option<String>, bool)],
+) -> Vec<usize> {
+    let mut ranked = Vec::with_capacity(entries.len());
+    let mut segment: Vec<(usize, Option<String>)> = Vec::new();
+    for (index, version, anchor) in entries {
+        if *anchor {
+            segment.sort_unstable_by(|a, b| compare_ranked(registry, a, b));
+            ranked.extend(segment.drain(..).map(|(index, _)| index));
+            ranked.push(*index);
+        } else {
+            segment.push((*index, version.clone()));
         }
-    });
-    sorted.into_iter().map(|(index, _)| index).collect()
+    }
+    segment.sort_unstable_by(|a, b| compare_ranked(registry, a, b));
+    ranked.extend(segment.into_iter().map(|(index, _)| index));
+    ranked
 }
 
 const MAX_RANK_CACHE_ENTRIES: usize = 4096;
@@ -227,13 +234,22 @@ impl Default for RankCache {
     }
 }
 
-fn fingerprint(registry: RegistryType, upstreams: &[&str]) -> u64 {
+fn candidates_fingerprint(
+    registry: RegistryType,
+    candidates: &[RankCandidate<'_>],
+    local_present: bool,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
+    // Domain separator so a future fingerprint change cannot collide with this one.
+    "rank_candidates".hash(&mut hasher);
     registry.hash(&mut hasher);
-    upstreams.len().hash(&mut hasher);
-    for url in upstreams {
-        url.hash(&mut hasher);
+    candidates.len().hash(&mut hasher);
+    for candidate in candidates {
+        candidate.name.hash(&mut hasher);
+        candidate.url.hash(&mut hasher);
+        candidate.anchor.hash(&mut hasher);
     }
+    local_present.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -260,20 +276,21 @@ fn proxy_timeout_secs(config: &crate::config::Config, registry: RegistryType) ->
     }
 }
 
-fn record_selection(registry: RegistryType, mode: UpstreamSelection, ranked: &[usize]) {
+fn record_selection(registry: RegistryType, ranked: &[usize]) {
     let outcome = match ranked.first() {
         None => "none",
         Some(0) => "winner",
         Some(_) => "fallback",
     };
     UPSTREAM_SELECTION_TOTAL
-        .with_label_values(&[registry.as_str(), mode.as_str(), outcome])
+        .with_label_values(&[registry.as_str(), outcome])
         .inc();
 }
 
-async fn compute_rank<F, Fut>(
+async fn compute_rank_candidates<F, Fut>(
     registry: RegistryType,
-    upstreams: &[&str],
+    candidates: &[RankCandidate<'_>],
+    local_present: bool,
     probe: &F,
 ) -> Result<Vec<usize>, crate::upstream_client::Refusal>
 where
@@ -281,41 +298,60 @@ where
     Fut: Future<Output = Result<ProbeOutcome, UpstreamError>>,
 {
     let mut pending = FuturesUnordered::new();
-    for (index, url) in upstreams.iter().enumerate() {
-        let future = probe(index, (*url).to_string());
-        pending.push(async move { (index, future.await) });
+    for (index, candidate) in candidates.iter().enumerate() {
+        if let Some(url) = candidate.url {
+            let future = probe(index, url.to_string());
+            let anchor = candidate.anchor;
+            pending.push(async move { (index, anchor, future.await) });
+        }
     }
-    let mut candidates: Vec<(usize, Option<String>)> = Vec::new();
-    while let Some((index, result)) = pending.next().await {
+    let mut entries: Vec<(usize, Option<String>, bool)> = Vec::new();
+    if local_present {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if candidate.url.is_none() {
+                // The local source is always an anchor: its position is its source-order slot.
+                entries.push((index, None, true));
+            }
+        }
+    }
+    while let Some((index, anchor, result)) = pending.next().await {
         match result {
             Err(UpstreamError::Refused(refusal)) => return Err(refusal),
             Err(_) => {}
             Ok(ProbeOutcome::Missing | ProbeOutcome::Failed) => {}
-            Ok(ProbeOutcome::Unknown) => candidates.push((index, None)),
+            Ok(ProbeOutcome::Unknown) => entries.push((index, None, anchor)),
             Ok(ProbeOutcome::Versions(versions)) => {
-                let best = ranking_max(registry, &versions);
-                candidates.push((index, best));
+                let best = if anchor {
+                    None
+                } else {
+                    ranking_max(registry, &versions)
+                };
+                entries.push((index, best, anchor));
             }
         }
     }
-    candidates.sort_unstable_by_key(|(index, _)| *index);
-    Ok(rank(registry, &candidates))
+    entries.sort_unstable_by_key(|(index, _, _)| *index);
+    Ok(rank_anchored(registry, &entries))
 }
 
-/// Rank the configured upstreams of `registry` for `coordinate`.
+/// Rank candidate sources of "registry" for "coordinate" under the anchored model.
 ///
-/// In `order` mode, or with at most one candidate, this returns `(0..n)` without touching the
-/// cache or calling `probe` — zero extra upstream requests. In `highest_version` mode, a cached
-/// ranking is reused until its TTL; a miss probes every candidate concurrently under single-flight.
-/// A guard refusal (`Err(UpstreamError::Refused)`) is final and never cached. `probe` receives the
-/// candidate's index in `upstreams` and its URL (owned, so the returned future need not borrow).
-/// The probe's own fetch owns its timeout and circuit breaker, keyed with
-/// `BreakerScope::upstream(registry, url)`; the shared ranker never calls an upstream itself.
-pub(crate) async fn rank_upstreams<F, Fut>(
+/// Every candidate with a URL is probed concurrently (local candidates with no URL are never
+/// probed); "Missing"/"Failed" candidates are excluded, "Unknown" is kept as an unknown
+/// version, and a guard refusal ("Err(UpstreamError::Refused)") is final and never cached.
+/// Anchor candidates stay fixed at their source-order position; between anchors, non-anchor
+/// candidates sort by highest version (known before unknown, ties by candidate index).
+/// The local candidate is included at its anchor position only when "local_present" is true.
+/// The returned indices are positions in "candidates", in ranked order. Empty input returns
+/// empty. Rankings are cached under TTL + capacity + single-flight in "state.upstream_ranks";
+/// the fingerprint covers registry, the candidate names/URLs/anchor flags and "local_present".
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rank_candidates<F, Fut>(
     state: &AppState,
     registry: RegistryType,
     coordinate: &str,
-    upstreams: &[&str],
+    candidates: &[RankCandidate<'_>],
+    local_present: bool,
     ttl: Duration,
     negative_ttl: Duration,
     probe: F,
@@ -324,20 +360,18 @@ where
     F: Fn(usize, String) -> Fut,
     Fut: Future<Output = Result<ProbeOutcome, UpstreamError>>,
 {
-    let mode = state.config.upstream_selection_of(registry);
-    let count = upstreams.len();
-    if mode == UpstreamSelection::Order || count <= 1 {
-        let ranked: Vec<usize> = (0..count).collect();
-        record_selection(registry, mode, &ranked);
-        return Ok(ranked);
+    let count = candidates.len();
+    if count == 0 {
+        record_selection(registry, &[]);
+        return Ok(Vec::new());
     }
-    let fingerprint = fingerprint(registry, upstreams);
+    let fingerprint = candidates_fingerprint(registry, candidates, local_present);
     let key = RankKey {
         registry,
         coordinate: coordinate.to_string(),
     };
     if let Some(ranked) = state.upstream_ranks.lookup(&key, fingerprint, count) {
-        record_selection(registry, mode, &ranked);
+        record_selection(registry, &ranked);
         return Ok(ranked);
     }
     let flight_key = format!("{}:{fingerprint:016x}:{coordinate}", registry.as_str());
@@ -350,7 +384,7 @@ where
             let key = key.clone();
             let probe = &probe;
             async move {
-                match compute_rank(registry, upstreams, probe).await {
+                match compute_rank_candidates(registry, candidates, local_present, probe).await {
                     Ok(ranked) => {
                         let write_ttl = if ranked.is_empty() { negative_ttl } else { ttl };
                         cache.store(key, &ranked, fingerprint, write_ttl);
@@ -363,7 +397,7 @@ where
         .await;
     let outcome = match coalesced {
         Some(outcome) => outcome,
-        None => match compute_rank(registry, upstreams, &probe).await {
+        None => match compute_rank_candidates(registry, candidates, local_present, &probe).await {
             Ok(ranked) => {
                 let write_ttl = if ranked.is_empty() { negative_ttl } else { ttl };
                 state
@@ -376,119 +410,265 @@ where
     };
     match outcome {
         RankOutcome::Ranked(ranked) => {
-            record_selection(registry, mode, &ranked);
+            record_selection(registry, &ranked);
             Ok(ranked)
         }
         RankOutcome::Refused(refusal) => {
-            record_selection(registry, mode, &[]);
+            record_selection(registry, &[]);
             Err(UpstreamError::Refused(refusal))
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     #[test]
-    fn rank_prefers_higher_version_then_written_order() {
-        let candidates = vec![
-            (0, Some("1.0.0".to_string())),
-            (1, Some("2.0.0".to_string())),
-            (2, Some("2.0.0".to_string())),
-            (3, None),
-            (4, Some("1.5.0".to_string())),
-            (5, None),
-        ];
-        assert_eq!(rank(RegistryType::Npm, &candidates), vec![1, 2, 4, 0, 3, 5]);
+    fn rank_cache_is_bounded() {
+        let cache = RankCache::new();
+        for index in 0..(MAX_RANK_CACHE_ENTRIES + 100) {
+            cache.store(
+                RankKey {
+                    registry: RegistryType::Npm,
+                    coordinate: format!("pkg-{index}"),
+                },
+                &[0],
+                index as u64,
+                Duration::from_secs(60),
+            );
+        }
+        let len = cache.entries.lock().len();
+        assert!(
+            len <= MAX_RANK_CACHE_ENTRIES,
+            "cache grew past its cap: {len}"
+        );
+    }
+
+    fn rank_candidate<'a>(name: &'a str, url: Option<&'a str>, anchor: bool) -> RankCandidate<'a> {
+        RankCandidate { name, url, anchor }
     }
 
     #[test]
-    fn rank_orders_known_before_unknown_and_ties_by_index() {
-        let candidates = vec![
-            (7, None),
-            (2, Some("1.0.0".to_string())),
-            (5, None),
-            (4, Some("1.0.0".to_string())),
+    fn rank_anchored_sorts_within_segments_and_fixes_anchors() {
+        let entries = vec![
+            (0, Some("1.0.0".to_string()), false),
+            (1, Some("2.0.0".to_string()), false),
+            (2, None, true),
+            (3, Some("3.0.0".to_string()), false),
+            (4, Some("1.5.0".to_string()), false),
+            (5, Some("9.0.0".to_string()), true),
+            (6, None, false),
+            (7, Some("2.0.0".to_string()), false),
         ];
-        // Known versions sort before unknown versions; equal versions keep the written order.
-        assert_eq!(rank(RegistryType::Docker, &candidates), vec![2, 4, 5, 7]);
+        assert_eq!(
+            rank_anchored(RegistryType::Npm, &entries),
+            vec![1, 0, 2, 3, 4, 5, 7, 6]
+        );
+    }
+
+    #[test]
+    fn rank_anchored_ties_by_index_unknown_last_and_empty_input() {
+        let entries = vec![
+            (5, Some("1.0.0".to_string()), false),
+            (2, Some("1.0.0".to_string()), false),
+            (3, Some("1.0.0".to_string()), true),
+            (7, None, false),
+            (1, Some("2.0.0".to_string()), false),
+        ];
+        assert_eq!(
+            rank_anchored(RegistryType::Docker, &entries),
+            vec![2, 5, 3, 1, 7]
+        );
+        assert!(rank_anchored(RegistryType::Npm, &[]).is_empty());
+    }
+
+    #[test]
+    fn rank_anchored_does_not_compare_across_anchors() {
+        let entries = vec![
+            (0, Some("1.0.0".to_string()), false),
+            (1, Some("2.0.0".to_string()), false),
+            (2, None, true),
+            (3, Some("9.0.0".to_string()), false),
+            (4, Some("3.0.0".to_string()), false),
+        ];
+        assert_eq!(
+            rank_anchored(RegistryType::Npm, &entries),
+            vec![1, 0, 2, 3, 4]
+        );
     }
 
     #[tokio::test]
-    async fn order_mode_never_calls_probe() {
+    async fn rank_candidates_ranks_segments_and_skips_probing_local() {
         let context = crate::test_helpers::create_test_context_with_config(|_| {});
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&calls);
-        let ranked = rank_upstreams(
+        let candidates = [
+            rank_candidate("a", Some("https://a.example"), false),
+            rank_candidate("b", Some("https://b.example"), false),
+            rank_candidate("local", None, true),
+            rank_candidate("c", Some("https://c.example"), false),
+            rank_candidate("d", Some("https://d.example"), false),
+        ];
+        let seen: Arc<std::sync::Mutex<Vec<(usize, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probed = Arc::clone(&seen);
+        let ranked = rank_candidates(
             &context.state,
-            RegistryType::Npm,
-            "lodash",
-            &["https://a.example", "https://b.example"],
+            RegistryType::Cargo,
+            "serde",
+            &candidates,
+            true,
             Duration::from_secs(30),
             Duration::from_secs(5),
-            move |_index, _url| {
-                let seen = Arc::clone(&seen);
+            move |index, url| {
+                let probed = Arc::clone(&probed);
                 async move {
-                    seen.fetch_add(1, AtomicOrdering::SeqCst);
-                    Ok(ProbeOutcome::Unknown)
+                    probed.lock().unwrap().push((index, url));
+                    Ok(match index {
+                        0 => ProbeOutcome::Versions(vec!["1.0.0".to_string()]),
+                        1 => ProbeOutcome::Versions(vec!["2.0.0".to_string()]),
+                        3 => ProbeOutcome::Versions(vec!["3.0.0".to_string()]),
+                        _ => ProbeOutcome::Versions(vec!["1.5.0".to_string()]),
+                    })
                 }
             },
         )
         .await
-        .expect("order mode never fails");
-        assert_eq!(ranked, vec![0, 1]);
-        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        .expect("ranked");
+        assert_eq!(ranked, vec![1, 0, 2, 3, 4]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "local must not be probed");
+        assert!(seen.iter().all(|(index, _)| *index != 2));
+        assert!(seen
+            .iter()
+            .any(|(index, url)| *index == 0 && url == "https://a.example"));
     }
 
     #[tokio::test]
-    async fn highest_version_probes_once_then_serves_the_cache() {
-        let context = crate::test_helpers::create_test_context_with_config(|cfg| {
-            cfg.cargo.upstream_selection = UpstreamSelection::HighestVersion;
-        });
-        let calls = Arc::new(AtomicUsize::new(0));
-        let probe_calls = Arc::clone(&calls);
-        let probe = move |index: usize, _url: String| {
-            let probe_calls = Arc::clone(&probe_calls);
-            async move {
-                probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
-                if index == 0 {
-                    Ok(ProbeOutcome::Versions(vec!["1.0.0".to_string()]))
-                } else {
-                    Ok(ProbeOutcome::Versions(vec!["2.0.0".to_string()]))
-                }
-            }
-        };
-        let first = rank_upstreams(
+    async fn rank_candidates_excludes_unavailable_and_honors_local_present() {
+        let context = crate::test_helpers::create_test_context_with_config(|_| {});
+        let candidates = [
+            rank_candidate("a", Some("https://a.example"), false),
+            rank_candidate("b", Some("https://b.example"), false),
+            rank_candidate("local", None, true),
+            rank_candidate("c", Some("https://c.example"), false),
+        ];
+        let ranked = rank_candidates(
+            &context.state,
+            RegistryType::Npm,
+            "pkg",
+            &candidates,
+            true,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            |index: usize, _url: String| async move {
+                Ok(match index {
+                    0 => ProbeOutcome::Missing,
+                    1 => ProbeOutcome::Failed,
+                    3 => ProbeOutcome::Unknown,
+                    _ => ProbeOutcome::Failed,
+                })
+            },
+        )
+        .await
+        .expect("ranked");
+        assert_eq!(ranked, vec![2, 3]);
+
+        let ranked = rank_candidates(
+            &context.state,
+            RegistryType::Npm,
+            "pkg2",
+            &candidates,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            |index: usize, _url: String| async move {
+                Ok(match index {
+                    3 => ProbeOutcome::Unknown,
+                    _ => ProbeOutcome::Missing,
+                })
+            },
+        )
+        .await
+        .expect("ranked");
+        assert_eq!(ranked, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn rank_candidates_keeps_ignore_version_upstream_at_its_anchor() {
+        let context = crate::test_helpers::create_test_context_with_config(|_| {});
+        let candidates = [
+            rank_candidate("a", Some("https://a.example"), false),
+            rank_candidate("mirror", Some("https://mirror.example"), true),
+            rank_candidate("b", Some("https://b.example"), false),
+            rank_candidate("c", Some("https://c.example"), false),
+        ];
+        let ranked = rank_candidates(
             &context.state,
             RegistryType::Cargo,
             "serde",
-            &["https://a.example", "https://b.example"],
+            &candidates,
+            false,
             Duration::from_secs(30),
             Duration::from_secs(5),
-            probe,
+            |index: usize, _url: String| async move {
+                Ok(match index {
+                    0 => ProbeOutcome::Versions(vec!["1.0.0".to_string()]),
+                    1 => ProbeOutcome::Versions(vec!["99.0.0".to_string()]),
+                    2 => ProbeOutcome::Versions(vec!["2.0.0".to_string()]),
+                    _ => ProbeOutcome::Versions(vec!["3.0.0".to_string()]),
+                })
+            },
+        )
+        .await
+        .expect("ranked");
+        assert_eq!(ranked, vec![0, 1, 3, 2]);
+    }
+
+    #[tokio::test]
+    async fn rank_candidates_cache_is_keyed_by_candidate_identity() {
+        let context = crate::test_helpers::create_test_context_with_config(|_| {});
+        let calls = Arc::new(AtomicUsize::new(0));
+        let candidates = [
+            rank_candidate("a", Some("https://a.example"), false),
+            rank_candidate("b", Some("https://b.example"), false),
+        ];
+        let make_probe = || {
+            let calls = Arc::clone(&calls);
+            move |index: usize, _url: String| {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(if index == 0 {
+                        ProbeOutcome::Versions(vec!["1.0.0".to_string()])
+                    } else {
+                        ProbeOutcome::Versions(vec!["2.0.0".to_string()])
+                    })
+                }
+            }
+        };
+        let first = rank_candidates(
+            &context.state,
+            RegistryType::Cargo,
+            "serde",
+            &candidates,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            make_probe(),
         )
         .await
         .expect("ranked");
         assert_eq!(first, vec![1, 0]);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
-        let probe_calls = Arc::clone(&calls);
-        let second = rank_upstreams(
+        let second = rank_candidates(
             &context.state,
             RegistryType::Cargo,
             "serde",
-            &["https://a.example", "https://b.example"],
+            &candidates,
+            false,
             Duration::from_secs(30),
             Duration::from_secs(5),
-            move |_index, _url| {
-                let probe_calls = Arc::clone(&probe_calls);
-                async move {
-                    probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
-                    Ok(ProbeOutcome::Failed)
-                }
-            },
+            make_probe(),
         )
         .await
         .expect("cached");
@@ -498,52 +678,66 @@ mod tests {
             2,
             "cache hit must not probe"
         );
-    }
 
-    #[tokio::test]
-    async fn missing_and_failed_candidates_are_excluded_and_unknown_is_kept() {
-        let context = crate::test_helpers::create_test_context_with_config(|cfg| {
-            cfg.npm.upstream_selection = UpstreamSelection::HighestVersion;
-        });
-        let ranked = rank_upstreams(
+        let anchor_variant = [
+            rank_candidate("a", Some("https://a.example"), true),
+            rank_candidate("b", Some("https://b.example"), false),
+        ];
+        let third = rank_candidates(
             &context.state,
-            RegistryType::Npm,
-            "pkg",
-            &[
-                "https://missing.example",
-                "https://failed.example",
-                "https://unknown.example",
-                "https://known.example",
-            ],
+            RegistryType::Cargo,
+            "serde",
+            &anchor_variant,
+            false,
             Duration::from_secs(30),
             Duration::from_secs(5),
-            |index, _url| async move {
-                Ok(match index {
-                    0 => ProbeOutcome::Missing,
-                    1 => ProbeOutcome::Failed,
-                    2 => ProbeOutcome::Unknown,
-                    _ => ProbeOutcome::Versions(vec!["3.0.0".to_string()]),
-                })
-            },
+            make_probe(),
         )
         .await
         .expect("ranked");
-        assert_eq!(ranked, vec![3, 2]);
+        assert_eq!(third, vec![0, 1]);
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            4,
+            "changed candidate anchor must re-probe"
+        );
+
+        let fourth = rank_candidates(
+            &context.state,
+            RegistryType::Cargo,
+            "serde",
+            &candidates,
+            true,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            make_probe(),
+        )
+        .await
+        .expect("ranked");
+        assert_eq!(fourth, vec![1, 0]);
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            6,
+            "changed local_present must re-probe"
+        );
     }
 
     #[tokio::test]
-    async fn refused_probe_is_final_and_not_cached() {
-        let context = crate::test_helpers::create_test_context_with_config(|cfg| {
-            cfg.cargo.upstream_selection = UpstreamSelection::HighestVersion;
-        });
+    async fn rank_candidates_refusal_is_final_and_not_cached() {
+        let context = crate::test_helpers::create_test_context_with_config(|_| {});
+        let candidates = [
+            rank_candidate("a", Some("https://a.example"), false),
+            rank_candidate("b", Some("https://b.example"), false),
+        ];
         let calls = Arc::new(AtomicUsize::new(0));
         for _ in 0..2 {
             let probe_calls = Arc::clone(&calls);
-            let error = rank_upstreams(
+            let error = rank_candidates(
                 &context.state,
                 RegistryType::Cargo,
                 "serde",
-                &["https://a.example", "https://b.example"],
+                &candidates,
+                false,
                 Duration::from_secs(30),
                 Duration::from_secs(5),
                 move |index, url| {
@@ -568,44 +762,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rank_cache_is_bounded() {
-        let cache = RankCache::new();
-        for index in 0..(MAX_RANK_CACHE_ENTRIES + 100) {
-            cache.store(
-                RankKey {
-                    registry: RegistryType::Npm,
-                    coordinate: format!("pkg-{index}"),
-                },
-                &[0],
-                index as u64,
-                Duration::from_secs(60),
-            );
-        }
-        let len = cache.entries.lock().len();
-        assert!(
-            len <= MAX_RANK_CACHE_ENTRIES,
-            "cache grew past its cap: {len}"
-        );
-    }
+    #[tokio::test]
+    async fn rank_candidates_empty_input_and_zero_ttl() {
+        let context = crate::test_helpers::create_test_context_with_config(|_| {});
+        let empty = rank_candidates(
+            &context.state,
+            RegistryType::Cargo,
+            "none",
+            &[],
+            true,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            |_index: usize, _url: String| async move { Ok(ProbeOutcome::Unknown) },
+        )
+        .await
+        .expect("empty input");
+        assert!(empty.is_empty());
 
-    #[test]
-    fn selection_modes_parse_and_serialize() {
-        let config: Config =
-            toml::from_str("[cargo]\nupstream_selection = \"highest_version\"\n").unwrap();
+        let candidates = [rank_candidate("a", Some("https://a.example"), false)];
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let probe_calls = Arc::clone(&calls);
+            let ranked = rank_candidates(
+                &context.state,
+                RegistryType::Cargo,
+                "serde",
+                &candidates,
+                false,
+                Duration::ZERO,
+                Duration::ZERO,
+                move |_index, _url| {
+                    let probe_calls = Arc::clone(&probe_calls);
+                    async move {
+                        probe_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        Ok(ProbeOutcome::Unknown)
+                    }
+                },
+            )
+            .await
+            .expect("ranked");
+            assert_eq!(ranked, vec![0]);
+        }
         assert_eq!(
-            config.cargo.upstream_selection,
-            UpstreamSelection::HighestVersion
+            calls.load(AtomicOrdering::SeqCst),
+            2,
+            "ttl 0 must not cache"
         );
-        assert_eq!(UpstreamSelection::default(), UpstreamSelection::Order);
-        assert_eq!(
-            UpstreamSelection::parse("order"),
-            Some(UpstreamSelection::Order)
-        );
-        assert_eq!(
-            UpstreamSelection::parse("highest_version"),
-            Some(UpstreamSelection::HighestVersion)
-        );
-        assert_eq!(UpstreamSelection::parse("newest"), None);
     }
 }

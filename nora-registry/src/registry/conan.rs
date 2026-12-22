@@ -29,15 +29,18 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
+use crate::config::{ProxyEntry, UpstreamAuth};
 use crate::registry::{
     origin_identity, proxy_fetch, proxy_fetch_conditional, proxy_fetch_text, read_validators,
     record_origin, recorded_origin, write_validators, ProxyError, Revalidation, UpstreamMiss,
     Validators,
 };
 use crate::registry_type::RegistryType;
+use crate::sources::{candidates_for_config, sources_for_config};
 use crate::upstream_client::UpstreamError;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -137,13 +140,11 @@ async fn search(
     }
 
     // No upstream when the operator switched it off: nothing beyond what is stored is searched.
-    let ups = configured_upstreams(&state);
+    let ups = search_upstreams(&state);
     if ups.is_empty() {
         return with_json(br#"{"results":[]}"#.to_vec());
     }
     let encoded_query = encode_search_query(&query);
-    let highest = state.config.upstream_selection_of(RegistryType::Conan)
-        == UpstreamSelection::HighestVersion;
     let mut miss = UpstreamMiss::default();
     let mut failed = false;
     for up in &ups {
@@ -159,7 +160,7 @@ async fn search(
             up.auth().map(UpstreamAuth::Basic),
             None,
             &state.circuit_breaker,
-            breaker_scope(highest, RegistryType::Conan, up),
+            BreakerScope::upstream(RegistryType::Conan, up.url()),
         )
         .await
         {
@@ -992,12 +993,13 @@ async fn fetch_binary_ranked(
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = state.config.upstream_selection_of(RegistryType::Conan)
-        == UpstreamSelection::HighestVersion;
     let order = match ordered_candidates(state, &ups, package_name, storage_key).await {
         Ok(order) => order,
         Err(response) => return response,
     };
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut miss = UpstreamMiss::default();
     let mut failed = false;
     for index in order {
@@ -1009,7 +1011,7 @@ async fn fetch_binary_ranked(
             Duration::from_secs(timeout_secs),
             up.auth().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            breaker_scope(highest, RegistryType::Conan, up),
+            BreakerScope::upstream(RegistryType::Conan, up.url()),
         )
         .await
         {
@@ -1037,20 +1039,10 @@ async fn fetch_binary_ranked(
                     .audit
                     .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
 
-                if highest {
-                    if let Err(e) = state.storage.put(storage_key, &bytes).await {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan: failed to cache file");
-                    } else if let Err(e) =
-                        record_origin(&state.storage, storage_key, up.url()).await
-                    {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan: failed to record file origin");
-                    }
-                } else {
-                    state.spawn_cache_immutable(
-                        "conan",
-                        storage_key.to_string(),
-                        Bytes::from(bytes.clone()),
-                    );
+                if let Err(e) = state.storage.put(storage_key, &bytes).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan: failed to cache file");
+                } else if let Err(e) = record_origin(&state.storage, storage_key, up.url()).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan: failed to record file origin");
                 }
                 let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
                     state.config.curation.conan.quarantine.as_ref().or(state
@@ -1118,17 +1110,17 @@ async fn fetch_and_cache_json(
             None => StatusCode::NOT_FOUND.into_response(),
         };
     }
-    let highest = state.config.upstream_selection_of(RegistryType::Conan)
-        == UpstreamSelection::HighestVersion;
     let order = match ordered_candidates(state, ups, package_name, storage_key).await {
         Ok(order) => order,
         Err(response) => return response,
     };
-    let recorded = if highest {
-        recorded_origin(&state.storage, storage_key).await
-    } else {
-        None
-    };
+    if order.is_empty() {
+        return match cached {
+            Some(data) => with_json(data.to_vec()),
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    let recorded = recorded_origin(&state.storage, storage_key).await;
     let cached_validators = if state.config.conan.revalidate {
         read_validators(&state.storage, storage_key)
             .await
@@ -1140,7 +1132,7 @@ async fn fetch_and_cache_json(
     let mut failed = false;
     for &index in &order {
         let up = &ups[index];
-        let send_validators = !highest
+        let send_validators = recorded.is_none()
             || recorded.as_deref() == Some(origin_identity(RegistryType::Conan, up.url()).as_str());
         let validators = if send_validators {
             cached_validators.clone()
@@ -1156,7 +1148,7 @@ async fn fetch_and_cache_json(
             up.auth().map(UpstreamAuth::Basic),
             &validators,
             &state.circuit_breaker,
-            breaker_scope(highest, RegistryType::Conan, up),
+            BreakerScope::upstream(RegistryType::Conan, up.url()),
         )
         .await
         {
@@ -1185,21 +1177,10 @@ async fn fetch_and_cache_json(
                     .inc_by(body.len() as u64);
                 state.metrics.record_download("conan");
                 state.metrics.record_cache_hit("conan");
-                if highest {
-                    if let Err(e) = state.storage.put(storage_key, &body).await {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to refresh metadata");
-                    } else if let Err(e) =
-                        record_origin(&state.storage, storage_key, up.url()).await
-                    {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
-                    }
-                } else {
-                    let storage = state.storage.clone();
-                    let key_clone = storage_key.to_string();
-                    let bump = body.clone();
-                    state.cache_writes.spawn("conan", async move {
-                        let _ = storage.put(&key_clone, &bump).await;
-                    });
+                if let Err(e) = state.storage.put(storage_key, &body).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to refresh metadata");
+                } else if let Err(e) = record_origin(&state.storage, storage_key, up.url()).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
                 }
                 return with_json(body.to_vec());
             }
@@ -1217,26 +1198,13 @@ async fn fetch_and_cache_json(
                     .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
 
                 let raw = Bytes::from(body);
-                if highest {
-                    if let Err(e) = state.storage.put(storage_key, &raw).await {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to cache metadata");
-                    } else {
-                        if let Err(e) = record_origin(&state.storage, storage_key, up.url()).await {
-                            tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
-                        }
-                        write_validators(&state.storage, storage_key, &validators).await;
-                    }
+                if let Err(e) = state.storage.put(storage_key, &raw).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to cache metadata");
                 } else {
-                    let storage = state.storage.clone();
-                    let key_clone = storage_key.to_string();
-                    let raw_for_cache = raw.clone();
-                    state.cache_writes.spawn("conan", async move {
-                        if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
-                            tracing::warn!(key = %key_clone, error = ?e, "conan proxy: failed to cache metadata");
-                            return;
-                        }
-                        write_validators(&storage, &key_clone, &validators).await;
-                    });
+                    if let Err(e) = record_origin(&state.storage, storage_key, up.url()).await {
+                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
+                    }
+                    write_validators(&state.storage, storage_key, &validators).await;
                 }
                 return with_json(raw.to_vec());
             }
@@ -1305,12 +1273,13 @@ async fn fetch_and_cache_immutable_json(
     if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = state.config.upstream_selection_of(RegistryType::Conan)
-        == UpstreamSelection::HighestVersion;
     let order = match immutable_candidates(state, ups, package_name, storage_key).await {
         Ok(order) => order,
         Err(response) => return response,
     };
+    if order.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut miss = UpstreamMiss::default();
     let mut failed = false;
     for index in order {
@@ -1323,7 +1292,7 @@ async fn fetch_and_cache_immutable_json(
             up.auth().map(UpstreamAuth::Basic),
             None,
             &state.circuit_breaker,
-            breaker_scope(highest, RegistryType::Conan, up),
+            BreakerScope::upstream(RegistryType::Conan, up.url()),
         )
         .await
         {
@@ -1340,20 +1309,10 @@ async fn fetch_and_cache_immutable_json(
                     .audit
                     .log(AuditEntry::new("proxy_fetch", "proxy", "", "conan", ""));
 
-                if highest {
-                    if let Err(e) = state.storage.put(storage_key, text.as_bytes()).await {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to cache metadata");
-                    } else if let Err(e) =
-                        record_origin(&state.storage, storage_key, up.url()).await
-                    {
-                        tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
-                    }
-                } else {
-                    state.spawn_cache_immutable(
-                        "conan",
-                        storage_key.to_string(),
-                        Bytes::from(text.clone()),
-                    );
+                if let Err(e) = state.storage.put(storage_key, text.as_bytes()).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to cache metadata");
+                } else if let Err(e) = record_origin(&state.storage, storage_key, up.url()).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "conan proxy: failed to record metadata origin");
                 }
                 return with_json(text.into_bytes());
             }
@@ -1403,29 +1362,23 @@ async fn extract_conan_publish_date(
     crate::curation::parse_iso8601_to_unix(date_str)
 }
 
-/// The configured upstreams in written order, empty when the operator switched proxying off.
+/// The configured upstreams in written order (indices match the format's effective list).
 fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
-    state
-        .config
-        .conan
-        .upstreams()
-        .into_iter()
-        .filter(|up| !up.url().trim().is_empty())
-        .collect()
+    state.config.conan.upstreams()
 }
 
-/// The breaker scope: in `highest_version` mode an upstream's own breaker, in `order` mode the
-/// format's shared breaker as before.
-fn breaker_scope<'a>(
-    highest: bool,
-    registry: RegistryType,
-    up: &'a ProxyEntry,
-) -> BreakerScope<'a> {
-    if highest {
-        BreakerScope::upstream(registry, up.url())
-    } else {
-        BreakerScope::from(registry)
-    }
+/// Upstreams for a search request without a package coordinate: every non-explicit source in
+/// effective source order.
+fn search_upstreams(state: &AppState) -> Vec<ProxyEntry> {
+    let ups = configured_upstreams(state);
+    sources_for_config(&state.config, RegistryType::Conan)
+        .into_iter()
+        .filter(|source| !source.explicit)
+        .filter_map(|source| source.upstream_index)
+        .filter_map(|index| ups.get(index))
+        .filter(|up| !up.url().trim().is_empty())
+        .cloned()
+        .collect()
 }
 
 /// Rank cache TTLs from `metadata_ttl`: zero when it is not positive (every request probes),
@@ -1532,85 +1485,112 @@ async fn probe_package(
     last
 }
 
-/// The configured upstream indices ranked for package `name`; in `order` mode this is the
-/// configured order and asks no upstream.
+/// The candidate upstream indices ranked for package `name` under the anchored source model.
+/// Returns indices into `ups`; empty means no upstream candidate remains.
 async fn ranked_order(
     state: &AppState,
     ups: &[ProxyEntry],
     name: &str,
 ) -> Result<Vec<usize>, Response> {
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let sources = candidates_for_config(&state.config, RegistryType::Conan, name);
+    let candidate_indices: Vec<Option<usize>> = sources
+        .iter()
+        .map(|source| {
+            source
+                .upstream_index
+                .filter(|&index| ups.get(index).is_some_and(|up| !up.url().trim().is_empty()))
+        })
+        .collect();
+    let present: Vec<usize> = candidate_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    if present.len() == 1 {
+        // One candidate: skip the probe; the fetch itself reports its outcome.
+        return Ok(present
+            .iter()
+            .filter_map(|&i| candidate_indices[i])
+            .collect());
+    }
+    let cand_urls: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.map(|i| ups[i].url().to_string()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
     let (ttl, negative_ttl) = rank_ttls(state);
-    match rank_upstreams(
+    let probe_name = name.to_string();
+    let ranked = match rank_candidates(
         state,
         RegistryType::Conan,
         name,
-        &urls,
+        &cands,
+        false,
         ttl,
         negative_ttl,
         |index, _url| {
             let state = state.clone();
-            let up = ups[index].clone();
-            let name = name.to_string();
-            async move { probe_package(&state, &up, &name).await }
+            let up = candidate_indices
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|raw| ups.get(raw))
+                .cloned();
+            let name = probe_name.clone();
+            async move {
+                let Some(up) = up else {
+                    return Ok(ProbeOutcome::Missing);
+                };
+                probe_package(&state, &up, &name).await
+            }
         },
     )
     .await
     {
-        Ok(ranked) => Ok(ranked),
+        Ok(ranked) => ranked,
         Err(UpstreamError::Refused(_)) => {
-            Err(UpstreamMiss::of(&ProxyError::Refused).response("conan", name))
+            return Err(UpstreamMiss::of(&ProxyError::Refused).response("conan", name));
         }
         Err(e) => {
             tracing::debug!(error = ?e, name, "Conan upstream ranking failed");
-            Err(StatusCode::BAD_GATEWAY.into_response())
+            return Err(StatusCode::BAD_GATEWAY.into_response());
         }
-    }
-}
-
-/// Candidates to walk: the ranking, or every upstream in configured order when none ranked.
-fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
+    };
     if ranked.is_empty() {
-        (0..count).collect()
-    } else {
-        ranked
+        return Ok(present
+            .iter()
+            .filter_map(|&i| candidate_indices[i])
+            .collect());
     }
+    Ok(ranked
+        .into_iter()
+        .filter_map(|candidate| candidate_indices.get(candidate).copied().flatten())
+        .collect())
 }
 
-/// Indices to ask for a request whose object is recorded at `key`: the recorded upstream first
-/// while it answers in `highest_version` mode, then the ranking.
+/// Indices to ask for an object: the anchored ranking of the candidate sources (or the
+/// candidates in written order when none ranked, so failures match the upstreams actually asked).
 async fn ordered_candidates(
     state: &AppState,
     ups: &[ProxyEntry],
     name: &str,
-    key: &str,
+    _key: &str,
 ) -> Result<Vec<usize>, Response> {
-    let highest = state.config.upstream_selection_of(RegistryType::Conan)
-        == UpstreamSelection::HighestVersion;
-    let ranked = if highest {
-        ranked_order(state, ups, name).await?
-    } else {
-        Vec::new()
-    };
-    let mut order = candidate_order(ranked, ups.len());
-    if highest {
-        if let Some(recorded) = recorded_origin(&state.storage, key).await {
-            if let Some(pos) = order.iter().position(|&index| {
-                origin_identity(RegistryType::Conan, ups[index].url()) == recorded
-            }) {
-                let chosen = order[pos];
-                let mut reordered = Vec::with_capacity(order.len());
-                reordered.push(chosen);
-                reordered.extend(order.iter().copied().filter(|&index| index != chosen));
-                order = reordered;
-            }
-        }
-    }
-    Ok(order)
+    ranked_order(state, ups, name).await
 }
 
-/// The candidates for an immutable object: the recorded upstream first when one is recorded,
-/// then the ranking; no provenance means the rank itself.
+/// The candidates for an immutable object: the same anchored ranking as metadata.
 async fn immutable_candidates(
     state: &AppState,
     ups: &[ProxyEntry],
@@ -1773,7 +1753,7 @@ mod tests {
     // ── multi-upstream selection ──────────────────────────────────────────
 
     mod multi_upstream {
-        use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+        use crate::config::{Proxy, ProxyEntry};
         use crate::test_helpers::{
             body_bytes, create_test_context_with_config, send, upstream_paths,
         };
@@ -1884,20 +1864,37 @@ mod tests {
             a: &MockServer,
             b: &MockServer,
             auth_b: Option<&str>,
-            selection: UpstreamSelection,
         ) -> crate::test_helpers::TestContext {
             let entry_b = match auth_b {
                 Some(credential) => ProxyEntry::Full(Proxy {
                     url: b.uri(),
                     auth: Some(crate::secrets::ProtectedString::new(credential.into())),
+                    ..Default::default()
                 }),
                 None => ProxyEntry::Simple(b.uri()),
             };
             let entries = vec![ProxyEntry::Simple(a.uri()), entry_b];
+            ctx_with_proxies(entries, Vec::new())
+        }
+
+        fn named(up: &MockServer, name: &str, ignore_version: bool, explicit: bool) -> ProxyEntry {
+            ProxyEntry::Full(Proxy {
+                url: up.uri(),
+                name: Some(name.to_string()),
+                ignore_version,
+                explicit,
+                ..Default::default()
+            })
+        }
+
+        fn ctx_with_proxies(
+            entries: Vec<ProxyEntry>,
+            rules: Vec<crate::config::PackageSourceRule>,
+        ) -> crate::test_helpers::TestContext {
             create_test_context_with_config(move |cfg| {
                 cfg.conan.enabled = true;
                 cfg.conan.proxies = entries;
-                cfg.conan.upstream_selection = selection;
+                cfg.conan.package_sources = rules;
             })
         }
 
@@ -1905,7 +1902,7 @@ mod tests {
         async fn conan_highest_version_upstream_wins() {
             let a = mount_conan_upstream("a", &["1.0.0"], None).await;
             let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1922,7 +1919,7 @@ mod tests {
         async fn conan_equal_versions_keep_written_order() {
             let a = mount_conan_upstream("a", &["1.0.0"], None).await;
             let b = mount_conan_upstream("b", &["1.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1939,7 +1936,7 @@ mod tests {
         async fn conan_unparseable_versions_keep_written_order() {
             let a = mount_conan_upstream("a", &["dev-main"], None).await;
             let b = mount_conan_upstream("b", &["dev-main"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1956,7 +1953,7 @@ mod tests {
         async fn conan_missing_version_falls_back_to_next_upstream() {
             let a = mount_conan_upstream("a", &["3.0.0"], None).await;
             let b = mount_conan_upstream("b", &["1.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1990,7 +1987,7 @@ mod tests {
             )
             .await;
             let b = mount_conan_upstream("b", &["1.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -2008,7 +2005,7 @@ mod tests {
             let a = mount_conan_upstream("a", &["1.0.0"], None).await;
             let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
             let a_uri = a.uri();
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -2031,12 +2028,7 @@ mod tests {
             );
             let a = mount_conan_upstream("a", &["1.0.0"], None).await;
             let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], Some(&credential)).await;
-            let ctx = ctx(
-                &a,
-                &b,
-                Some("bot:s3cret"),
-                UpstreamSelection::HighestVersion,
-            );
+            let ctx = ctx(&a, &b, Some("bot:s3cret"));
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -2068,7 +2060,7 @@ mod tests {
         async fn conan_rank_is_probed_once_within_ttl() {
             let a = mount_conan_upstream("a", &["1.0.0"], None).await;
             let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -2106,10 +2098,16 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn conan_order_mode_asks_no_extra_upstream() {
+        async fn conan_ignore_version_sources_keep_written_order() {
             let a = mount_conan_upstream("a", &["1.0.0"], None).await;
             let b = mount_conan_upstream("b", &["2.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::Order);
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a, "alpha", true, false),
+                    named(&b, "beta", true, false),
+                ],
+                Vec::new(),
+            );
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -2120,10 +2118,190 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
             assert_eq!(json["x-tag"], "a");
-            assert!(
-                b.received_requests().await.unwrap_or_default().is_empty(),
-                "order mode asked a later upstream"
+            // Both anchors are probed for availability, but the written order decides the answer.
+            assert!(!b.received_requests().await.unwrap_or_default().is_empty());
+        }
+
+        #[tokio::test]
+        async fn conan_package_sources_limits_probing_and_serving() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["2.0.0"], None).await;
+            let rules = vec![crate::config::PackageSourceRule {
+                pattern: "zlib".to_string(),
+                sources: vec!["alpha".to_string()],
+            }];
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a, "alpha", false, false),
+                    named(&b, "beta", false, false),
+                ],
+                rules,
             );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+            assert!(b.received_requests().await.unwrap_or_default().is_empty());
+
+            let a2 = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b2 = mount_conan_upstream("b", &["2.0.0"], None).await;
+            let local_only = vec![crate::config::PackageSourceRule {
+                pattern: "zlib".to_string(),
+                sources: vec!["local".to_string()],
+            }];
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a2, "alpha", false, false),
+                    named(&b2, "beta", false, false),
+                ],
+                local_only,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+            assert!(b2.received_requests().await.unwrap_or_default().is_empty());
+        }
+
+        #[tokio::test]
+        async fn conan_explicit_source_only_asked_when_named() {
+            let a = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a, "alpha", false, false),
+                    named(&b, "private", false, true),
+                ],
+                Vec::new(),
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(b.received_requests().await.unwrap_or_default().is_empty());
+
+            let a2 = mount_conan_upstream("a", &["1.0.0"], None).await;
+            let b2 = mount_conan_upstream("b", &["1.0.0", "2.0.0"], None).await;
+            let rules = vec![crate::config::PackageSourceRule {
+                pattern: "zlib".to_string(),
+                sources: vec!["private".to_string()],
+            }];
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a2, "alpha", false, false),
+                    named(&b2, "private", false, true),
+                ],
+                rules,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/2.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+            assert!(!b2.received_requests().await.unwrap_or_default().is_empty());
+        }
+
+        #[tokio::test]
+        async fn conan_ignore_version_anchor_splits_version_comparison_segments() {
+            let alpha = mount_conan_upstream("alpha", &["1.0.0", "9.0.0"], None).await;
+            let beta = mount_conan_upstream("beta", &["1.0.0"], None).await;
+            let gamma = mount_conan_upstream("gamma", &["1.0.0", "2.0.0"], None).await;
+            let delta = mount_conan_upstream("delta", &["1.0.0", "5.0.0"], None).await;
+            let proxies = vec![
+                named(&alpha, "alpha", false, false),
+                named(&beta, "beta", true, false),
+                named(&gamma, "gamma", false, false),
+                named(&delta, "delta", false, false),
+            ];
+            let ctx = ctx_with_proxies(proxies, Vec::new());
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "alpha");
+
+            let alpha_missing = MockServer::start().await;
+            mount_get(
+                &alpha_missing,
+                "/v2/conans/search",
+                None,
+                ResponseTemplate::new(404),
+                None,
+            )
+            .await;
+            let beta2 = mount_conan_upstream("beta", &["1.0.0"], None).await;
+            let gamma2 = mount_conan_upstream("gamma", &["1.0.0", "2.0.0"], None).await;
+            let delta2 = mount_conan_upstream("delta", &["1.0.0", "5.0.0"], None).await;
+            let proxies = vec![
+                named(&alpha_missing, "alpha", false, false),
+                named(&beta2, "beta", true, false),
+                named(&gamma2, "gamma", false, false),
+                named(&delta2, "delta", false, false),
+            ];
+            let ctx = ctx_with_proxies(proxies, Vec::new());
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "beta");
+
+            let beta_missing = MockServer::start().await;
+            mount_get(
+                &beta_missing,
+                "/v2/conans/search",
+                None,
+                ResponseTemplate::new(404),
+                None,
+            )
+            .await;
+            let gamma3 = mount_conan_upstream("gamma", &["1.0.0", "2.0.0"], None).await;
+            let delta3 = mount_conan_upstream("delta", &["1.0.0", "5.0.0"], None).await;
+            let proxies = vec![
+                named(&alpha_missing, "alpha", false, false),
+                named(&beta_missing, "beta", true, false),
+                named(&gamma3, "gamma", false, false),
+                named(&delta3, "delta", false, false),
+            ];
+            let ctx = ctx_with_proxies(proxies, Vec::new());
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/conan/v2/conans/zlib/1.0.0/_/_/latest",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "delta");
         }
     }
 }

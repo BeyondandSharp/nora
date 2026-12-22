@@ -5,7 +5,7 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, AuthenticatedUser, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{npm_scope_of, UpstreamSelection};
+use crate::config::{npm_scope_of, NpmConfig, NpmProxyEntry, UpstreamAuth};
 use crate::metrics::{METADATA_CORRUPT_TOTAL, PACKUMENT_REBUILT_TOTAL};
 use crate::registry::{
     circuit_open_response, method_not_allowed, nora_base_url, proxy_fetch, proxy_fetch_conditional,
@@ -13,7 +13,10 @@ use crate::registry::{
     ProxyError, Revalidation, UpstreamMiss, Validators,
 };
 use crate::registry_type::RegistryType;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::sources::{candidates_for_config, Source};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -578,6 +581,18 @@ async fn handle_request(
     // #1055: in a scope owned by a private upstream, only what that owner delivered
     // (or what was published here) may be served from cache — never a copy cached
     // from another upstream before the scope had an owner.
+    let sources = npm_candidate_sources(&state, &package_name);
+    let local_first_source = sources.first().is_some_and(|source| source.local);
+    let early_published = if local_first_source {
+        None
+    } else {
+        Some(published_state(&state.storage, &package_name).await)
+    };
+    // Local is not first: a hosted project's cached file is its local source, not a proxy cache,
+    // so serving it before the upstreams would let local answer ahead of a higher-ranked source.
+    let delay_local_source = early_published
+        .as_ref()
+        .is_some_and(|published| !matches!(published, Published::No));
     let cache_trusted = match cached_copy_trusted(
         &state,
         &path,
@@ -592,6 +607,7 @@ async fn handle_request(
     };
     if is_tarball
         && cache_trusted
+        && !delay_local_source
         && headers.contains_key(header::RANGE)
         && matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off)
         && !crate::curation::integrity_applies(
@@ -678,48 +694,22 @@ async fn handle_request(
         }
         None => None,
     };
+    let mut delayed_local: Option<Bytes> = None;
     if let Some(data) = cached {
-        // Curation integrity verification (issue #189)
-        if let Some(response) = crate::curation::verify_integrity(
-            &state.curation().curation_engine,
-            crate::curation::RegistryType::Npm,
-            &package_name,
-            tarball_version.as_deref(),
-            &data,
-        ) {
-            return response;
-        }
-
-        state.metrics.record_download("npm");
-        state.metrics.record_cache_hit("npm");
-        state.activity.push(ActivityEntry::new(
-            ActionType::CacheHit,
-            package_name,
-            crate::registry_type::RegistryType::Npm,
-            "CACHE",
-        ));
-        state
-            .audit
-            .log(AuditEntry::new("cache_hit", "proxy", "", "npm", ""));
-        if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-            &state.digest_store,
-            "npm",
-            &data,
-            &q_mode,
-            q_secs,
-            "cache",
-            crate::digest_quarantine::first_seen_seed(
-                state.config.server.trust_upstream_dates,
+        if delay_local_source {
+            delayed_local = Some(data);
+        } else {
+            return serve_local_tarball_cache(
+                &state,
+                data,
+                &package_name,
+                tarball_version.as_deref(),
                 publish_date,
-            ),
-        ) {
-            return resp;
+                q_mode,
+                q_secs,
+            )
+            .await;
         }
-        let mut response = with_content_type(true, data).into_response();
-        response
-            .headers_mut()
-            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        return response;
     }
 
     // An internal package whose copy the store could not read is unavailable, not absent.
@@ -739,59 +729,107 @@ async fn handle_request(
         return response;
     }
 
-    // A tarball of a published package that NORA does not store is no version of it: the upstream
-    // is not asked, so what it has under the name is neither served nor stored beside the published
-    // versions (as for cargo, #1158). The packument lists the published versions only, so only a
-    // direct or locked URL gets here. When the published versions cannot be listed NORA cannot
-    // tell whether the name is its own: unavailable (503), the upstream not asked.
-    match published_state(&state.storage, &package_name).await {
-        Published::Yes(_) => return StatusCode::NOT_FOUND.into_response(),
-        Published::Unknown => {
-            return crate::registry::storage_unavailable(
-                "npm",
-                &format!("npm/{package_name}/versions/"),
-            )
+    // When local is first, a tarball of a published package that NORA does not store is no version
+    // of it: the upstream is not asked, so what it has under the name is neither served nor stored
+    // beside the published versions (as for cargo, #1158). When local is ordered after an upstream
+    // or excluded by a rule, the upstreams may answer instead (metadata and downloads both follow
+    // the ranking), and the local source remains a later fallback only when its rules include it.
+    let published = match early_published {
+        Some(published) => published,
+        None => match published_state(&state.storage, &package_name).await {
+            Published::Yes(_) => return StatusCode::NOT_FOUND.into_response(),
+            Published::Unknown => {
+                return crate::registry::storage_unavailable(
+                    "npm",
+                    &format!("npm/{package_name}/versions/"),
+                )
+            }
+            Published::No => Published::No,
+        },
+    };
+    let local_present =
+        sources.iter().any(|source| source.local) && !matches!(&published, Published::No);
+    let chain = match npm_rank_sources(&state, &package_name, &sources, local_present).await {
+        Ok(chain) => chain,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    let legacy_metadata_key = legacy_cache_key(&package_name);
+    let ask = TarballAsk::parse(&path);
+    let multi_upstream = sources
+        .iter()
+        .filter(|source| source.upstream_index.is_some())
+        .count()
+        > 1;
+    // A hosted project's tarball key holds its own content: an upstream's bytes are served but
+    // never cached over it, so the local source stays intact as the later fallback.
+    let cache_artifact = matches!(&published, Published::No);
+    let mut miss = UpstreamMiss::default();
+    let mut first_upstream = true;
+    for source_index in chain {
+        let Some(source) = sources.get(source_index) else {
+            continue;
+        };
+        if source.local {
+            if !local_present {
+                continue;
+            }
+            if matches!(&published, Published::Unknown) {
+                return crate::registry::storage_unavailable(
+                    "npm",
+                    &format!("npm/{package_name}/versions/"),
+                );
+            }
+            if let Some(data) = delayed_local.take() {
+                return serve_local_tarball_cache(
+                    &state,
+                    data,
+                    &package_name,
+                    tarball_version.as_deref(),
+                    publish_date,
+                    q_mode,
+                    q_secs,
+                )
+                .await;
+            }
+            continue;
         }
-        Published::No => {}
-    }
-
-    // --- Proxy fetch path ---
-    if state.config.upstream_selection_of(RegistryType::Npm) == UpstreamSelection::HighestVersion {
-        let legacy_metadata_key = legacy_cache_key(&package_name);
-        return proxy_tarball_ranked(
-            &state,
-            &path,
-            &key,
-            &package_name,
-            tarball_version.as_deref(),
-            is_tarball,
-            publish_date,
-            &legacy_metadata_key,
-        )
-        .await;
-    }
-    if let Some(upstream) = state.config.npm.route(&path) {
-        let proxy_url = upstream.url;
-        let ask = TarballAsk::parse(&path);
-        // Judged before the owner is asked anything: a copy whose trust cannot be told is not
-        // replaced from the owner (see `cached_copy_trusted`).
+        let Some(upstream) = npm_source_upstream(&state.config.npm, source) else {
+            continue;
+        };
+        let upstream_url = upstream.url;
         let trusted = match &ask {
-            Some(ask) => match trusted_copy(&state, ask.package()).await {
-                Ok(copy) => copy,
-                Err(e) => return trust_unknown(ask.package(), &e),
-            },
+            Some(ask) => {
+                let trusted_result = if multi_upstream {
+                    trusted_copy_for_candidate(
+                        &state,
+                        ask.package(),
+                        upstream_url,
+                        &legacy_metadata_key,
+                    )
+                    .await
+                } else {
+                    trusted_copy(&state, ask.package()).await
+                };
+                match trusted_result {
+                    Ok(copy) => copy,
+                    Err(e) => return trust_unknown(ask.package(), &e),
+                }
+            }
             None => None,
         };
-        let (url, fetched) = fetch_upstream_tarball(
+        let is_winner = first_upstream;
+        first_upstream = false;
+        let (url, fetched) = fetch_upstream_tarball_source(
             &state,
-            upstream.url,
-            upstream.auth,
             &path,
+            source_index,
             ask.as_ref(),
             trusted,
+            is_winner,
+            &sources,
+            local_present,
         )
         .await;
-
         match fetched {
             Ok(data) => {
                 return finish_tarball_response(
@@ -803,49 +841,117 @@ async fn handle_request(
                     &url,
                     data,
                     publish_date,
-                    proxy_url,
+                    upstream_url,
+                    cache_artifact,
                 )
                 .await;
             }
-            Err(ProxyError::CircuitOpen(reg)) => return circuit_open_response(&reg),
-            // The upstream answered "no such package": a real 404.
-            Err(ProxyError::NotFound) => {}
-            // The upstream is down or unreachable: a gateway failure, not a missing
-            // package — npm retries a 502 and reports E502 instead of E404 (#1055).
-            Err(
-                e @ (ProxyError::Upstream(_)
-                | ProxyError::Network(_)
-                | ProxyError::CredentialsRefused
-                | ProxyError::RateLimited { .. }
-                | ProxyError::Refused),
-            ) => {
-                tracing::warn!(registry = "npm", path = %path, error = ?e, "npm upstream failed, returning 502");
-                return StatusCode::BAD_GATEWAY.into_response();
+            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
+            Err(e) => {
+                tracing::debug!(
+                    registry = "npm",
+                    path = %path,
+                    upstream = upstream_url,
+                    error = ?e,
+                    "npm tarball upstream failed, trying next ranked upstream"
+                );
+                miss.record(&e);
             }
         }
     }
-
-    StatusCode::NOT_FOUND.into_response()
+    if local_present && matches!(&published, Published::Unknown) {
+        return crate::registry::storage_unavailable(
+            "npm",
+            &format!("npm/{package_name}/versions/"),
+        );
+    }
+    miss.response("npm", &path)
 }
 
-/// Fetch the tarball `ask` names from `upstream` where [`npm_links::tarball_step`] decides, with
-/// the upstream's credential: only for a version the owner's trusted packument (`trusted`, from
-/// [`trusted_copy`]) lists, that packument fetched again once when it does not (the version may be
-/// newer than the copy).
-/// Returns what the download is recorded as, with what it gave; `None` (no tarball of a version)
-/// and a version not listed are `NotFound` without a request for the tarball.
+/// Serve locally stored tarball bytes as a cache hit.
+#[allow(clippy::too_many_arguments)]
+async fn serve_local_tarball_cache(
+    state: &AppState,
+    data: Bytes,
+    package_name: &str,
+    tarball_version: Option<&str>,
+    publish_date: Option<i64>,
+    q_mode: crate::digest_quarantine::QuarantineMode,
+    q_secs: i64,
+) -> Response {
+    // Curation integrity verification (issue #189)
+    if let Some(response) = crate::curation::verify_integrity(
+        &state.curation().curation_engine,
+        crate::curation::RegistryType::Npm,
+        package_name,
+        tarball_version,
+        &data,
+    ) {
+        return response;
+    }
+    state.metrics.record_download("npm");
+    state.metrics.record_cache_hit("npm");
+    state.activity.push(ActivityEntry::new(
+        ActionType::CacheHit,
+        package_name.to_string(),
+        crate::registry_type::RegistryType::Npm,
+        "CACHE",
+    ));
+    state
+        .audit
+        .log(AuditEntry::new("cache_hit", "proxy", "", "npm", ""));
+    if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+        &state.digest_store,
+        "npm",
+        &data,
+        &q_mode,
+        q_secs,
+        "cache",
+        crate::digest_quarantine::first_seen_seed(
+            state.config.server.trust_upstream_dates,
+            publish_date,
+        ),
+    ) {
+        return resp;
+    }
+    let mut response = with_content_type(true, data).into_response();
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response
+}
+
+/// Fetch the tarball `ask` names from one source upstream where [`npm_links::tarball_step`]
+/// decides, with that upstream's credential: only for a version the owner's trusted packument
+/// (`trusted`, from [`trusted_copy`] / [`trusted_copy_for_candidate`]) lists, that packument
+/// fetched again once when it does not (the version may be newer than the copy). The winner
+/// refetches its packument through the ranked/recorded-source selection, which updates the cache;
+/// a later source's packument is read for its tarball link only and is never cached, so a losing
+/// upstream cannot take over the package's metadata.
 ///
 /// The credential goes as far as the upstream's origin, the redirects followed by
 /// [`fetch_following`].
-async fn fetch_upstream_tarball(
+#[allow(clippy::too_many_arguments)]
+async fn fetch_upstream_tarball_source(
     state: &AppState,
-    upstream: &str,
-    auth: Option<crate::config::UpstreamAuth<'_>>,
     path: &str,
+    source_index: usize,
     ask: Option<&TarballAsk<'_>>,
     trusted: Option<trusted::TrustedPackument>,
+    is_winner: bool,
+    sources: &[Source],
+    local_present: bool,
 ) -> (String, Result<Vec<u8>, ProxyError>) {
-    let at_upstream = format!("{}/{}", upstream.trim_end_matches('/'), path);
+    let Some(source) = sources.get(source_index) else {
+        return (path.to_string(), Err(ProxyError::NotFound));
+    };
+    let Some(upstream) = npm_source_upstream(&state.config.npm, source) else {
+        return (path.to_string(), Err(ProxyError::NotFound));
+    };
+    let upstream_url = upstream.url;
+    let upstream_auth = upstream.auth;
+    let upstream_scoped = upstream.scoped;
+    let at_upstream = format!("{}/{}", upstream_url.trim_end_matches('/'), path);
     let Some(ask) = ask else {
         return (at_upstream, Err(ProxyError::NotFound));
     };
@@ -855,7 +961,7 @@ async fn fetch_upstream_tarball(
     let step = |refetched| {
         npm_links::tarball_step(
             ask,
-            upstream,
+            upstream_url,
             &nora_npm_base,
             copy.as_deref(),
             refetched,
@@ -865,20 +971,51 @@ async fn fetch_upstream_tarball(
     let mut decided = step(None);
     if matches!(decided, TarballStep::Refetch) {
         let key = upstream_packument_key(ask.package());
-        let refetched = match refetch_metadata(
-            state,
-            ask.package(),
-            &key,
-            (key.as_str(), None),
-            true,
-            false,
-            None,
-        )
-        .await
-        {
-            Ok(doc) => Refetched::Packument(npm_links::listed_link(&doc, ask.version())),
-            Err(ProxyError::NotFound) => Refetched::NoPackument,
-            Err(e) => Refetched::Failed(e),
+        let refetched = if is_winner {
+            match refetch_metadata_plan(
+                state,
+                ask.package(),
+                &key,
+                (key.as_str(), None),
+                true,
+                false,
+                None,
+                sources,
+                local_present,
+            )
+            .await
+            {
+                Ok(doc) => Refetched::Packument(npm_links::listed_link(&doc, ask.version())),
+                Err(ProxyError::NotFound) => Refetched::NoPackument,
+                Err(e) => Refetched::Failed(e),
+            }
+        } else {
+            let url = format!("{}/{}", upstream_url.trim_end_matches('/'), ask.package());
+            match proxy_fetch(
+                metadata_client(state, upstream_scoped),
+                &url,
+                Duration::from_secs(state.config.npm.proxy_timeout),
+                upstream_auth,
+                &state.circuit_breaker,
+                BreakerScope::upstream(RegistryType::Npm, upstream_url),
+            )
+            .await
+            {
+                Ok(doc) => {
+                    match rewrite_for_nora(state, &doc, upstream_url, ask.package(), Links::Stored)
+                    {
+                        Some(rewritten) => {
+                            Refetched::Packument(npm_links::listed_link(&rewritten, ask.version()))
+                        }
+                        None => Refetched::NoPackument,
+                    }
+                }
+                Err(ProxyError::NotFound) => Refetched::NoPackument,
+                Err(ProxyError::Upstream(code)) if (400..500).contains(&code) => {
+                    Refetched::NoPackument
+                }
+                Err(e) => Refetched::Failed(e),
+            }
         };
         decided = step(Some(refetched));
     }
@@ -895,10 +1032,9 @@ async fn fetch_upstream_tarball(
             return (at_upstream, Err(ProxyError::NotFound));
         }
     };
-    let fetched = fetch_following(state, upstream, &asked, auth, &nora_npm_base).await;
+    let fetched = fetch_following(state, upstream_url, &asked, upstream_auth, &nora_npm_base).await;
     (named, fetched)
 }
-
 /// Finish an upstream tarball download: integrity check, sidecars, metrics, background cache
 /// with its origin, quarantine gate, and the served response.
 #[allow(clippy::too_many_arguments)]
@@ -912,6 +1048,7 @@ async fn finish_tarball_response(
     data: Vec<u8>,
     publish_date: Option<i64>,
     origin_url: &str,
+    cache_artifact: bool,
 ) -> Response {
     // The allowlist's pinned integrity holds on the first download too, before anything
     // is cached: the cache-hit branch checks the same rule.
@@ -926,15 +1063,17 @@ async fn finish_tarball_response(
             return response;
         }
     }
-    // Compute and store sha256
-    let hash = hex::encode(sha2::Sha256::digest(&data));
-    let hash_key = format!("{}.sha256", key);
-    let storage = state.storage.clone();
-    state.cache_writes.spawn("npm", async move {
-        if let Err(e) = storage.put(&hash_key, hash.as_bytes()).await {
-            tracing::warn!(key = %hash_key, error = ?e, "npm proxy: failed to cache hash sidecar");
-        }
-    });
+    if cache_artifact {
+        // Compute and store sha256
+        let hash = hex::encode(sha2::Sha256::digest(&data));
+        let hash_key = format!("{}.sha256", key);
+        let storage = state.storage.clone();
+        state.cache_writes.spawn("npm", async move {
+            if let Err(e) = storage.put(&hash_key, hash.as_bytes()).await {
+                tracing::warn!(key = %hash_key, error = ?e, "npm proxy: failed to cache hash sidecar");
+            }
+        });
+    }
 
     state.metrics.record_download("npm");
     state.metrics.record_cache_miss("npm");
@@ -948,21 +1087,23 @@ async fn finish_tarball_response(
         .audit
         .log(AuditEntry::new("proxy_fetch", "proxy", "", "npm", ""));
 
-    let data_to_cache = data.clone();
+    let data_to_cache = cache_artifact.then(|| data.clone());
     let data_to_serve = data;
-    // LOCK-SAFE: a tarball is immutable; no lock is held here.
-    // Cache in background, invalidate index AFTER write completes
-    let storage = state.storage.clone();
-    let key_clone = key.to_string();
-    let repo_index = Arc::clone(&state.repo_index);
-    let origin = origin_of(origin_url);
-    state.cache_writes.spawn("npm", async move {
-        if let Err(e) = put_with_origin(&storage, &key_clone, &data_to_cache, &origin).await {
-            tracing::warn!(key = %key_clone, error = ?e, "npm proxy: failed to cache artifact");
-        } else {
-            repo_index.invalidate("npm");
-        }
-    });
+    if let Some(data_to_cache) = data_to_cache {
+        // LOCK-SAFE: a tarball is immutable; no lock is held here.
+        // Cache in background, invalidate index AFTER write completes
+        let storage = state.storage.clone();
+        let key_clone = key.to_string();
+        let repo_index = Arc::clone(&state.repo_index);
+        let origin = origin_of(origin_url);
+        state.cache_writes.spawn("npm", async move {
+            if let Err(e) = put_with_origin(&storage, &key_clone, &data_to_cache, &origin).await {
+                tracing::warn!(key = %key_clone, error = ?e, "npm proxy: failed to cache artifact");
+            } else {
+                repo_index.invalidate("npm");
+            }
+        });
+    }
 
     if is_tarball {
         let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
@@ -993,199 +1134,6 @@ async fn finish_tarball_response(
         }
     }
     with_content_type(true, data_to_serve.into()).into_response()
-}
-
-/// highest_version tarball fetch: try the ranked upstreams in order, each with its own
-/// credential and breaker. A candidate that does not list the version (or answers 404) falls
-/// through to the next; the first bytes delivered are cached with that candidate's origin.
-#[allow(clippy::too_many_arguments)]
-async fn proxy_tarball_ranked(
-    state: &AppState,
-    path: &str,
-    key: &str,
-    package_name: &str,
-    tarball_version: Option<&str>,
-    is_tarball: bool,
-    publish_date: Option<i64>,
-    legacy_metadata_key: &str,
-) -> Response {
-    let candidates = state.config.npm.candidates(package_name);
-    let ask = TarballAsk::parse(path);
-    if ask.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let ranked = match rank_npm_upstreams(state, package_name).await {
-        Ok(ranked) => ranked,
-        Err(_) => return crate::upstream_client::refused_response(),
-    };
-    let indices: Vec<usize> = if candidates.is_empty() {
-        Vec::new()
-    } else if ranked.is_empty() {
-        (0..candidates.len()).collect()
-    } else {
-        ranked
-    };
-    let mut miss = UpstreamMiss::default();
-    for (position, index) in indices.into_iter().enumerate() {
-        let Some(candidate) = candidates.get(index) else {
-            continue;
-        };
-        // Judged before the candidate is asked anything: a copy whose trust cannot be told is
-        // not replaced from it (see cached_copy_trusted).
-        let trusted = match &ask {
-            Some(ask) => match trusted_copy_for_candidate(
-                state,
-                ask.package(),
-                candidate.url,
-                legacy_metadata_key,
-            )
-            .await
-            {
-                Ok(copy) => copy,
-                Err(e) => return trust_unknown(ask.package(), &e),
-            },
-            None => None,
-        };
-        let (url, fetched) = fetch_upstream_tarball_ranked(
-            state,
-            package_name,
-            index,
-            path,
-            ask.as_ref(),
-            trusted,
-            position == 0,
-        )
-        .await;
-        match fetched {
-            Ok(data) => {
-                return finish_tarball_response(
-                    state,
-                    key,
-                    package_name,
-                    tarball_version,
-                    is_tarball,
-                    &url,
-                    data,
-                    publish_date,
-                    candidate.url,
-                )
-                .await;
-            }
-            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
-            Err(e) => {
-                tracing::debug!(
-                    registry = "npm",
-                    path = %path,
-                    upstream = candidate.url,
-                    error = ?e,
-                    "npm tarball upstream failed, trying next ranked upstream"
-                );
-                miss.record(&e);
-            }
-        }
-    }
-    miss.response("npm", path)
-}
-
-/// highest_version counterpart of fetch_upstream_tarball for one candidate upstream.
-///
-/// The winner refetches its packument through the ranked/recorded-source selection, which
-/// updates the cache; a later candidate's packument is read for its tarball link only and is
-/// never cached, so a losing upstream cannot take over the package's metadata.
-async fn fetch_upstream_tarball_ranked(
-    state: &AppState,
-    coordinate: &str,
-    candidate_index: usize,
-    path: &str,
-    ask: Option<&TarballAsk<'_>>,
-    trusted: Option<trusted::TrustedPackument>,
-    is_winner: bool,
-) -> (String, Result<Vec<u8>, ProxyError>) {
-    let candidates = state.config.npm.candidates(coordinate);
-    let Some(candidate) = candidates.get(candidate_index) else {
-        return (path.to_string(), Err(ProxyError::NotFound));
-    };
-    let upstream = candidate.url;
-    let at_upstream = format!("{}/{}", upstream.trim_end_matches('/'), path);
-    let Some(ask) = ask else {
-        return (at_upstream, Err(ProxyError::NotFound));
-    };
-    let nora_npm_base = format!("{}/npm", nora_base_url(state).trim_end_matches('/'));
-    let key_ok = |key: &str| crate::validation::validate_storage_key(key).is_ok();
-    let copy = trusted.and_then(|copy| copy.listed_link(ask.version()));
-    let step = |refetched| {
-        npm_links::tarball_step(
-            ask,
-            upstream,
-            &nora_npm_base,
-            copy.as_deref(),
-            refetched,
-            &key_ok,
-        )
-    };
-    let mut decided = step(None);
-    if matches!(decided, TarballStep::Refetch) {
-        let key = upstream_packument_key(ask.package());
-        let refetched = if is_winner {
-            match refetch_metadata(
-                state,
-                ask.package(),
-                &key,
-                (key.as_str(), None),
-                true,
-                false,
-                None,
-            )
-            .await
-            {
-                Ok(doc) => Refetched::Packument(npm_links::listed_link(&doc, ask.version())),
-                Err(ProxyError::NotFound) => Refetched::NoPackument,
-                Err(e) => Refetched::Failed(e),
-            }
-        } else {
-            let url = format!("{}/{}", upstream.trim_end_matches('/'), ask.package());
-            match proxy_fetch(
-                metadata_client(state, candidate.scoped),
-                &url,
-                Duration::from_secs(state.config.npm.proxy_timeout),
-                candidate.auth,
-                &state.circuit_breaker,
-                BreakerScope::upstream(RegistryType::Npm, upstream),
-            )
-            .await
-            {
-                Ok(doc) => {
-                    match rewrite_for_nora(state, &doc, upstream, ask.package(), Links::Stored) {
-                        Some(rewritten) => {
-                            Refetched::Packument(npm_links::listed_link(&rewritten, ask.version()))
-                        }
-                        None => Refetched::NoPackument,
-                    }
-                }
-                Err(ProxyError::NotFound) => Refetched::NoPackument,
-                Err(ProxyError::Upstream(code)) if (400..500).contains(&code) => {
-                    Refetched::NoPackument
-                }
-                Err(e) => Refetched::Failed(e),
-            }
-        };
-        decided = step(Some(refetched));
-    }
-    let (asked, named) = match decided {
-        TarballStep::Ask { asked, named } => (asked, named),
-        TarballStep::UpstreamFailed(e) => return (at_upstream, Err(e)),
-        TarballStep::NotFound | TarballStep::Refetch => {
-            tracing::info!(
-                registry = "npm",
-                package = %ask.package(),
-                version = %ask.version(),
-                "tarball not listed by its upstream's packument, not asked for"
-            );
-            return (at_upstream, Err(ProxyError::NotFound));
-        }
-    };
-    let fetched = fetch_following(state, upstream, &asked, candidate.auth, &nora_npm_base).await;
-    (named, fetched)
 }
 
 /// Download `asked` from `upstream` with its credential, following the redirects here, one at
@@ -1570,40 +1518,188 @@ fn npm_rank_ttl(state: &AppState) -> (Duration, Duration) {
     (ttl, ttl.min(Duration::from_secs(30)))
 }
 
-/// Rank the configured npm upstreams for package `coordinate` by the highest version their
-/// packument lists.
+/// One written npm upstream (`proxies[i]`, or the legacy single `proxy` at index 0), as this
+/// handler uses it: its URL, credential and whether it is bound to a scope.
+struct NpmUpstreamRef<'a> {
+    url: &'a str,
+    auth: Option<UpstreamAuth<'a>>,
+    scoped: bool,
+}
+
+fn npm_entry_upstream(entry: &NpmProxyEntry) -> NpmUpstreamRef<'_> {
+    let auth = match entry {
+        NpmProxyEntry::Simple(_) => None,
+        NpmProxyEntry::Full(proxy) => match &proxy.auth_bearer {
+            Some(token) => Some(UpstreamAuth::Bearer(token.expose())),
+            None => crate::secrets::expose_opt(&proxy.auth).map(UpstreamAuth::Basic),
+        },
+    };
+    NpmUpstreamRef {
+        url: entry.url(),
+        auth,
+        scoped: !entry.scopes().is_empty(),
+    }
+}
+
+/// The effective written npm upstreams, aligned with the source model's `upstream_index`.
+fn npm_upstreams(config: &NpmConfig) -> Vec<NpmUpstreamRef<'_>> {
+    if config.proxies.is_empty() {
+        config
+            .proxy
+            .as_deref()
+            .map(|url| NpmUpstreamRef {
+                url,
+                auth: crate::secrets::expose_opt(&config.proxy_auth).map(UpstreamAuth::Basic),
+                scoped: false,
+            })
+            .into_iter()
+            .collect()
+    } else {
+        config.proxies.iter().map(npm_entry_upstream).collect()
+    }
+}
+
+fn npm_upstream_for<'a>(config: &'a NpmConfig, index: usize) -> Option<NpmUpstreamRef<'a>> {
+    if config.proxies.is_empty() {
+        if index != 0 {
+            return None;
+        }
+        config.proxy.as_deref().map(|url| NpmUpstreamRef {
+            url,
+            auth: crate::secrets::expose_opt(&config.proxy_auth).map(UpstreamAuth::Basic),
+            scoped: false,
+        })
+    } else {
+        config.proxies.get(index).map(npm_entry_upstream)
+    }
+}
+
+fn npm_source_upstream<'a>(config: &'a NpmConfig, source: &Source) -> Option<NpmUpstreamRef<'a>> {
+    source
+        .upstream_index
+        .and_then(|index| npm_upstream_for(config, index))
+}
+
+fn npm_upstream_url(config: &NpmConfig, index: usize) -> Option<&str> {
+    if config.proxies.is_empty() {
+        (index == 0).then_some(config.proxy.as_deref()).flatten()
+    } else {
+        config.proxies.get(index).map(NpmProxyEntry::url)
+    }
+}
+
+/// Index of the `proxies` entry that owns the scope of `package`, if any.
+fn npm_scope_owner_index(config: &NpmConfig, package: &str) -> Option<usize> {
+    if config.proxies.is_empty() {
+        return None;
+    }
+    let scope = npm_scope_of(package)?;
+    config
+        .proxies
+        .iter()
+        .position(|entry| entry.scopes().iter().any(|owned| owned == scope))
+}
+
+fn npm_upstream_is_scoped(config: &NpmConfig, index: usize) -> bool {
+    !config.proxies.is_empty()
+        && config
+            .proxies
+            .get(index)
+            .is_some_and(|entry| !entry.scopes().is_empty())
+}
+
+/// Candidate sources for `package` under the source model, with npm scope ownership applied: a
+/// package in a scope owned by a `proxies` entry can only be asked of that owner (plus local as
+/// its rules/order allow), and a scoped upstream is never asked for a package outside its scopes.
+fn npm_candidate_sources(state: &AppState, package: &str) -> Vec<Source> {
+    let config = &state.config;
+    let mut sources = candidates_for_config(config, RegistryType::Npm, package);
+    let owner = npm_scope_owner_index(&config.npm, package);
+    sources.retain(|source| match source.upstream_index {
+        None => true,
+        Some(index) => match owner {
+            Some(owner) => index == owner,
+            None => !npm_upstream_is_scoped(&config.npm, index),
+        },
+    });
+    sources
+}
+
+/// Order the candidate sources of `package` under the anchored source model.
 ///
-/// `order` mode returns the configured indices without asking any upstream. A scope owned by
-/// one upstream has only that upstream as a candidate, so it is never probed or replaced.
-async fn rank_npm_upstreams(
+/// A local source that is first and present answers alone; with at most one upstream candidate the
+/// source order already decides; otherwise `rank_candidates` probes every upstream packument and
+/// returns the indices into `sources` in priority order.
+async fn npm_rank_sources(
     state: &AppState,
-    coordinate: &str,
+    package: &str,
+    sources: &[Source],
+    local_present: bool,
 ) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let candidates = state.config.npm.candidates(coordinate);
-    let urls: Vec<&str> = candidates.iter().map(|u| u.url).collect();
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    if sources.first().is_some_and(|source| source.local) && local_present {
+        return Ok(vec![0]);
+    }
+    let upstream_count = sources
+        .iter()
+        .filter(|source| source.upstream_index.is_some())
+        .count();
+    if upstream_count <= 1 {
+        return Ok(sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                ((source.local && local_present) || source.upstream_index.is_some())
+                    .then_some(index)
+            })
+            .collect());
+    }
     let (ttl, negative_ttl) = npm_rank_ttl(state);
-    let coordinate_owned = coordinate.to_string();
-    rank_upstreams(
+    let candidates: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .map(|source| RankCandidate {
+            name: &source.name,
+            url: if source.local {
+                None
+            } else {
+                source
+                    .upstream_index
+                    .and_then(|index| npm_upstream_url(&state.config.npm, index))
+            },
+            anchor: source.local || source.ignore_version,
+        })
+        .collect();
+    let candidate_upstreams: Vec<Option<usize>> =
+        sources.iter().map(|source| source.upstream_index).collect();
+    let coordinate = package.to_string();
+    let ranked = rank_candidates(
         state,
         RegistryType::Npm,
-        coordinate,
-        &urls,
+        package,
+        &candidates,
+        local_present,
         ttl,
         negative_ttl,
-        |index, url| {
+        move |index, url| {
             let state = state.clone();
-            let coordinate = coordinate_owned.clone();
+            let coordinate = coordinate.clone();
+            let upstream_index = candidate_upstreams.get(index).copied().flatten();
             async move {
-                let candidates = state.config.npm.candidates(&coordinate);
-                let Some(candidate) = candidates.get(index) else {
+                let Some(upstream_index) = upstream_index else {
+                    return Ok(ProbeOutcome::Unknown);
+                };
+                let upstreams = npm_upstreams(&state.config.npm);
+                let Some(upstream) = upstreams.get(upstream_index) else {
                     return Ok(ProbeOutcome::Unknown);
                 };
                 let fetch_url = format!("{}/{}", url.trim_end_matches('/'), coordinate);
                 match proxy_fetch(
-                    metadata_client(&state, candidate.scoped),
+                    metadata_client(&state, upstream.scoped),
                     &fetch_url,
                     Duration::from_secs(state.config.npm.proxy_timeout),
-                    candidate.auth,
+                    upstream.auth,
                     &state.circuit_breaker,
                     BreakerScope::upstream(RegistryType::Npm, &url),
                 )
@@ -1618,7 +1714,19 @@ async fn rank_npm_upstreams(
             }
         },
     )
-    .await
+    .await?;
+    if ranked.is_empty() {
+        Ok(sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| {
+                ((source.local && local_present) || source.upstream_index.is_some())
+                    .then_some(index)
+            })
+            .collect())
+    } else {
+        Ok(ranked)
+    }
 }
 
 /// The upstream URL a served placement or a revalidation should use: the retained source, else
@@ -1794,6 +1902,7 @@ fn same_copy(a: &Validators, b: &Validators) -> bool {
 /// cached copy may be kept on a 304: not one holding a link past NORA.
 /// `held` is the body of `key` when the caller has read it already: a 304 serves that body
 /// and does not read the object a second time (#1064).
+#[allow(dead_code)]
 async fn refetch_metadata(
     state: &AppState,
     path: &str,
@@ -1803,269 +1912,31 @@ async fn refetch_metadata(
     conditional: bool,
     held: Option<(Bytes, Validators)>,
 ) -> Result<Vec<u8>, ProxyError> {
-    if state.config.upstream_selection_of(RegistryType::Npm) == UpstreamSelection::HighestVersion {
-        return refetch_metadata_ranked(state, path, key, seed, ledger, conditional, held).await;
-    }
-    let (seed_key, seed_body) = seed;
-    let upstream = state.config.npm.route(path).ok_or(ProxyError::NotFound)?;
-    let proxy_url = upstream.url;
-    let url = format!("{}/{}", proxy_url.trim_end_matches('/'), path);
-
-    // Revalidate with a conditional request when enabled and we have stored
-    // validators. Empty validators ⇒ no conditional headers ⇒ always a 200,
-    // which is also how the first fetch captures validators for next time (#596).
-    // The validators the held body was read with are the ones asked with: a write since then
-    // must not be confirmed by an answer about the older copy (#1064).
-    let validators = if state.config.npm.revalidate && conditional {
-        match &held {
-            Some((_, read_with)) => read_with.clone(),
-            None => read_validators(&state.storage, key)
-                .await
-                .unwrap_or_default(),
-        }
-    } else {
-        Validators::default()
-    };
-    let had_validators = validators.is_some();
-
-    match proxy_fetch_conditional(
-        metadata_client(state, upstream.scoped),
-        &url,
-        Duration::from_secs(state.config.npm.proxy_timeout),
-        upstream.auth,
-        &validators,
-        &state.circuit_breaker,
-        BreakerScope::upstream(RegistryType::Npm, upstream.url),
+    let coordinate = npm_coordinate(path);
+    let sources = npm_candidate_sources(state, coordinate);
+    refetch_metadata_plan(
+        state,
+        path,
+        key,
+        seed,
+        ledger,
+        conditional,
+        held,
+        &sources,
+        false,
     )
     .await
-    {
-        // Upstream unchanged — serve the cached (already-rewritten) body and
-        // refresh its freshness so we don't revalidate again until the next TTL
-        // window. No body was downloaded.
-        Ok(Revalidation::NotModified) => {
-            // The validators now stored. Unchanged: the 304 is about the copy held, and that
-            // body is served and confirmed. Changed since the request: a write landed meanwhile,
-            // so the 304 says nothing about it; its copy is served as stored, unconfirmed by this
-            // request, and keeps its own record (#1064).
-            let current = read_validators(&state.storage, key)
-                .await
-                .unwrap_or_default();
-            let unchanged = same_copy(&current, &validators);
-            let origin = origin_of(proxy_url);
-            // The body held is served without a read of the store: that is checked below.
-            let held_served = unchanged && held.is_some();
-            let mut cached = match held {
-                Some((body, _)) if unchanged => Ok(body),
-                _ => state.storage.get(key).await,
-            };
-            // Confirmed only while the record of the stored bytes names the body served: a writer
-            // that replaced the body before its validators leaves a record for other bytes, and a
-            // 304 neither confirms that body nor overwrites the record (#1064). Then the stored
-            // copy is read and served as it is.
-            //
-            // `held_record` is what the record of the confirmed body reads: these bytes' own, or
-            // none at all. The confirmation is written only while the record still reads so
-            // (#1295), since a writer that replaced the body left its own.
-            let mut held_record = None;
-            let confirm = unchanged
-                && match &cached {
-                    // No record names any bytes (a copy from before provenance): nothing contradicts.
-                    Ok(body) => match state.storage.get(&origin_key(key)).await {
-                        Ok(record) => {
-                            let expected = provenance_record(&origin, body);
-                            let names_body = record.as_ref() == expected.as_bytes();
-                            held_record = Some(expected);
-                            names_body
-                        }
-                        Err(crate::storage::StorageError::NotFound) => true,
-                        Err(_) => false,
-                    },
-                    Err(_) => false,
-                };
-            // A held body the store no longer has is not confirmed: the read that finds nothing is
-            // what clears its validators (#867), so the store is asked whether the object is there.
-            if held_served && confirm && state.storage.stat(key).await.is_none() {
-                cached = Err(crate::storage::StorageError::NotFound);
-            }
-            if unchanged && !confirm {
-                // The record names other bytes than this body (a provenance write that was lost,
-                // or a writer between its body and its record): the sidecar is emptied to `{}`,
-                // which names no copy, so the next request is unconditional and writes the copy
-                // whole. Only while it still names the copy this 304 was asked with: a newer
-                // writer's sidecar stays (#1064).
-                let storage = state.storage.clone();
-                let key_clone = key.to_string();
-                let asked_with = validators.clone();
-                let lock = document_lock(state, key);
-                state.cache_writes.spawn("npm", async move {
-                    // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295):
-                    // the check and the write are one step. Nothing else is locked under it.
-                    let _guard = lock.lock().await;
-                    if same_copy(
-                        &read_validators(&storage, &key_clone)
-                            .await
-                            .unwrap_or_default(),
-                        &asked_with,
-                    ) {
-                        // The empty sidecar: `write_validators` would skip it, so it is written as is.
-                        let _ = storage.put(&validators_key(&key_clone), b"{}").await;
-                    }
-                });
-                cached = state.storage.get(key).await;
-            }
-            match cached {
-                Ok(cached) => {
-                    crate::metrics::PROXY_UPSTREAM_304_TOTAL
-                        .with_label_values(&["npm"])
-                        .inc();
-                    crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
-                        .with_label_values(&["npm"])
-                        .inc_by(cached.len() as u64);
-                    // The release ages are not in the confirmation: before it, the ledger takes
-                    // over a cache from before it existed.
-                    if ledger {
-                        record_first_seen(
-                            state,
-                            key,
-                            &cached,
-                            Some((seed_key, seed_body.as_deref())),
-                        )
-                        .await;
-                    }
-                    if confirm {
-                        // The body is not written again (#1064): the upstream confirmed it, and the
-                        // time of that confirmation goes to the validator sidecar, which the freshness
-                        // check reads. Its record already names these bytes, so only the sidecar is
-                        // written, and only if it still holds what the 304 was asked with.
-                        let confirmed = Validators {
-                            checked: Some(crate::cache_ttl::now_unix()),
-                            ..validators.clone()
-                        };
-                        //
-                        // The check and the write are one step under the document's lock (#1295):
-                        // a 200 that lands a newer body and its validators either comes before the
-                        // check, which then finds them and writes nothing, or after the write.
-                        let storage = state.storage.clone();
-                        let key_clone = key.to_string();
-                        let asked_with = validators.clone();
-                        let lock = document_lock(state, key);
-                        state.cache_writes.spawn("npm", async move {
-                            // LOCK-SAFE: tokio mutex, the one every write of this document holds.
-                            // Nothing else is locked under it.
-                            let _guard = lock.lock().await;
-                            if !same_copy(
-                                &read_validators(&storage, &key_clone)
-                                    .await
-                                    .unwrap_or_default(),
-                                &asked_with,
-                            ) {
-                                return;
-                            }
-                            // The stored bytes are still the body confirmed: a writer that replaced
-                            // them and left the validators (a first fetch, a prefetch for a
-                            // tarball) wrote a record of its own.
-                            let record = match storage.get(&origin_key(&key_clone)).await {
-                                Ok(record) => Some(record),
-                                Err(crate::storage::StorageError::NotFound) => None,
-                                Err(_) => return,
-                            };
-                            if record.as_deref() != held_record.as_ref().map(|r| r.as_bytes()) {
-                                return;
-                            }
-                            write_validators(&storage, &key_clone, &confirmed).await;
-                        });
-                    }
-                    Ok(cached.to_vec())
-                }
-                Err(_) => {
-                    // Body gone (GC, retention, corruption). Delete the stale
-                    // validator sidecar so the next revalidation cycle does a
-                    // full unconditional fetch instead of looping on 304 (#867).
-                    // Under the document's lock and only while the body is still gone: a writer
-                    // that stored a body and its validators meanwhile keeps them (#1295).
-                    // LOCK-SAFE: tokio mutex, the one every write of this document holds. Nothing
-                    // else is locked under it. CANCEL-SAFETY: dropped while waiting, it deletes
-                    // nothing; the next 304 for a gone body clears the sidecar.
-                    let lock = document_lock(state, key);
-                    let _guard = lock.lock().await;
-                    if state.storage.stat(key).await.is_none() {
-                        let _ = state.storage.delete(&validators_key(key)).await;
-                    }
-                    tracing::warn!(
-                        key = %key,
-                        "304 but cached body missing; cleared validators for full refetch"
-                    );
-                    Err(ProxyError::NotFound)
-                }
-            }
-        }
-        // New body — rewrite, cache it, then persist the fresh validators.
-        Ok(Revalidation::Modified { body, validators }) => {
-            // A version manifest whose tarball is now outside the upstream is not cached.
-            let rewritten = rewrite_for_nora(state, &body, proxy_url, path, Links::Stored)
-                .ok_or(ProxyError::NotFound)?;
-
-            // Before the cached copy is replaced: it may be the one a ledger starts from.
-            if ledger {
-                record_first_seen(
-                    state,
-                    key,
-                    &rewritten,
-                    Some((seed_key, seed_body.as_deref())),
-                )
-                .await;
-            }
-            let storage = state.storage.clone();
-            let key_clone = key.to_string();
-            let cache_data = rewritten.clone();
-            let origin = origin_of(proxy_url);
-            let lock = document_lock(state, key);
-            state.cache_writes.spawn("npm", async move {
-                // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295): the
-                // body, its record and its validators land as one, never interleaved with another
-                // request's. Nothing else is locked under it.
-                let _guard = lock.lock().await;
-                // Body first; the validator sidecar must never advertise
-                // freshness for a body that isn't there (#596).
-                if let Err(e) = put_with_origin(&storage, &key_clone, &cache_data, &origin).await {
-                    tracing::warn!(key = %key_clone, error = ?e, "npm proxy: failed to cache metadata");
-                    return;
-                }
-                // The confirmation is this body's write (#1064). With no validators from the
-                // upstream there is no sidecar to keep: an old one would confirm the new body.
-                let confirmed = Validators {
-                    checked: Some(crate::cache_ttl::now_unix()),
-                    ..validators
-                };
-                if confirmed.is_some() {
-                    write_validators(&storage, &key_clone, &confirmed).await;
-                } else {
-                    let _ = storage.delete(&validators_key(&key_clone)).await;
-                }
-            });
-
-            Ok(rewritten)
-        }
-        // Upstream unavailable / error — fall back to the caller's serve_stale /
-        // 502 path exactly as before.
-        Err(e) => {
-            if had_validators {
-                crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
-                    .with_label_values(&["npm"])
-                    .inc();
-            }
-            Err(e)
-        }
-    }
 }
 
-/// Revalidate a cached npm document in `highest_version` mode.
+/// Revalidate a cached npm document against the upstreams of the resolved source plan.
 ///
 /// The source recorded for the cached copy is asked first when it is one of the candidates,
 /// with its credential and same-origin rule; when there is no record, or that source fails or
-/// says 404, the ranked upstreams are tried in order. A non-recorded fallback is asked
-/// unconditionally so a validator sidecar belonging to another source cannot confirm it.
-async fn refetch_metadata_ranked(
+/// says 404, the ranked upstreams before the local anchor are tried in order. A non-recorded
+/// fallback is asked unconditionally so a validator sidecar belonging to another source cannot
+/// confirm it.
+#[allow(clippy::too_many_arguments)]
+async fn refetch_metadata_plan(
     state: &AppState,
     path: &str,
     key: &str,
@@ -2073,44 +1944,84 @@ async fn refetch_metadata_ranked(
     ledger: bool,
     conditional: bool,
     held: Option<(Bytes, Validators)>,
+    sources: &[Source],
+    local_present: bool,
 ) -> Result<Vec<u8>, ProxyError> {
     let (seed_key, seed_body) = seed;
-    let coordinate = npm_coordinate(path).to_string();
-    let candidates = state.config.npm.candidates(&coordinate);
-    if candidates.is_empty() {
-        return Err(ProxyError::NotFound);
-    }
-    let ranked = match rank_npm_upstreams(state, &coordinate).await {
-        Ok(ranked) => ranked,
+    let coordinate = npm_coordinate(path);
+    let chain = match npm_rank_sources(state, coordinate, sources, local_present).await {
+        Ok(chain) => chain,
         Err(_) => return Err(ProxyError::Refused),
     };
-    let recorded = match crate::registry::recorded_origin(&state.storage, key).await {
-        Some(origin) => Some(origin),
-        None => crate::registry::recorded_origin(&state.storage, seed_key).await,
+    let local_position = if local_present {
+        chain
+            .iter()
+            .position(|&index| sources.get(index).is_some_and(|source| source.local))
+    } else {
+        None
+    };
+    let upstream_chain: Vec<usize> = match local_position {
+        Some(position) => chain[..position].to_vec(),
+        None => chain
+            .iter()
+            .copied()
+            .filter(|&index| {
+                sources
+                    .get(index)
+                    .is_some_and(|source| source.upstream_index.is_some())
+            })
+            .collect(),
+    };
+    // A single upstream cannot change the winner: its cached copy is trusted as on main, without
+    // a provenance read (one fewer object read per revalidation).
+    let multi_upstream = sources
+        .iter()
+        .filter(|source| source.upstream_index.is_some())
+        .count()
+        > 1;
+    let recorded = if multi_upstream {
+        match crate::registry::recorded_origin(&state.storage, key).await {
+            Some(origin) => Some(origin),
+            None => crate::registry::recorded_origin(&state.storage, seed_key).await,
+        }
+    } else {
+        None
     };
     let recorded_index = recorded.as_deref().and_then(|origin| {
-        candidates
-            .iter()
-            .position(|up| crate::registry::origin_identity(RegistryType::Npm, up.url) == origin)
+        sources.iter().position(|source| {
+            source.upstream_index.is_some()
+                && npm_source_upstream(&state.config.npm, source).is_some_and(|up| {
+                    crate::registry::origin_identity(RegistryType::Npm, up.url) == origin
+                })
+        })
     });
     let mut order: Vec<usize> = Vec::new();
     if let Some(index) = recorded_index {
-        order.push(index);
-    }
-    for &index in &ranked {
-        if !order.contains(&index) {
+        if sources
+            .get(index)
+            .is_some_and(|source| source.upstream_index.is_some())
+        {
             order.push(index);
         }
     }
-    if ranked.is_empty() {
-        for index in 0..candidates.len() {
-            if !order.contains(&index) {
+    for &index in &upstream_chain {
+        if sources
+            .get(index)
+            .is_some_and(|source| source.upstream_index.is_some())
+            && !order.contains(&index)
+        {
+            order.push(index);
+        }
+    }
+    if upstream_chain.is_empty() {
+        for (index, source) in sources.iter().enumerate() {
+            if source.upstream_index.is_some() && !order.contains(&index) {
                 order.push(index);
             }
         }
     }
     if order.is_empty() {
-        order.extend(0..candidates.len());
+        return Err(ProxyError::NotFound);
     }
     let validators = if state.config.npm.revalidate && conditional {
         match &held {
@@ -2124,9 +2035,15 @@ async fn refetch_metadata_ranked(
     };
     let had_validators = validators.is_some();
     let mut last_error: Option<ProxyError> = None;
-    let first_source = ranked.first().copied().or_else(|| order.first().copied());
+    let first_source = upstream_chain
+        .first()
+        .copied()
+        .or_else(|| order.first().copied());
     for index in order {
-        let Some(upstream) = candidates.get(index) else {
+        let Some(source) = sources.get(index) else {
+            continue;
+        };
+        let Some(upstream) = npm_source_upstream(&state.config.npm, source) else {
             continue;
         };
         let proxy_url = upstream.url;
@@ -2394,15 +2311,9 @@ fn dist_tags_package(path: &str) -> Option<&str> {
     }
 }
 
-/// `GET -/package/<name>/dist-tags`: a published package's tags from its own keys; for any
-/// other package the upstream answers, uncached.
-async fn serve_dist_tags(
-    state: &AppState,
-    headers: &HeaderMap,
-    path: &str,
-    name: &str,
-) -> Response {
-    let own = match published_state(&state.storage, name).await {
+/// The dist-tags of a published package, from its own keys; 404 when it is not hosted.
+async fn local_dist_tags_response(state: &AppState, name: &str, published: Published) -> Response {
+    let own = match published {
         // Tags derived from the versions (`latest` when no pointer names it) need them all.
         Published::Yes(published) => match assemble_packument(&state.storage, name).await {
             Ok(bytes) if listed_versions(&bytes).as_ref() != Some(&published) => {
@@ -2417,6 +2328,7 @@ async fn serve_dist_tags(
                 Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => {
                     Some(data.to_vec())
                 }
+
                 // Without one NORA cannot tell whether the tags are its own.
                 _ => return crate::registry::storage_unavailable("npm", &key),
             }
@@ -2424,7 +2336,7 @@ async fn serve_dist_tags(
         Published::No => None,
     };
     let Some(packument) = own else {
-        return uncached_upstream_metadata(state, headers, path, name, None).await;
+        return StatusCode::NOT_FOUND.into_response();
     };
     let tags = serde_json::from_slice::<serde_json::Value>(&packument)
         .ok()
@@ -2441,6 +2353,101 @@ async fn serve_dist_tags(
         .into_response()
 }
 
+/// `GET -/package/<name>/dist-tags`: a published package's tags from its own keys when local is
+/// first and present, otherwise from the ranked upstreams before the local anchor (uncached).
+async fn serve_dist_tags(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    name: &str,
+) -> Response {
+    let sources = npm_candidate_sources(state, name);
+    let local_in_sources = sources.iter().any(|source| source.local);
+    let published = published_state(&state.storage, name).await;
+    let local_present = local_in_sources && !matches!(&published, Published::No);
+    let has_upstream = sources.iter().any(|source| source.upstream_index.is_some());
+    if !has_upstream {
+        if local_in_sources {
+            return local_dist_tags_response(state, name, published).await;
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if sources.first().is_some_and(|source| source.local) && local_present {
+        return local_dist_tags_response(state, name, published).await;
+    }
+    if is_internal(state, name) && !local_present {
+        return uncached_upstream_metadata(state, headers, path, name, None).await;
+    }
+    let chain = match npm_rank_sources(state, name, &sources, local_present).await {
+        Ok(chain) => chain,
+        Err(_) => return crate::upstream_client::refused_response(),
+    };
+    let local_position = if local_present {
+        chain
+            .iter()
+            .position(|&index| sources.get(index).is_some_and(|source| source.local))
+    } else {
+        None
+    };
+    let upstream_indices: Vec<usize> = match local_position {
+        Some(position) => chain[..position].to_vec(),
+        None => chain
+            .iter()
+            .copied()
+            .filter(|&index| {
+                sources
+                    .get(index)
+                    .is_some_and(|source| source.upstream_index.is_some())
+            })
+            .collect(),
+    };
+    if upstream_indices.is_empty() {
+        return local_dist_tags_response(state, name, published).await;
+    }
+    let mut miss = UpstreamMiss::default();
+    for index in upstream_indices {
+        let Some(source) = sources.get(index) else {
+            continue;
+        };
+        let Some(upstream) = npm_source_upstream(&state.config.npm, source) else {
+            continue;
+        };
+        let upstream_url = upstream.url;
+        let url = format!("{}/{}", upstream_url.trim_end_matches('/'), path);
+        match proxy_fetch(
+            metadata_client(state, upstream.scoped),
+            &url,
+            Duration::from_secs(state.config.npm.proxy_timeout),
+            upstream.auth,
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::Npm, upstream_url),
+        )
+        .await
+        {
+            Ok(data) => match rewrite_for_nora(state, &data, upstream_url, path, Links::Served) {
+                Some(rewritten) => {
+                    return metadata_response(headers, Document::Other, Bytes::from(rewritten))
+                }
+                None => return StatusCode::NOT_FOUND.into_response(),
+            },
+            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
+            Err(e) => {
+                tracing::debug!(
+                    registry = "npm",
+                    path = %path,
+                    upstream = upstream_url,
+                    error = ?e,
+                    "npm dist-tags upstream fetch failed, trying next ranked upstream"
+                );
+                miss.record(&e);
+            }
+        }
+    }
+    if local_position.is_some() {
+        return local_dist_tags_response(state, name, published).await;
+    }
+    miss.response("npm", path)
+}
 /// The packument NORA assembles for a package published to it. Publish and the rebuild are
 /// its only writers.
 pub(crate) fn published_packument_key(name: &str) -> String {
@@ -2496,6 +2503,7 @@ fn legacy_cache_key(path: &str) -> String {
 }
 
 /// Whether a package is published to NORA, from its `versions/` listing.
+#[derive(Clone)]
 enum Published {
     /// These versions are published.
     Yes(std::collections::BTreeSet<String>),
@@ -2628,8 +2636,54 @@ fn listed_versions(data: &[u8]) -> Option<std::collections::BTreeSet<String>> {
     Some(listing.versions.into_keys().collect())
 }
 
-/// Answer a packument or version request for a published package, or for one cached from an
-/// upstream. `target` is a packument or a version manifest.
+/// Answer a metadata request from the local (published/assembled) source state.
+async fn local_metadata_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    name: &str,
+    published: &Published,
+) -> Response {
+    match classify_metadata_path(path) {
+        MetadataPath::Packument { .. } => match published {
+            Published::Yes(versions) => {
+                published_packument_response(state, headers, name, versions).await
+            }
+            Published::No => StatusCode::NOT_FOUND.into_response(),
+            Published::Unknown => {
+                let key = published_packument_key(name);
+                match state.storage.get(&key).await {
+                    Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => {
+                        metadata_response(
+                            headers,
+                            Document::Packument,
+                            served_published(state, name, data),
+                        )
+                    }
+                    _ => crate::registry::storage_unavailable("npm", &key),
+                }
+            }
+        },
+        MetadataPath::VersionManifest { spec, .. } => match published {
+            Published::Yes(_) => published_version_manifest(state, name, spec).await,
+            Published::No => StatusCode::NOT_FOUND.into_response(),
+            Published::Unknown => {
+                let key = published_packument_key(name);
+                match state.storage.get(&key).await {
+                    Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => {
+                        published_version_manifest(state, name, spec).await
+                    }
+                    _ => crate::registry::storage_unavailable("npm", &key),
+                }
+            }
+        },
+        MetadataPath::Other => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Answer a packument or version request from the source model: the local hosted source, the
+/// ranked upstream before it, or a later local fallback when every upstream fails or misses.
+/// `target` is a packument or a version manifest.
 async fn serve_metadata(
     state: &AppState,
     headers: &HeaderMap,
@@ -2646,41 +2700,98 @@ async fn serve_metadata(
     if let Err(e) = crate::validation::validate_storage_key(&cache_key) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
-    match published_state(&state.storage, name).await {
-        Published::Yes(versions) => match spec {
-            None => published_packument_response(state, headers, name, &versions).await,
-            Some(spec) => published_version_manifest(state, name, spec).await,
-        },
-        Published::No => {
-            let document = match spec {
-                None => Document::Packument,
-                Some(_) => Document::Other,
-            };
-            upstream_metadata(state, headers, path, name, &cache_key, document).await
-        }
-        // The listing failed. A packument NORA assembled is still here: the package is published,
-        // and its documents are served as they are, read only. Without one, or with an upstream copy
-        // in its place, the package is unavailable and no upstream is asked.
-        Published::Unknown => {
-            let key = published_packument_key(name);
-            match state.storage.get(&key).await {
-                Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => match spec {
-                    None => metadata_response(
-                        headers,
-                        Document::Packument,
-                        served_published(state, name, data),
-                    ),
-                    Some(spec) => published_version_manifest(state, name, spec).await,
-                },
-                // Without one NORA cannot tell whether the package is its own: unavailable (503), as
-                // cargo answers a crate it cannot tell is published. A published name is never an
-                // upstream's to answer for.
-                _ => crate::registry::storage_unavailable("npm", &key),
-            }
-        }
+    let document = match spec {
+        None => Document::Packument,
+        Some(_) => Document::Other,
+    };
+    let sources = npm_candidate_sources(state, name);
+    let local_in_sources = sources.iter().any(|source| source.local);
+    let published = published_state(&state.storage, name).await;
+    let local_present = local_in_sources && !matches!(&published, Published::No);
+    let internal = is_internal(state, name);
+    if sources.is_empty() {
+        return local_metadata_response(state, headers, path, name, &published).await;
     }
-}
 
+    // Local first and present: the hosted package answers from its own documents; no upstream is
+    // asked. Internal-namespace packages are operator-owned and never answered from an upstream.
+    if local_present && (sources.first().is_some_and(|source| source.local) || internal) {
+        return local_metadata_response(state, headers, path, name, &published).await;
+    }
+    if !sources.iter().any(|source| source.upstream_index.is_some()) {
+        if local_present {
+            return local_metadata_response(state, headers, path, name, &published).await;
+        }
+
+        // No upstream is configured or allowed, but a cached upstream document may still be
+        // served (the offline/legacy cache path), exactly as the local-first path always did.
+        let legacy_key = legacy_cache_key(path);
+        return upstream_metadata_sources(
+            state,
+            headers,
+            path,
+            name,
+            &cache_key,
+            document,
+            &sources,
+            local_present,
+            &[],
+            None,
+            &legacy_key,
+        )
+        .await;
+    }
+    let chain = if internal {
+        sources
+            .iter()
+            .enumerate()
+            .filter_map(|(index, source)| source.upstream_index.is_some().then_some(index))
+            .collect()
+    } else {
+        match npm_rank_sources(state, name, &sources, local_present).await {
+            Ok(chain) => chain,
+            Err(_) => return crate::upstream_client::refused_response(),
+        }
+    };
+    let local_position = if local_present {
+        chain
+            .iter()
+            .position(|&index| sources.get(index).is_some_and(|source| source.local))
+    } else {
+        None
+    };
+    let upstream_indices: Vec<usize> = match local_position {
+        Some(position) => chain[..position].to_vec(),
+        None => chain
+            .iter()
+            .copied()
+            .filter(|&index| {
+                sources
+                    .get(index)
+                    .is_some_and(|source| source.upstream_index.is_some())
+            })
+            .collect(),
+    };
+    if upstream_indices.is_empty() {
+        return local_metadata_response(state, headers, path, name, &published).await;
+    }
+    let local_fallback = local_position.map(|_| published.clone());
+    let legacy_key = legacy_cache_key(path);
+    upstream_metadata_sources(
+        state,
+        headers,
+        path,
+        name,
+        &cache_key,
+        document,
+        &sources,
+        local_present,
+        &upstream_indices,
+        local_fallback.as_ref(),
+        &legacy_key,
+    )
+    .await
+}
 /// The packument of a published package. The stored document is served when it lists exactly
 /// the published versions and is not an upstream copy (an older release, or another replica
 /// running one, could still have cached one over it); otherwise it is rebuilt from the
@@ -3157,358 +3268,22 @@ async fn packument_fresh(state: &AppState, key: &str) -> bool {
         .is_some_and(|meta| crate::cache_ttl::is_within_ttl(meta.modified, ttl))
 }
 
-/// A packument or version manifest of a package NORA has not published: from its cache under
-/// `npm/<name>/upstream/` (or, until that is written, what an older release cached), revalidated
-/// after the metadata TTL, else fetched from the upstream and cached. A packument's versions are
-/// recorded in the first-seen ledger, and only a packument is served abbreviated.
-async fn upstream_metadata(
+/// A packument or version manifest of a package NORA has not published (or whose local source is
+/// ordered after an upstream): from its cache under `npm/<name>/upstream/`, revalidated from the
+/// ranked upstreams before the local anchor, else fetched from them. `local_fallback` answers when
+/// every upstream before the local anchor fails or misses.
+#[allow(clippy::too_many_arguments)]
+async fn upstream_metadata_sources(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
     name: &str,
     cache_key: &str,
     document: Document,
-) -> Response {
-    let legacy_key = legacy_cache_key(path);
-    if state.config.upstream_selection_of(RegistryType::Npm) == UpstreamSelection::HighestVersion {
-        return upstream_metadata_ranked(
-            state,
-            headers,
-            path,
-            name,
-            cache_key,
-            document,
-            &legacy_key,
-        )
-        .await;
-    }
-    let upstream_url = state
-        .config
-        .npm
-        .route(path)
-        .map(|u| u.url.to_string())
-        .unwrap_or_default();
-    // The validators are read before the body: a 304 is asked with these, and the body held is
-    // confirmed only while they still describe the stored copy (#1064).
-    let read_with = read_validators(&state.storage, cache_key)
-        .await
-        .unwrap_or_default();
-    let mut cached = None;
-    let mut read_failure = None;
-    for key in [cache_key, legacy_key.as_str()] {
-        match cached_copy_trusted(state, path, key, name, None).await {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(e) => return trust_unknown(name, &e),
-        }
-        match crate::registry::cached_read(state.storage.get_verified(key).await) {
-            (Some(outcome), _) => {
-                use nora_registry::verified::{verified_body, GateOutcome};
-                let data = match outcome {
-                    GateOutcome::Verified(blob) => verified_body(blob),
-                    GateOutcome::Unpinned(blob) => blob.into_inner(),
-                };
-                cached = Some((data, key.to_string()));
-                break;
-            }
-            (None, failure) => {
-                read_failure = read_failure.or_else(|| failure.map(|e| (key.to_string(), e)));
-            }
-        }
-    }
-
-    if let Some((data, from_key)) = cached {
-        // A copy holding a link past NORA (cached by a release that kept one) is served placed
-        // again, and refetched in full whatever its age: a 304 would keep it as it is.
-        let on_nora = copy_on_nora(state, path, &data);
-        let claims = store_claims(state, path, name, &data, on_nora, &upstream_url).await;
-        // #68 namespace isolation: an internal-namespace package is never revalidated upstream.
-        let internal = crate::curation::is_internal_namespace(
-            &state.curation().curation_engine,
-            crate::curation::RegistryType::Npm,
-            name,
-        );
-        // A copy whose links are all NORA's leaves nothing out, so its age alone says whether it
-        // is served as it is. Served before a revalidation takes a second handle on its bytes, the
-        // record is cut off them in place rather than the document copied (#1305).
-        let fresh_on_nora = on_nora && packument_fresh(state, &from_key).await;
-        if fresh_on_nora || (on_nora && internal) {
-            let (served, _) = served_copy(
-                state,
-                path,
-                data,
-                on_nora,
-                &|file: &str| claims.holds(file),
-                &upstream_url,
-            );
-            return match served {
-                Some(data) => metadata_response(headers, document, data),
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
-        // The body already read: a 304 serves it, rather than reading the same object again (#1064).
-        let seed_body = data.clone();
-        let held = (from_key == cache_key).then(|| (data.clone(), read_with.clone()));
-        let (served, past_nora) = served_copy(
-            state,
-            path,
-            data,
-            on_nora,
-            &|file: &str| claims.holds(file),
-            &upstream_url,
-        );
-        // A copy of NORA's links was found stale above; any other is fresh only placed whole.
-        let fresh = !on_nora && !past_nora && packument_fresh(state, &from_key).await;
-        if fresh || internal {
-            return match served {
-                Some(data) => metadata_response(headers, document, data),
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
-        // Single-flight: a CI fleet stampeding one expired packument revalidates it once (#595).
-        let refetch = || async {
-            refetch_metadata(
-                state,
-                path,
-                cache_key,
-                (from_key.as_str(), Some(seed_body.clone())),
-                document == Document::Packument,
-                !past_nora,
-                held.clone(),
-            )
-            .await
-            .map_or_else(
-                // The guard's refusal is the flight's outcome, shared with its waiters;
-                // any other failure publishes nothing, and a waiter asks for itself.
-                |e| matches!(e, ProxyError::Refused).then_some(Revalidated::Refused),
-                |body| Some(Revalidated::Body(Bytes::from(body))),
-            )
-        };
-        let refreshed = if state.config.server.proxy_coalesce {
-            let budget = crate::proxy_coalesce::follower_budget(state.config.npm.proxy_timeout);
-            state
-                .proxy_coalesce
-                .coalesced(cache_key, "npm", budget, refetch)
-                .await
-        } else {
-            refetch().await
-        };
-        let refreshed = match refreshed {
-            Some(Revalidated::Refused) => return crate::upstream_client::refused_response(),
-            Some(Revalidated::Body(body)) => Some(body),
-            None => None,
-        };
-        if let Some(refreshed) = refreshed {
-            // A 304 hands back the stored copy, which names the store's own tarballs: they are
-            // held, so the copy is placed with them (#1180).
-            let on_nora = copy_on_nora(state, path, &refreshed);
-            let claims = store_claims(state, path, name, &refreshed, on_nora, &upstream_url).await;
-            return served_metadata(
-                state,
-                headers,
-                path,
-                document,
-                refreshed,
-                on_nora,
-                &|file: &str| claims.holds(file),
-                &upstream_url,
-            );
-        }
-        if state.config.npm.serve_stale {
-            tracing::warn!(registry = "npm", path = %path, "npm upstream unavailable, serving stale metadata");
-            let Some(data) = served else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            let (stale_body, stale_type) = metadata_body(headers, document, data);
-            return (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, HeaderValue::from_static(stale_type)),
-                    (header::VARY, HeaderValue::from_static("Accept")),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=0, must-revalidate"),
-                    ),
-                    (
-                        axum::http::header::HeaderName::from_static("x-nora-stale"),
-                        HeaderValue::from_static("true"),
-                    ),
-                ],
-                stale_body.to_vec(),
-            )
-                .into_response();
-        }
-        return StatusCode::BAD_GATEWAY.into_response();
-    }
-
-    // An internal package whose cached copy the store could not read is unavailable, not absent.
-    if let Some((key, e)) = read_failure.as_ref().filter(|_| is_internal(state, name)) {
-        return crate::registry::local_copy_unreadable("npm", key, e);
-    }
-    if let Some(response) = crate::curation::check_namespace_isolation(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Npm,
-        name,
-    ) {
-        return response;
-    }
-    let Some(upstream) = state.config.npm.route(path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let url = format!("{}/{}", upstream.url.trim_end_matches('/'), path);
-    match proxy_fetch(
-        metadata_client(state, upstream.scoped),
-        &url,
-        Duration::from_secs(state.config.npm.proxy_timeout),
-        upstream.auth,
-        &state.circuit_breaker,
-        BreakerScope::upstream(RegistryType::Npm, upstream.url),
-    )
-    .await
-    {
-        Ok(data) => {
-            let Some(rewritten) = rewrite_for_nora(state, &data, upstream.url, path, Links::Stored)
-            else {
-                return StatusCode::NOT_FOUND.into_response();
-            };
-            if document == Document::Packument {
-                record_first_seen(state, cache_key, &rewritten, None).await;
-            }
-            // One body for the cache write and the answer, shared rather than copied (#1305).
-            let rewritten = Bytes::from(rewritten);
-            let on_nora = copy_on_nora(state, path, &rewritten);
-            let storage = state.storage.clone();
-            let key = cache_key.to_string();
-            let body = rewritten.clone();
-            let origin = origin_of(upstream.url);
-            let lock = document_lock(state, cache_key);
-            let task = async move {
-                // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295).
-                // Nothing else is locked under it.
-                let _guard = lock.lock().await;
-                if let Err(e) = put_without_validators(&storage, &key, &body, &origin).await {
-                    tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache metadata");
-                }
-            };
-            state.cache_writes.spawn("npm", task);
-            served_metadata(
-                state,
-                headers,
-                path,
-                document,
-                rewritten,
-                on_nora,
-                &|_: &str| false,
-                upstream.url,
-            )
-        }
-        Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
-        Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            tracing::warn!(registry = "npm", path = %path, error = ?e, "npm upstream failed, returning 502");
-            StatusCode::BAD_GATEWAY.into_response()
-        }
-    }
-}
-
-/// Fetch an upstream metadata document in `highest_version` mode, from the ranked upstreams
-/// in order. The first upstream that answers a rewriteable document answers the request alone
-/// and its rewritten bytes are cached with its origin.
-async fn fetch_upstream_metadata_ranked(
-    state: &AppState,
-    headers: &HeaderMap,
-    path: &str,
-    name: &str,
-    cache_key: &str,
-    document: Document,
-    ranked: &[usize],
-) -> Response {
-    let candidates = state.config.npm.candidates(name);
-    if candidates.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let indices: Vec<usize> = if ranked.is_empty() {
-        (0..candidates.len()).collect()
-    } else {
-        ranked.to_vec()
-    };
-    let mut miss = UpstreamMiss::default();
-    for index in indices {
-        let Some(candidate) = candidates.get(index) else {
-            continue;
-        };
-        let url = format!("{}/{}", candidate.url.trim_end_matches('/'), path);
-        match proxy_fetch(
-            metadata_client(state, candidate.scoped),
-            &url,
-            Duration::from_secs(state.config.npm.proxy_timeout),
-            candidate.auth,
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::Npm, candidate.url),
-        )
-        .await
-        {
-            Ok(data) => {
-                let Some(rewritten) =
-                    rewrite_for_nora(state, &data, candidate.url, path, Links::Stored)
-                else {
-                    miss.answered();
-                    continue;
-                };
-                if document == Document::Packument {
-                    record_first_seen(state, cache_key, &rewritten, None).await;
-                }
-                let rewritten = Bytes::from(rewritten);
-                let on_nora = copy_on_nora(state, path, &rewritten);
-                let storage = state.storage.clone();
-                let key = cache_key.to_string();
-                let body = rewritten.clone();
-                let origin = origin_of(candidate.url);
-                let lock = document_lock(state, cache_key);
-                let task = async move {
-                    let _guard = lock.lock().await;
-                    if let Err(e) = put_without_validators(&storage, &key, &body, &origin).await {
-                        tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache metadata");
-                    }
-                };
-                state.cache_writes.spawn("npm", task);
-                return served_metadata(
-                    state,
-                    headers,
-                    path,
-                    document,
-                    rewritten,
-                    on_nora,
-                    &|_: &str| false,
-                    candidate.url,
-                );
-            }
-            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
-            Err(e) => {
-                tracing::debug!(
-                    registry = "npm",
-                    path = %path,
-                    upstream = candidate.url,
-                    error = ?e,
-                    "npm upstream metadata fetch failed, trying next ranked upstream"
-                );
-                miss.record(&e);
-            }
-        }
-    }
-    miss.response("npm", path)
-}
-
-/// `highest_version` metadata path: rank upstreams, keep the cached copy only while its source
-/// is the winner, revalidate a stale copy from its recorded source then the ranking, and fetch a
-/// cold document from the ranked chain.
-async fn upstream_metadata_ranked(
-    state: &AppState,
-    headers: &HeaderMap,
-    path: &str,
-    name: &str,
-    cache_key: &str,
-    document: Document,
+    sources: &[Source],
+    local_present: bool,
+    upstream_indices: &[usize],
+    local_fallback: Option<&Published>,
     legacy_key: &str,
 ) -> Response {
     let read_with = read_validators(&state.storage, cache_key)
@@ -3538,39 +3313,48 @@ async fn upstream_metadata_ranked(
         }
     }
     let internal = is_internal(state, name);
-    let candidates = state.config.npm.candidates(name);
-    let mut ranked: Vec<usize> = Vec::new();
-    if !internal && !candidates.is_empty() {
-        match rank_npm_upstreams(state, name).await {
-            Ok(ranked_) => ranked = ranked_,
-            Err(_) => return crate::upstream_client::refused_response(),
-        }
-    }
-    let winner_url = ranked
-        .first()
-        .and_then(|&index| candidates.get(index))
-        .map(|upstream| upstream.url.to_string());
-
+    let winner_url = upstream_indices.first().and_then(|&index| {
+        sources
+            .get(index)
+            .and_then(|source| npm_source_upstream(&state.config.npm, source))
+            .map(|upstream| upstream.url.to_string())
+    });
     if let Some((data, from_key)) = cached {
-        let recorded = crate::registry::recorded_origin(&state.storage, &from_key).await;
+        // With one upstream there is no ranking winner to compare a provenance record against:
+        // the cached copy is served as it was on main (and no extra object is read).
+        let multi_upstream = sources
+            .iter()
+            .filter(|source| source.upstream_index.is_some())
+            .count()
+            > 1;
+        let recorded = if multi_upstream {
+            crate::registry::recorded_origin(&state.storage, &from_key).await
+        } else {
+            None
+        };
         let placement_url =
             npm_placement_url(state, path, recorded.as_deref(), winner_url.as_deref());
-        let origin_matches_winner = if internal || candidates.is_empty() {
+        let origin_matches_winner = if internal {
             true
         } else {
-            match &winner_url {
-                Some(winner) => {
-                    recorded.as_deref()
-                        == Some(
-                            crate::registry::origin_identity(RegistryType::Npm, winner).as_str(),
-                        )
+            match (recorded.as_deref(), winner_url.as_deref()) {
+                (Some(origin), Some(winner)) => {
+                    origin == crate::registry::origin_identity(RegistryType::Npm, winner)
                 }
-                None => true,
+                _ => true,
             }
         };
         if !origin_matches_winner {
-            return fetch_upstream_metadata_ranked(
-                state, headers, path, name, cache_key, document, &ranked,
+            return fetch_upstream_metadata_sources(
+                state,
+                headers,
+                path,
+                name,
+                cache_key,
+                document,
+                sources,
+                upstream_indices,
+                local_fallback,
             )
             .await;
         }
@@ -3609,7 +3393,7 @@ async fn upstream_metadata_ranked(
             };
         }
         let refetch = || async {
-            refetch_metadata(
+            refetch_metadata_plan(
                 state,
                 path,
                 cache_key,
@@ -3617,6 +3401,8 @@ async fn upstream_metadata_ranked(
                 document == Document::Packument,
                 !past_nora,
                 held.clone(),
+                sources,
+                local_present,
             )
             .await
             .map_or_else(
@@ -3652,6 +3438,9 @@ async fn upstream_metadata_ranked(
                 &placement_url,
             );
         }
+        if let Some(published) = local_fallback {
+            return local_metadata_response(state, headers, path, name, published).await;
+        }
         if state.config.npm.serve_stale {
             tracing::warn!(registry = "npm", path = %path, "npm upstream unavailable, serving stale metadata");
             let Some(data) = served else {
@@ -3678,7 +3467,6 @@ async fn upstream_metadata_ranked(
         }
         return StatusCode::BAD_GATEWAY.into_response();
     }
-
     if let Some((key, e)) = read_failure.as_ref().filter(|_| internal) {
         return crate::registry::local_copy_unreadable("npm", key, e);
     }
@@ -3692,12 +3480,110 @@ async fn upstream_metadata_ranked(
     if internal {
         return StatusCode::NOT_FOUND.into_response();
     }
-    fetch_upstream_metadata_ranked(state, headers, path, name, cache_key, document, &ranked).await
+    fetch_upstream_metadata_sources(
+        state,
+        headers,
+        path,
+        name,
+        cache_key,
+        document,
+        sources,
+        upstream_indices,
+        local_fallback,
+    )
+    .await
 }
 
-// ============================================================================
-// npm publish
-// ============================================================================
+/// Fetch an upstream metadata document in ranked order. The first upstream that answers a
+/// rewriteable document answers the request alone and its rewritten bytes are cached with its
+/// origin; when all of them fail or miss, the local fallback answers if one is present.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_upstream_metadata_sources(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    name: &str,
+    cache_key: &str,
+    document: Document,
+    sources: &[Source],
+    upstream_indices: &[usize],
+    local_fallback: Option<&Published>,
+) -> Response {
+    let mut miss = UpstreamMiss::default();
+    for &index in upstream_indices {
+        let Some(source) = sources.get(index) else {
+            continue;
+        };
+        let Some(upstream) = npm_source_upstream(&state.config.npm, source) else {
+            continue;
+        };
+        let upstream_url = upstream.url;
+        let url = format!("{}/{}", upstream_url.trim_end_matches('/'), path);
+        match proxy_fetch(
+            metadata_client(state, upstream.scoped),
+            &url,
+            Duration::from_secs(state.config.npm.proxy_timeout),
+            upstream.auth,
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::Npm, upstream_url),
+        )
+        .await
+        {
+            Ok(data) => {
+                let Some(rewritten) =
+                    rewrite_for_nora(state, &data, upstream_url, path, Links::Stored)
+                else {
+                    miss.answered();
+                    continue;
+                };
+                if document == Document::Packument {
+                    record_first_seen(state, cache_key, &rewritten, None).await;
+                }
+                let rewritten = Bytes::from(rewritten);
+                let on_nora = copy_on_nora(state, path, &rewritten);
+                let storage = state.storage.clone();
+                let key = cache_key.to_string();
+                let body = rewritten.clone();
+                let origin = origin_of(upstream_url);
+                let lock = document_lock(state, cache_key);
+                let task = async move {
+                    let _guard = lock.lock().await;
+                    if let Err(e) = put_without_validators(&storage, &key, &body, &origin).await {
+                        tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache metadata");
+                    }
+                };
+                state.cache_writes.spawn("npm", task);
+                return served_metadata(
+                    state,
+                    headers,
+                    path,
+                    document,
+                    rewritten,
+                    on_nora,
+                    &|_: &str| false,
+                    upstream_url,
+                );
+            }
+            Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
+            Err(e) => {
+                tracing::debug!(
+                    registry = "npm",
+                    path = %path,
+                    upstream = upstream_url,
+                    error = ?e,
+                    "npm upstream metadata fetch failed, trying next ranked upstream"
+                );
+                miss.record(&e);
+            }
+        }
+    }
+    if let Some(published) = local_fallback {
+        return local_metadata_response(state, headers, path, name, published).await;
+    }
+    miss.response("npm", path)
+} // ============================================================================
+  // npm publish
+  // ============================================================================
 
 /// Validate attachment filename: only safe characters, no path traversal.
 /// Whether a request path holds only what an npm package name, scope, version, tarball file name
@@ -4482,10 +4368,6 @@ async fn ensure_npm_metadata_cached(
     state: &AppState,
     package_name: &str,
 ) -> Option<(String, Bytes)> {
-    if state.config.upstream_selection_of(RegistryType::Npm) == UpstreamSelection::HighestVersion {
-        let legacy_key = legacy_cache_key(package_name);
-        return ensure_npm_metadata_cached_ranked(state, package_name, &legacy_key).await;
-    }
     // A published package's dates are in its own packument; nothing upstream is cached for it.
     if !matches!(
         published_state(&state.storage, package_name).await,
@@ -4501,6 +4383,7 @@ async fn ensure_npm_metadata_cached(
             match cached_copy_trusted(state, package_name, cached, package_name, None).await {
                 Ok(true) => return Some((cached.to_string(), data)),
                 Ok(false) => {}
+
                 // Whether the copy is trusted cannot be told: nothing is fetched or written, and
                 // the date stays unknown (the package is held as new).
                 Err(e) => {
@@ -4510,123 +4393,57 @@ async fn ensure_npm_metadata_cached(
             }
         }
     }
-    // #68: never fetch an internal-namespace package's metadata upstream.
-    if crate::curation::is_internal_namespace(
-        &state.curation().curation_engine,
-        crate::curation::RegistryType::Npm,
-        package_name,
-    ) {
-        return None;
-    }
-    let upstream = state.config.npm.route(package_name)?;
-    let proxy_url = upstream.url;
-    let url = format!("{}/{}", proxy_url.trim_end_matches('/'), package_name);
-    if let Ok(data) = proxy_fetch(
-        metadata_client(state, upstream.scoped),
-        &url,
-        Duration::from_secs(state.config.npm.proxy_timeout),
-        upstream.auth,
-        &state.circuit_breaker,
-        BreakerScope::upstream(RegistryType::Npm, upstream.url),
-    )
-    .await
-    {
-        // Rewrite tarball URLs to point at NORA, exactly as the proxy path and
-        // refetch_metadata do, so a subsequent client reading the cached
-        // packument is not sent back to the upstream.
-        if let Some(rewritten) =
-            rewrite_for_nora(state, &data, proxy_url, package_name, Links::Stored)
-        {
-            // The write is a task of its own, awaited: the date is readable on this request, and a
-            // request dropped meanwhile leaves the write to finish whole (#1295).
-            let lock = document_lock(state, &key);
-            let storage = state.storage.clone();
-            let origin = origin_of(proxy_url);
-            let (done, written) = tokio::sync::oneshot::channel();
-            state.cache_writes.spawn("npm", async move {
-                // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295).
-                // Nothing else is locked under it.
-                let _guard = lock.lock().await;
-                let _ = put_without_validators(&storage, &key, &rewritten, &origin).await;
-                let _ = done.send(());
-            });
-            // CANCEL-SAFETY: only waits for the task; dropped, the write runs on.
-            let _ = written.await;
-        }
-    }
-    None
-}
 
-/// highest_version metadata self-prime for a tarball-first request: fetch the packument from
-/// the ranked winner (falling back on failure) and cache it with the serving upstream's origin.
-async fn ensure_npm_metadata_cached_ranked(
-    state: &AppState,
-    package_name: &str,
-    legacy_key: &str,
-) -> Option<(String, Bytes)> {
-    if !matches!(
-        published_state(&state.storage, package_name).await,
-        Published::No
-    ) {
-        return None;
-    }
-    let key = upstream_packument_key(package_name);
-    for cached in [key.as_str(), legacy_key] {
-        if let Ok(data) = state.storage.get(cached).await {
-            match cached_copy_trusted(state, package_name, cached, package_name, None).await {
-                Ok(true) => return Some((cached.to_string(), data)),
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(registry = "npm", package = %package_name, prefix = %format!("npm/{package_name}/versions/"), error = %e.operator_detail(), "npm: published versions not listed; release dates not fetched");
-                    return None;
-                }
-            }
-        }
-    }
+    // #68: never fetch an internal-namespace package's metadata upstream.
     if is_internal(state, package_name) {
         return None;
     }
-    let candidates = state.config.npm.candidates(package_name);
-    if candidates.is_empty() {
-        return None;
-    }
-    let ranked = match rank_npm_upstreams(state, package_name).await {
-        Ok(ranked) => ranked,
+    let sources = npm_candidate_sources(state, package_name);
+    let chain = match npm_rank_sources(state, package_name, &sources, false).await {
+        Ok(chain) => chain,
         Err(_) => return None,
     };
-    let indices: Vec<usize> = if ranked.is_empty() {
-        (0..candidates.len()).collect()
-    } else {
-        ranked
-    };
-    for index in indices {
-        let Some(candidate) = candidates.get(index) else {
+    for index in chain {
+        let Some(source) = sources.get(index) else {
             continue;
         };
-        let url = format!("{}/{}", candidate.url.trim_end_matches('/'), package_name);
+        let Some(upstream) = npm_source_upstream(&state.config.npm, source) else {
+            continue;
+        };
+        let proxy_url = upstream.url;
+        let url = format!("{}/{}", proxy_url.trim_end_matches('/'), package_name);
         match proxy_fetch(
-            metadata_client(state, candidate.scoped),
+            metadata_client(state, upstream.scoped),
             &url,
             Duration::from_secs(state.config.npm.proxy_timeout),
-            candidate.auth,
+            upstream.auth,
             &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::Npm, candidate.url),
+            BreakerScope::upstream(RegistryType::Npm, upstream.url),
         )
         .await
         {
             Ok(data) => {
+                // Rewrite tarball URLs to point at NORA, exactly as the proxy path and
+                // refetch_metadata do, so a subsequent client reading the cached
+                // packument is not sent back to the upstream.
                 if let Some(rewritten) =
-                    rewrite_for_nora(state, &data, candidate.url, package_name, Links::Stored)
+                    rewrite_for_nora(state, &data, proxy_url, package_name, Links::Stored)
                 {
+                    // The write is a task of its own, awaited: the date is readable on this request,
+                    // and a request dropped meanwhile leaves the write to finish whole (#1295).
                     let lock = document_lock(state, &key);
                     let storage = state.storage.clone();
-                    let origin = origin_of(candidate.url);
+                    let origin = origin_of(proxy_url);
                     let (done, written) = tokio::sync::oneshot::channel();
                     state.cache_writes.spawn("npm", async move {
+                        // LOCK-SAFE: tokio mutex, the one every write of this document holds (#1295).
+                        // Nothing else is locked under it.
                         let _guard = lock.lock().await;
                         let _ = put_without_validators(&storage, &key, &rewritten, &origin).await;
                         let _ = done.send(());
                     });
+
+                    // CANCEL-SAFETY: only waits for the task; dropped, the write runs on.
                     let _ = written.await;
                 }
                 return None;
@@ -4636,7 +4453,7 @@ async fn ensure_npm_metadata_cached_ranked(
                 tracing::debug!(
                     registry = "npm",
                     package = %package_name,
-                    upstream = candidate.url,
+                    upstream = proxy_url,
                     error = ?e,
                     "npm metadata self-prime failed, trying next ranked upstream"
                 );
@@ -4645,7 +4462,6 @@ async fn ensure_npm_metadata_cached_ranked(
     }
     None
 }
-
 /// Extract publish date for a specific version from cached npm metadata.
 ///
 /// npm metadata JSON has a `time` object mapping versions to ISO 8601 dates:
@@ -12162,11 +11978,11 @@ mod published_and_upstream_keys {
             [
                 "document_lock",
                 "handle_publish",
+                "local_dist_tags_response",
+                "local_metadata_response",
                 "packument_key_for_reading",
                 "published_packument_response",
                 "published_state",
-                "serve_dist_tags",
-                "serve_metadata",
                 "store_assembled_packument",
             ]
         );
@@ -12176,8 +11992,8 @@ mod published_and_upstream_keys {
                 "ensure_npm_metadata_cached",
                 "handle_request",
                 "packument_key_for_reading",
+                "serve_metadata",
                 "trusted_copy",
-                "upstream_metadata",
             ]
         );
     }
@@ -18778,23 +18594,28 @@ mod meta_writes_tests {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod upstream_selection_tests {
-    use crate::config::UpstreamSelection;
+mod source_model_tests {
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn npm_context(entries: serde_json::Value, selection: UpstreamSelection) -> TestContext {
+    fn npm_context(entries: serde_json::Value) -> TestContext {
+        npm_context_with(entries, |_| {})
+    }
+
+    fn npm_context_with(
+        entries: serde_json::Value,
+        customize: impl FnOnce(&mut crate::config::Config),
+    ) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.npm.proxies = serde_json::from_value(entries).unwrap();
             cfg.npm.proxy = None;
-            cfg.npm.upstream_selection = selection;
             cfg.npm.metadata_ttl = 300;
             cfg.server.trust_upstream_dates = false;
+            customize(cfg);
         })
     }
-
     fn packument(name: &str, base: &str, versions: &[&str], marker: &str) -> String {
         let bare = name.rsplit('/').next().unwrap_or(name);
         let mut map = serde_json::Map::new();
@@ -18843,10 +18664,6 @@ mod upstream_selection_tests {
             .count()
     }
 
-    fn highest() -> UpstreamSelection {
-        UpstreamSelection::HighestVersion
-    }
-
     #[tokio::test]
     async fn higher_version_upstream_wins_for_the_packument() {
         let a = MockServer::start().await;
@@ -18865,7 +18682,7 @@ mod upstream_selection_tests {
             packument("pkg", &b.uri(), &["2.0.0"], "from-b"),
         )
         .await;
-        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -18900,7 +18717,7 @@ mod upstream_selection_tests {
             packument("pkg", &b.uri(), &["2.0.0", "1.2.0"], "from-b"),
         )
         .await;
-        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -18923,7 +18740,7 @@ mod upstream_selection_tests {
         )
         .await;
         mount_body(&b, "/pkg", 200, "not-json".to_string()).await;
-        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -18950,7 +18767,7 @@ mod upstream_selection_tests {
         .await;
         mount_bytes(&a, "/pkg/-/pkg-1.0.0.tgz", 404, Vec::new()).await;
         mount_bytes(&b, "/pkg/-/pkg-1.0.0.tgz", 200, b"TGZ-B".to_vec()).await;
-        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"TGZ-B");
@@ -18978,7 +18795,7 @@ mod upstream_selection_tests {
         .await;
         mount_bytes(&a, "/pkg/-/pkg-1.0.0.tgz", 503, Vec::new()).await;
         mount_bytes(&b, "/pkg/-/pkg-1.0.0.tgz", 200, b"TGZ-B".to_vec()).await;
-        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"TGZ-B");
@@ -19009,7 +18826,7 @@ mod upstream_selection_tests {
             {"url": a.uri(), "auth": "alice:secret"},
             {"url": b.uri(), "auth": "bob:other"}
         ]);
-        let ctx = npm_context(entries, highest());
+        let ctx = npm_context(entries);
         let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_bytes(resp).await;
@@ -19062,7 +18879,7 @@ mod upstream_selection_tests {
             public.uri(),
             {"url": private.uri(), "scopes": ["@vendor"]}
         ]);
-        let ctx = npm_context(entries, highest());
+        let ctx = npm_context(entries);
         let resp = send(&ctx.app, Method::GET, "/npm/@vendor%2fpkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -19093,7 +18910,7 @@ mod upstream_selection_tests {
             packument("pkg", &b.uri(), &["2.0.0"], "from-b"),
         )
         .await;
-        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = npm_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         ctx.state.cache_writes.settled().await;
@@ -19107,7 +18924,7 @@ mod upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_asks_only_the_first_upstream() {
+    async fn anchor_sources_keep_order_and_first_answers() {
         let a = MockServer::start().await;
         let b = MockServer::start().await;
         mount_body(
@@ -19126,25 +18943,293 @@ mod upstream_selection_tests {
         .await;
         mount_bytes(&a, "/pkg/-/pkg-1.0.0.tgz", 200, b"TGZ-A".to_vec()).await;
         mount_bytes(&b, "/pkg/-/pkg-1.0.0.tgz", 200, b"TGZ-B".to_vec()).await;
-        let ctx = npm_context(
-            serde_json::json!([a.uri(), b.uri()]),
-            UpstreamSelection::Order,
-        );
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a", "ignore_version": true},
+            {"url": b.uri(), "name": "b", "ignore_version": true}
+        ]);
+        let ctx = npm_context(entries);
         let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
         assert!(body.contains("from-a"), "{body}");
-        assert_eq!(count_path(&a, "/pkg").await, 1);
-        assert!(
-            b.received_requests().await.unwrap().is_empty(),
-            "order mode asked another upstream"
-        );
+        assert!(!body.contains("from-b"), "{body}");
         let resp = send(&ctx.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"TGZ-A");
+        assert_eq!(count_path(&b, "/pkg/-/pkg-1.0.0.tgz").await, 0);
+    }
+
+    #[tokio::test]
+    async fn package_sources_rule_queries_only_the_named_source() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_body(
+            &a,
+            "/pkg",
+            200,
+            packument("pkg", &a.uri(), &["1.0.0"], "from-a"),
+        )
+        .await;
+        mount_body(
+            &b,
+            "/pkg",
+            200,
+            packument("pkg", &b.uri(), &["2.0.0"], "from-b"),
+        )
+        .await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a"},
+            {"url": b.uri(), "name": "b"}
+        ]);
+        let ctx = npm_context_with(entries, |cfg| {
+            cfg.npm.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "pkg".to_string(),
+                sources: vec!["a".to_string()],
+            }];
+        });
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("from-a"), "{body}");
+        assert!(!body.contains("from-b"), "{body}");
+        assert!(!a.received_requests().await.unwrap().is_empty());
         assert!(
             b.received_requests().await.unwrap().is_empty(),
-            "order mode asked another upstream for a tarball"
+            "unnamed upstream was asked"
         );
+
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        mount_body(
+            &c,
+            "/pkg",
+            200,
+            packument("pkg", &c.uri(), &["1.0.0"], "from-c"),
+        )
+        .await;
+        mount_body(
+            &d,
+            "/pkg",
+            200,
+            packument("pkg", &d.uri(), &["2.0.0"], "from-d"),
+        )
+        .await;
+        let entries = serde_json::json!([
+            {"url": c.uri(), "name": "a"},
+            {"url": d.uri(), "name": "b"}
+        ]);
+        let ctx = npm_context_with(entries, |cfg| {
+            cfg.npm.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "pkg".to_string(),
+                sources: vec!["local".to_string()],
+            }];
+        });
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(c.received_requests().await.unwrap().is_empty());
+        assert!(d.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_source_is_only_queried_when_a_rule_names_it() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_body(
+            &a,
+            "/pkg",
+            200,
+            packument("pkg", &a.uri(), &["1.0.0"], "from-a"),
+        )
+        .await;
+        mount_body(
+            &b,
+            "/pkg",
+            200,
+            packument("pkg", &b.uri(), &["2.0.0"], "from-b"),
+        )
+        .await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a"},
+            {"url": b.uri(), "name": "b", "explicit": true}
+        ]);
+        let ctx = npm_context(entries);
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("from-a"), "{body}");
+        assert!(
+            b.received_requests().await.unwrap().is_empty(),
+            "explicit upstream asked without a rule"
+        );
+
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        mount_body(
+            &c,
+            "/pkg",
+            200,
+            packument("pkg", &c.uri(), &["1.0.0"], "from-c"),
+        )
+        .await;
+        mount_body(
+            &d,
+            "/pkg",
+            200,
+            packument("pkg", &d.uri(), &["2.0.0"], "from-d"),
+        )
+        .await;
+        let entries = serde_json::json!([
+            {"url": c.uri(), "name": "a"},
+            {"url": d.uri(), "name": "b", "explicit": true}
+        ]);
+        let ctx = npm_context_with(entries, |cfg| {
+            cfg.npm.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "pkg".to_string(),
+                sources: vec!["b".to_string()],
+            }];
+        });
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("from-d"), "{body}");
+        assert!(
+            c.received_requests().await.unwrap().is_empty(),
+            "upstream not named by the rule was asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_in_the_middle_ranks_each_segment() {
+        let a = MockServer::start().await;
+        let anchor = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_body(
+            &a,
+            "/pkg",
+            200,
+            packument("pkg", &a.uri(), &["1.0.0"], "from-a"),
+        )
+        .await;
+        mount_body(
+            &anchor,
+            "/pkg",
+            200,
+            packument("pkg", &anchor.uri(), &["1.5.0"], "from-anchor"),
+        )
+        .await;
+        mount_body(
+            &b,
+            "/pkg",
+            200,
+            packument("pkg", &b.uri(), &["3.0.0"], "from-b"),
+        )
+        .await;
+        let entries = serde_json::json!([
+            {"url": a.uri(), "name": "a"},
+            {"url": anchor.uri(), "name": "anchor", "ignore_version": true},
+            {"url": b.uri(), "name": "b"}
+        ]);
+        let ctx = npm_context_with(entries, |cfg| {
+            cfg.npm.source_order = Some(vec![
+                "local".to_string(),
+                "a".to_string(),
+                "anchor".to_string(),
+                "b".to_string(),
+            ]);
+        });
+        let resp = send(&ctx.app, Method::GET, "/npm/pkg", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(
+            body.contains("from-a"),
+            "segment before the anchor wins: {body}"
+        );
+        assert!(
+            !body.contains("from-b"),
+            "versions are compared only inside a segment: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_after_upstream_lets_the_upstream_override_a_hosted_package() {
+        use axum::body::Body;
+        use base64::Engine as _;
+        let upstream = MockServer::start().await;
+        mount_body(
+            &upstream,
+            "/corp-lib",
+            200,
+            packument("corp-lib", &upstream.uri(), &["2.0.0"], "from-upstream"),
+        )
+        .await;
+        mount_bytes(
+            &upstream,
+            "/corp-lib/-/corp-lib-2.0.0.tgz",
+            200,
+            b"UPSTREAM-TGZ".to_vec(),
+        )
+        .await;
+        let entries = serde_json::json!([{"url": upstream.uri(), "name": "up"}]);
+        let ctx = npm_context_with(entries, |cfg| {
+            cfg.npm.source_order = Some(vec!["up".to_string(), "local".to_string()]);
+            // A fresh cached upstream copy is still the upstream's answer; expire it so the
+            // fallback request has to consult the (now missing) upstream and reach local.
+            cfg.npm.metadata_ttl = 0;
+        });
+        let payload = serde_json::json!({
+            "name": "corp-lib",
+            "versions": {"1.0.0": {"name": "corp-lib", "version": "1.0.0", "dist": {}}},
+            "_attachments": {"corp-lib-1.0.0.tgz": {
+                "data": base64::engine::general_purpose::STANDARD.encode(b"LOCAL-TGZ")
+            }},
+            "dist-tags": {"latest": "1.0.0"}
+        });
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/npm/corp-lib",
+            Body::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // Metadata: the ranked upstream answers, overriding the hosted package.
+        let resp = send(&ctx.app, Method::GET, "/npm/corp-lib", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("from-upstream"), "{body}");
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(!body.contains("1.0.0"), "local packument leaked: {body}");
+
+        // Download of the upstream version comes from the upstream.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib/-/corp-lib-2.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"UPSTREAM-TGZ");
+
+        // A locally published tarball the upstream does not list falls back to the local source.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib/-/corp-lib-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"LOCAL-TGZ");
+
+        // When the upstream misses the package, the hosted source answers metadata again.
+        upstream.reset().await;
+        mount_body(&upstream, "/corp-lib", 404, String::new()).await;
+        let resp = send(&ctx.app, Method::GET, "/npm/corp-lib", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("1.0.0"), "local fallback: {body}");
+        assert!(!body.contains("2.0.0"), "upstream still listed: {body}");
     }
 }

@@ -22,15 +22,18 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{ProxyEntry, UpstreamAuth, UpstreamSelection};
+use crate::config::{ProxyEntry, UpstreamAuth};
 use crate::registry::{
     nora_base_url, origin_identity, proxy_fetch, proxy_fetch_conditional, read_validators,
     record_origin, recorded_origin, write_validators, ProxyError, Revalidation, UpstreamMiss,
     Validators,
 };
 use crate::registry_type::RegistryType;
+use crate::sources::{candidates_for_config, sources_for_config};
 use crate::upstream_client::UpstreamError;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -304,7 +307,10 @@ async fn download_tarball(
     // Release date for the digest-quarantine first-seen clock (#748/#750): the
     // Galaxy versions metadata (cached by version_list) carries per-version
     // created_at. Hosted-only uses mtime.
-    let publish_date = if configured_upstreams(&state).is_empty() {
+    let publish_date = if !configured_upstreams(&state)
+        .iter()
+        .any(|up| !up.url().trim().is_empty())
+    {
         crate::curation::extract_mtime_as_publish_date(&state.storage, &storage_key).await
     } else if state.config.server.trust_upstream_dates {
         extract_ansible_publish_date(&state.storage, ns, name, ver).await
@@ -426,20 +432,13 @@ async fn download_tarball(
 
     // Fetch from upstream — none when the operator switched it off.
     let ups = configured_upstreams(&state);
-    if ups.is_empty() {
+    let order = match ranked_order(&state, &ups, ns, name).await {
+        Ok(order) => order,
+        Err(response) => return response,
+    };
+    if order.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let highest = state.config.upstream_selection_of(RegistryType::Ansible)
-        == UpstreamSelection::HighestVersion;
-    let ranked = if highest {
-        match ranked_order(&state, &ups, ns, name).await {
-            Ok(ranked) => ranked,
-            Err(response) => return response,
-        }
-    } else {
-        Vec::new()
-    };
-    let order = candidate_order(ranked, ups.len());
     let mut miss = UpstreamMiss::default();
     let mut failed = false;
     for index in order {
@@ -457,7 +456,7 @@ async fn download_tarball(
             Duration::from_secs(state.config.ansible.proxy_timeout),
             up.auth().map(UpstreamAuth::Basic),
             &state.circuit_breaker,
-            breaker_scope(highest, RegistryType::Ansible, up),
+            BreakerScope::upstream(RegistryType::Ansible, up.url()),
         )
         .await
         {
@@ -485,16 +484,10 @@ async fn download_tarball(
                     .audit
                     .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
 
-                if highest {
-                    if let Err(e) = state.storage.put(&storage_key, &bytes).await {
-                        tracing::warn!(key = %storage_key, error = ?e, "ansible: failed to cache tarball");
-                    } else if let Err(e) =
-                        record_origin(&state.storage, &storage_key, up.url()).await
-                    {
-                        tracing::warn!(key = %storage_key, error = ?e, "ansible: failed to record tarball origin");
-                    }
-                } else {
-                    state.spawn_cache_immutable("ansible", storage_key, Bytes::from(bytes.clone()));
+                if let Err(e) = state.storage.put(&storage_key, &bytes).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "ansible: failed to cache tarball");
+                } else if let Err(e) = record_origin(&state.storage, &storage_key, up.url()).await {
+                    tracing::warn!(key = %storage_key, error = ?e, "ansible: failed to record tarball origin");
                 }
                 let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
                     state.config.curation.ansible.quarantine.as_ref().or(state
@@ -560,8 +553,6 @@ struct ProxyTarget {
 async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) -> Response {
     let base_url = nora_base_url(state);
     let cache_key = target.cache_key.as_str();
-    let highest = state.config.upstream_selection_of(RegistryType::Ansible)
-        == UpstreamSelection::HighestVersion;
 
     // Read cache eagerly so stale data is available on upstream failure.
     let cached_data = state.storage.get(cache_key).await.ok();
@@ -606,7 +597,7 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
     }
 
     // No upstream when the operator switched it off: what is stored is all there is.
-    if ups.is_empty() {
+    if !ups.iter().any(|up| !up.url().trim().is_empty()) {
         return match cached_data {
             Some(data) => {
                 let text = String::from_utf8_lossy(&data);
@@ -616,20 +607,23 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
         };
     }
 
-    let ranked = match &target.coordinate {
-        Some((ns, name)) if highest => match ranked_order(state, ups, ns, name).await {
-            Ok(ranked) => ranked,
+    let order = match &target.coordinate {
+        Some((ns, name)) => match ranked_order(state, ups, ns, name).await {
+            Ok(order) => order,
             Err(response) => return response,
         },
-        _ => Vec::new(),
+        None => index_upstream_order(state, ups),
     };
-    let order =
-        prefer_recorded_origin(state, cache_key, ups, candidate_order(ranked, ups.len())).await;
-    let recorded = if highest {
-        recorded_origin(&state.storage, cache_key).await
-    } else {
-        None
-    };
+    if order.is_empty() {
+        return match cached_data {
+            Some(data) => {
+                let text = String::from_utf8_lossy(&data);
+                with_json(rewrite_from_upstreams(&text, ups, &base_url).into_bytes())
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    let recorded = recorded_origin(&state.storage, cache_key).await;
     let cached_validators = if state.config.ansible.revalidate {
         read_validators(&state.storage, cache_key)
             .await
@@ -641,7 +635,7 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
     let mut failed = false;
     for &index in &order {
         let up = &ups[index];
-        let send_validators = !highest
+        let send_validators = recorded.is_none()
             || recorded.as_deref()
                 == Some(origin_identity(RegistryType::Ansible, up.url()).as_str());
         let validators = if send_validators {
@@ -658,7 +652,7 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
             up.auth().map(UpstreamAuth::Basic),
             &validators,
             &state.circuit_breaker,
-            breaker_scope(highest, RegistryType::Ansible, up),
+            BreakerScope::upstream(RegistryType::Ansible, up.url()),
         )
         .await
         {
@@ -690,20 +684,10 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
                 state.metrics.record_download("ansible");
                 state.metrics.record_cache_hit("ansible");
                 // Re-put bumps the file mtime (the freshness source) without download.
-                if highest {
-                    if let Err(e) = state.storage.put(cache_key, &cached).await {
-                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to refresh metadata");
-                    } else if let Err(e) = record_origin(&state.storage, cache_key, up.url()).await
-                    {
-                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to record metadata origin");
-                    }
-                } else {
-                    let storage = state.storage.clone();
-                    let key_clone = cache_key.to_string();
-                    let body = cached.clone();
-                    state.cache_writes.spawn("ansible", async move {
-                        let _ = storage.put(&key_clone, &body).await;
-                    });
+                if let Err(e) = state.storage.put(cache_key, &cached).await {
+                    tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to refresh metadata");
+                } else if let Err(e) = record_origin(&state.storage, cache_key, up.url()).await {
+                    tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to record metadata origin");
                 }
                 let text = String::from_utf8_lossy(&cached);
                 let rewritten = rewrite_from_upstreams(&text, ups, &base_url);
@@ -727,26 +711,13 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
                 // validator sidecar is written AFTER the body so it never advertises
                 // freshness for a body that is not there.
                 let raw = Bytes::from(body);
-                if highest {
-                    if let Err(e) = state.storage.put(cache_key, &raw).await {
-                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to cache metadata");
-                    } else {
-                        if let Err(e) = record_origin(&state.storage, cache_key, up.url()).await {
-                            tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to record metadata origin");
-                        }
-                        write_validators(&state.storage, cache_key, &validators).await;
-                    }
+                if let Err(e) = state.storage.put(cache_key, &raw).await {
+                    tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to cache metadata");
                 } else {
-                    let storage = state.storage.clone();
-                    let key_clone = cache_key.to_string();
-                    let raw_for_cache = raw.clone();
-                    state.cache_writes.spawn("ansible", async move {
-                        if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
-                            tracing::warn!(key = %key_clone, error = ?e, "ansible proxy: failed to cache metadata");
-                            return;
-                        }
-                        write_validators(&storage, &key_clone, &validators).await;
-                    });
+                    if let Err(e) = record_origin(&state.storage, cache_key, up.url()).await {
+                        tracing::warn!(key = %cache_key, error = ?e, "ansible proxy: failed to record metadata origin");
+                    }
+                    write_validators(&state.storage, cache_key, &validators).await;
                 }
 
                 let text = String::from_utf8_lossy(&raw);
@@ -836,14 +807,19 @@ fn extract_page_param(raw_query: Option<&str>) -> Option<String> {
     None
 }
 
-/// The configured upstreams in written order, empty when the operator switched proxying off.
+/// The configured upstreams in written order (indices match the format's effective upstream list).
 fn configured_upstreams(state: &AppState) -> Vec<ProxyEntry> {
-    state
-        .config
-        .ansible
-        .upstreams()
+    state.config.ansible.upstreams()
+}
+
+/// Upstream indices for a request without a single package coordinate (collection list): every
+/// non-explicit source in effective source order.
+fn index_upstream_order(state: &AppState, ups: &[ProxyEntry]) -> Vec<usize> {
+    sources_for_config(&state.config, RegistryType::Ansible)
         .into_iter()
-        .filter(|up| !up.url().trim().is_empty())
+        .filter(|source| !source.explicit)
+        .filter_map(|source| source.upstream_index)
+        .filter(|&index| ups.get(index).is_some_and(|up| !up.url().trim().is_empty()))
         .collect()
 }
 
@@ -903,105 +879,116 @@ async fn probe_collection(
     }
 }
 
-/// The configured upstream indices ranked for collection `ns.name`; in `order` mode this is
-/// the configured order and asks no upstream.
+/// The candidate upstream indices ranked for collection `ns.name` under the anchored source
+/// model. Entries are indices in `ups`; an empty result means no upstream candidate remains.
 async fn ranked_order(
     state: &AppState,
     ups: &[ProxyEntry],
     ns: &str,
     name: &str,
 ) -> Result<Vec<usize>, Response> {
-    let coordinate = format!("{ns}.{name}");
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    let coordinate = format!("{ns}/{name}");
+    let sources = candidates_for_config(&state.config, RegistryType::Ansible, &coordinate);
+    let candidate_indices: Vec<Option<usize>> = sources
+        .iter()
+        .map(|source| {
+            source
+                .upstream_index
+                .filter(|&index| ups.get(index).is_some_and(|up| !up.url().trim().is_empty()))
+        })
+        .collect();
+    let present: Vec<usize> = candidate_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    if present.len() == 1 {
+        // One candidate: skip the probe; the fetch itself reports its outcome.
+        return Ok(present
+            .iter()
+            .filter_map(|&i| candidate_indices[i])
+            .collect());
+    }
+    let cand_urls: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.map(|i| ups[i].url().to_string()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
     let (ttl, negative_ttl) = rank_ttls(state);
-    match rank_upstreams(
+    let probe_ns = ns.to_string();
+    let probe_name = name.to_string();
+    let ranked = match rank_candidates(
         state,
         RegistryType::Ansible,
         &coordinate,
-        &urls,
+        &cands,
+        false,
         ttl,
         negative_ttl,
         |index, _url| {
             let state = state.clone();
-            let up = ups[index].clone();
-            let ns = ns.to_string();
-            let name = name.to_string();
-            async move { probe_collection(&state, &up, &ns, &name).await }
+            let up = candidate_indices
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|raw| ups.get(raw))
+                .cloned();
+            let ns = probe_ns.clone();
+            let name = probe_name.clone();
+            async move {
+                let Some(up) = up else {
+                    return Ok(ProbeOutcome::Failed);
+                };
+                probe_collection(&state, &up, &ns, &name).await
+            }
         },
     )
     .await
     {
-        Ok(ranked) => Ok(ranked),
+        Ok(ranked) => ranked,
         Err(UpstreamError::Refused(_)) => {
-            Err(UpstreamMiss::of(&ProxyError::Refused).response("ansible", &coordinate))
+            return Err(UpstreamMiss::of(&ProxyError::Refused).response("ansible", &coordinate));
         }
         Err(e) => {
             tracing::debug!(error = ?e, coordinate, "Ansible upstream ranking failed");
-            Err(StatusCode::BAD_GATEWAY.into_response())
+            return Err(StatusCode::BAD_GATEWAY.into_response());
         }
-    }
-}
-
-/// Candidates to walk: the ranking, or every upstream in configured order when none ranked.
-fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
+    };
     if ranked.is_empty() {
-        (0..count).collect()
-    } else {
-        ranked
+        return Ok(present
+            .iter()
+            .filter_map(|&i| candidate_indices[i])
+            .collect());
     }
-}
-
-/// In `highest_version` mode, ask the recorded upstream first while it answers, falling back
-/// to the ranking when the sidecar is missing or names an upstream no longer configured.
-async fn prefer_recorded_origin(
-    state: &AppState,
-    key: &str,
-    ups: &[ProxyEntry],
-    order: Vec<usize>,
-) -> Vec<usize> {
-    if state.config.upstream_selection_of(RegistryType::Ansible)
-        != UpstreamSelection::HighestVersion
-    {
-        return order;
-    }
-    let Some(recorded) = recorded_origin(&state.storage, key).await else {
-        return order;
-    };
-    let Some(pos) = order
-        .iter()
-        .position(|&index| origin_identity(RegistryType::Ansible, ups[index].url()) == recorded)
-    else {
-        return order;
-    };
-    let chosen = order[pos];
-    let mut reordered = Vec::with_capacity(order.len());
-    reordered.push(chosen);
-    reordered.extend(order.iter().copied().filter(|&index| index != chosen));
-    reordered
-}
-
-/// The breaker scope: in `highest_version` mode an upstream's own breaker, in `order` mode the
-/// format's shared breaker as before.
-fn breaker_scope<'a>(
-    highest: bool,
-    registry: RegistryType,
-    up: &'a ProxyEntry,
-) -> BreakerScope<'a> {
-    if highest {
-        BreakerScope::upstream(registry, up.url())
-    } else {
-        BreakerScope::from(registry)
-    }
+    Ok(ranked
+        .into_iter()
+        .filter_map(|candidate| candidate_indices.get(candidate).copied().flatten())
+        .collect())
 }
 
 /// Rewrite URLs of every configured upstream (or the default one when none is configured) to
 /// NORA, so a served document never names an upstream host, selected or not.
 fn rewrite_from_upstreams(text: &str, ups: &[ProxyEntry], base_url: &str) -> String {
-    if ups.is_empty() {
+    let usable: Vec<&ProxyEntry> = ups
+        .iter()
+        .filter(|up| !up.url().trim().is_empty())
+        .collect();
+    if usable.is_empty() {
         return rewrite_ansible_urls(text, UPSTREAM_DEFAULT, base_url);
     }
     let mut rewritten = text.to_string();
-    for up in ups {
+    for up in usable {
         rewritten = rewrite_ansible_urls(&rewritten, up.url(), base_url);
     }
     rewritten
@@ -1399,7 +1386,7 @@ mod tests {
 
     mod multi_upstream {
         use super::*;
-        use crate::config::{Proxy, ProxyEntry, UpstreamSelection};
+        use crate::config::{Proxy, ProxyEntry};
         use crate::test_helpers::{
             body_bytes, create_test_context_with_config, send, upstream_paths,
         };
@@ -1492,20 +1479,37 @@ mod tests {
             a: &MockServer,
             b: &MockServer,
             auth_b: Option<&str>,
-            selection: UpstreamSelection,
         ) -> crate::test_helpers::TestContext {
             let entry_b = match auth_b {
                 Some(credential) => ProxyEntry::Full(Proxy {
                     url: b.uri(),
                     auth: Some(crate::secrets::ProtectedString::new(credential.into())),
+                    ..Default::default()
                 }),
                 None => ProxyEntry::Simple(b.uri()),
             };
             let entries = vec![ProxyEntry::Simple(a.uri()), entry_b];
+            ctx_with_proxies(entries, Vec::new())
+        }
+
+        fn named(up: &MockServer, name: &str, ignore_version: bool, explicit: bool) -> ProxyEntry {
+            ProxyEntry::Full(Proxy {
+                url: up.uri(),
+                name: Some(name.to_string()),
+                ignore_version,
+                explicit,
+                ..Default::default()
+            })
+        }
+
+        fn ctx_with_proxies(
+            entries: Vec<ProxyEntry>,
+            rules: Vec<crate::config::PackageSourceRule>,
+        ) -> crate::test_helpers::TestContext {
             create_test_context_with_config(move |cfg| {
                 cfg.ansible.enabled = true;
                 cfg.ansible.proxies = entries;
-                cfg.ansible.upstream_selection = selection;
+                cfg.ansible.package_sources = rules;
             })
         }
 
@@ -1513,7 +1517,7 @@ mod tests {
         async fn ansible_highest_version_upstream_wins() {
             let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1530,7 +1534,7 @@ mod tests {
         async fn ansible_equal_versions_keep_written_order() {
             let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["1.0.0"], &["1.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1547,7 +1551,7 @@ mod tests {
         async fn ansible_unparseable_versions_keep_written_order() {
             let a = mount_ansible_upstream("a", &["dev-main"], &[], None).await;
             let b = mount_ansible_upstream("b", &["dev-main"], &[], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1564,7 +1568,7 @@ mod tests {
         async fn ansible_missing_version_falls_back_to_next_upstream() {
             let a = mount_ansible_upstream("a", &["2.0.0"], &["2.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["1.0.0"], &["1.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1598,7 +1602,7 @@ mod tests {
             )
             .await;
             let b = mount_ansible_upstream("b", &["1.0.0"], &["1.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1616,7 +1620,7 @@ mod tests {
             let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
             let (a_uri, b_uri) = (a.uri(), b.uri());
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1645,12 +1649,7 @@ mod tests {
             );
             let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], Some(&credential)).await;
-            let ctx = ctx(
-                &a,
-                &b,
-                Some("bot:s3cret"),
-                UpstreamSelection::HighestVersion,
-            );
+            let ctx = ctx(&a, &b, Some("bot:s3cret"));
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1682,7 +1681,7 @@ mod tests {
         async fn ansible_rank_is_probed_once_within_ttl() {
             let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::HighestVersion);
+            let ctx = ctx(&a, &b, None);
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1715,10 +1714,16 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn ansible_order_mode_asks_no_extra_upstream() {
+        async fn ansible_ignore_version_sources_keep_written_order() {
             let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
             let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
-            let ctx = ctx(&a, &b, None, UpstreamSelection::Order);
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a, "alpha", true, false),
+                    named(&b, "beta", true, false),
+                ],
+                Vec::new(),
+            );
             let resp = send(
                 &ctx.app,
                 Method::GET,
@@ -1729,10 +1734,196 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
             assert_eq!(json["x-tag"], "a");
-            assert!(
-                b.received_requests().await.unwrap_or_default().is_empty(),
-                "order mode asked a later upstream"
+            // Both anchors are probed for availability, but the written order decides the answer.
+            assert!(!b.received_requests().await.unwrap_or_default().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ansible_package_sources_limits_probing_and_serving() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let rules = vec![crate::config::PackageSourceRule {
+                pattern: "acme/*".to_string(),
+                sources: vec!["beta".to_string()],
+            }];
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a, "alpha", false, false),
+                    named(&b, "beta", false, false),
+                ],
+                rules,
             );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "b");
+            assert!(a.received_requests().await.unwrap_or_default().is_empty());
+            assert!(!b.received_requests().await.unwrap_or_default().is_empty());
+
+            let a2 = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b2 = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let local_only = vec![crate::config::PackageSourceRule {
+                pattern: "acme/*".to_string(),
+                sources: vec!["local".to_string()],
+            }];
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a2, "alpha", false, false),
+                    named(&b2, "beta", false, false),
+                ],
+                local_only,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+            assert!(b2.received_requests().await.unwrap_or_default().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ansible_explicit_source_only_asked_when_named() {
+            let a = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a, "alpha", false, false),
+                    named(&b, "private", false, true),
+                ],
+                Vec::new(),
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "a");
+            assert!(b.received_requests().await.unwrap_or_default().is_empty());
+
+            let a2 = mount_ansible_upstream("a", &["1.0.0"], &["1.0.0"], None).await;
+            let b2 = mount_ansible_upstream("b", &["2.0.0"], &["2.0.0"], None).await;
+            let rules = vec![crate::config::PackageSourceRule {
+                pattern: "acme/*".to_string(),
+                sources: vec!["private".to_string()],
+            }];
+            let ctx = ctx_with_proxies(
+                vec![
+                    named(&a2, "alpha", false, false),
+                    named(&b2, "private", false, true),
+                ],
+                rules,
+            );
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "b");
+            assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+            assert!(!b2.received_requests().await.unwrap_or_default().is_empty());
+        }
+
+        #[tokio::test]
+        async fn ansible_ignore_version_anchor_splits_version_comparison_segments() {
+            let alpha = mount_ansible_upstream("alpha", &["9.0.0"], &[], None).await;
+            let beta = mount_ansible_upstream("beta", &["1.0.0"], &[], None).await;
+            let gamma = mount_ansible_upstream("gamma", &["2.0.0"], &[], None).await;
+            let delta = mount_ansible_upstream("delta", &["5.0.0"], &[], None).await;
+            let proxies = vec![
+                named(&alpha, "alpha", false, false),
+                named(&beta, "beta", true, false),
+                named(&gamma, "gamma", false, false),
+                named(&delta, "delta", false, false),
+            ];
+            let ctx = ctx_with_proxies(proxies, Vec::new());
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "alpha");
+
+            let alpha_missing = MockServer::start().await;
+            let versions_path = format!("{API_PREFIX}/acme/lib/versions/");
+            mount_get(
+                &alpha_missing,
+                &versions_path,
+                None,
+                ResponseTemplate::new(404),
+                None,
+            )
+            .await;
+            let beta2 = mount_ansible_upstream("beta", &["1.0.0"], &[], None).await;
+            let gamma2 = mount_ansible_upstream("gamma", &["2.0.0"], &[], None).await;
+            let delta2 = mount_ansible_upstream("delta", &["5.0.0"], &[], None).await;
+            let proxies = vec![
+                named(&alpha_missing, "alpha", false, false),
+                named(&beta2, "beta", true, false),
+                named(&gamma2, "gamma", false, false),
+                named(&delta2, "delta", false, false),
+            ];
+            let ctx = ctx_with_proxies(proxies, Vec::new());
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "beta");
+
+            let beta_missing = MockServer::start().await;
+            mount_get(
+                &beta_missing,
+                &versions_path,
+                None,
+                ResponseTemplate::new(404),
+                None,
+            )
+            .await;
+            let gamma3 = mount_ansible_upstream("gamma", &["2.0.0"], &[], None).await;
+            let delta3 = mount_ansible_upstream("delta", &["5.0.0"], &[], None).await;
+            let proxies = vec![
+                named(&alpha_missing, "alpha", false, false),
+                named(&beta_missing, "beta", true, false),
+                named(&gamma3, "gamma", false, false),
+                named(&delta3, "delta", false, false),
+            ];
+            let ctx = ctx_with_proxies(proxies, Vec::new());
+            let resp = send(
+                &ctx.app,
+                Method::GET,
+                "/ansible/v3/collections/acme/lib/versions/",
+                "",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            assert_eq!(json["x-tag"], "delta");
         }
     }
 }

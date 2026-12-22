@@ -15,7 +15,6 @@ use crate::registry_type::RegistryType;
 use crate::settings::{
     self, Applied, Apply, Field, FieldKind, SettingsError, SettingsView, UpstreamsView,
 };
-use crate::upstream_select::UpstreamSelection;
 use crate::AppState;
 use axum::{
     body::Bytes,
@@ -114,7 +113,6 @@ if (!window.noraHtmlErrorSwap) {
 pub(super) struct UiSettingsQuery {
     lang: Option<String>,
     group: Option<String>,
-    mode: Option<String>,
 }
 
 fn lang_from_parts(query_lang: Option<&str>, form_lang: Option<&str>, headers: &HeaderMap) -> Lang {
@@ -158,7 +156,8 @@ fn admin_error(
     }
 }
 
-/// Append the "Add Upstream" control and its empty panel slot to a format page.
+/// Server-render the format's upstream source panel (with its add form, sources,
+/// ordering, flags, rules and edit/delete controls) at the top of a format page.
 /// Injected right after the layout's `<main>` open tag, so every format page
 /// gets it without changing the existing template signatures.
 pub(super) fn attach_upstream_controls(
@@ -176,39 +175,36 @@ pub(super) fn attach_upstream_controls(
         return html;
     };
     let insert_at = pos + MAIN_OPEN.len();
-    let t = get_translations(lang);
-    let format_attr = html_escape(format);
+    let Some(rt) = RegistryType::from_str_opt(format) else {
+        return html;
+    };
+    let panel = match settings::upstreams_view(state, rt) {
+        Ok(view) => render_upstream_panel(&view, lang, None, None),
+        Err(err) => {
+            let msg = settings_error_text(&err, lang);
+            error_panel_html(rt.as_str(), lang, &msg)
+        }
+    };
     let controls = format!(
-        r##"
-        <div class="mb-4 flex items-center justify-end">
-            <button type="button"
-                    hx-get="/api/ui/upstreams/{fmt}?lang={lang}"
-                    hx-target="#upstream-panel-{fmt}"
-                    hx-swap="outerHTML"
-                    class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">
-                {label}
-            </button>
-        </div>
-        <div id="upstream-panel-{fmt}"></div>
-        <script>
-        if (!window.noraHtmlErrorSwap) {{
-            window.noraHtmlErrorSwap = true;
-            document.body.addEventListener('htmx:beforeSwap', function (evt) {{
-                var xhr = evt.detail.xhr;
-                if (xhr && xhr.status >= 400 && (xhr.getResponseHeader('content-type') || '').indexOf('text/html') !== -1) {{
-                    evt.detail.shouldSwap = true;
-                    evt.detail.isError = false;
-                }}
-            }});
-        }}
-        </script>
-    "##,
-        fmt = format_attr,
-        lang = lang.code(),
-        label = html_escape(t.add_upstream),
+        r##"{panel}
+        {HTMX_ERROR_SWAP_SCRIPT}"##,
+        panel = panel,
     );
     format!("{}{}{}", &html[..insert_at], controls, &html[insert_at..])
 }
+
+const HTMX_ERROR_SWAP_SCRIPT: &str = r##"<script>
+if (!window.noraHtmlErrorSwap) {
+    window.noraHtmlErrorSwap = true;
+    document.body.addEventListener('htmx:beforeSwap', function (evt) {
+        var xhr = evt.detail.xhr;
+        if (xhr && xhr.status >= 400 && (xhr.getResponseHeader('content-type') || '').indexOf('text/html') !== -1) {
+            evt.detail.shouldSwap = true;
+            evt.detail.isError = false;
+        }
+    });
+}
+</script>"##;
 
 // ==================== Form parsing ====================
 
@@ -417,9 +413,9 @@ fn format_not_found(format: &str, lang: Lang) -> Response {
     error_panel(format, lang, &msg, StatusCode::NOT_FOUND)
 }
 
-fn error_panel(format: &str, lang: Lang, message: &str, status: StatusCode) -> Response {
+fn error_panel_html(format: &str, lang: Lang, message: &str) -> String {
     let t = get_translations(lang);
-    let html = format!(
+    format!(
         r##"<div id="upstream-panel-{}" class="upstream-panel mb-6 bg-[#1e293b] rounded-lg border border-slate-700 p-4 md:p-6">
             <div class="mb-3 flex items-center justify-between">
                 <h2 class="text-lg font-semibold text-slate-200">{} — {}</h2>
@@ -432,8 +428,11 @@ fn error_panel(format: &str, lang: Lang, message: &str, status: StatusCode) -> R
         html_escape(format),
         html_escape(t.settings_marker_restart),
         html_escape(message),
-    );
-    (status, Html(html)).into_response()
+    )
+}
+
+fn error_panel(format: &str, lang: Lang, message: &str, status: StatusCode) -> Response {
+    (status, Html(error_panel_html(format, lang, message))).into_response()
 }
 
 fn panel_after_result(
@@ -750,8 +749,63 @@ pub(super) async fn upstreams_order(
     panel_after_result(&state, rt, lang, result)
 }
 
-/// POST /api/ui/upstreams/{format}/selection — set the selection mode.
-pub(super) async fn upstreams_selection(
+fn form_last(map: &HashMap<String, Vec<String>>, key: &str) -> Option<String> {
+    map.get(key).and_then(|values| values.last()).cloned()
+}
+
+fn form_bool(map: &HashMap<String, Vec<String>>, key: &str) -> bool {
+    map.get(key).is_some_and(|values| {
+        values.iter().any(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "on" | "yes"
+            )
+        })
+    })
+}
+
+fn collect_name_list(pairs: &[(String, String)], key: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (pair_key, value) in pairs {
+        if pair_key != key {
+            continue;
+        }
+        for part in value.split(',') {
+            let name = part.trim();
+            if !name.is_empty() && !names.iter().any(|seen| seen == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+fn submit_lang(pairs: &[(String, String)], query: &UiSettingsQuery, headers: &HeaderMap) -> Lang {
+    let form_lang = pairs
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "lang")
+        .map(|(_, value)| value.as_str());
+    lang_from_parts(query.lang.as_deref(), form_lang, headers)
+}
+
+fn group_from_request(
+    query: &UiSettingsQuery,
+    map: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    query
+        .group
+        .clone()
+        .filter(|group| !group.trim().is_empty())
+        .or_else(|| {
+            form_last(map, "group")
+                .map(|group| group.trim().to_string())
+                .filter(|group| !group.is_empty())
+        })
+}
+
+/// POST /api/ui/upstreams/{format}/sources/order — reorder the source list by name.
+pub(super) async fn upstreams_sources_order(
     State(state): State<AppState>,
     Path(format): Path<String>,
     Query(query): Query<UiSettingsQuery>,
@@ -760,12 +814,35 @@ pub(super) async fn upstreams_selection(
     body: Bytes,
 ) -> Response {
     let pairs = parse_form_pairs(&body);
-    let form_lang = pairs
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "lang")
-        .map(|(_, v)| v.as_str());
-    let lang = lang_from_parts(query.lang.as_deref(), form_lang, &headers);
+    let lang = submit_lang(&pairs, &query, &headers);
+    if let Some(resp) = admin_error(&state, role.as_ref(), lang) {
+        return resp;
+    }
+    let Some(rt) = RegistryType::from_str_opt(&format) else {
+        return format_not_found(&format, lang);
+    };
+    let names = collect_name_list(&pairs, "names");
+    if names.is_empty() {
+        let msg = get_translations(lang)
+            .settings_err_invalid_field
+            .replace("{key}", "names");
+        return panel_with_error(&state, rt, lang, &msg, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let result = settings::reorder_sources(&state, rt, &names).await;
+    panel_after_result(&state, rt, lang, result)
+}
+
+/// POST /api/ui/upstreams/{format}/{index}/update — edit name, credentials, and flags.
+pub(super) async fn upstreams_update(
+    State(state): State<AppState>,
+    Path((format, index)): Path<(String, usize)>,
+    Query(query): Query<UiSettingsQuery>,
+    headers: HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
+    body: Bytes,
+) -> Response {
+    let pairs = parse_form_pairs(&body);
+    let lang = submit_lang(&pairs, &query, &headers);
     if let Some(resp) = admin_error(&state, role.as_ref(), lang) {
         return resp;
     }
@@ -773,20 +850,87 @@ pub(super) async fn upstreams_selection(
         return format_not_found(&format, lang);
     };
     let map = pairs_to_map(&pairs);
-    let mode = map
-        .get("mode")
-        .and_then(|v| v.last())
-        .cloned()
-        .or_else(|| map.get("selection").and_then(|v| v.last()).cloned())
-        .or_else(|| query.mode.clone())
-        .unwrap_or_default();
-    let Some(selection) = UpstreamSelection::parse(&mode) else {
+    let group = group_from_request(&query, &map);
+    let mut update = Map::new();
+    if let Some(name) = form_last(&map, "name") {
+        update.insert("name".to_string(), Value::String(name.trim().to_string()));
+    }
+    if let Some(auth) = form_last(&map, "auth").filter(|auth| !auth.is_empty()) {
+        update.insert("auth".to_string(), Value::String(auth));
+    }
+    if map.contains_key("ignore_version") {
+        update.insert(
+            "ignore_version".to_string(),
+            Value::Bool(form_bool(&map, "ignore_version")),
+        );
+    }
+    if map.contains_key("explicit") {
+        update.insert(
+            "explicit".to_string(),
+            Value::Bool(form_bool(&map, "explicit")),
+        );
+    }
+    let result = settings::update_upstream(&state, rt, group.as_deref(), index, &update).await;
+    panel_after_result(&state, rt, lang, result)
+}
+
+/// POST /api/ui/upstreams/{format}/rules — add one package-source rule.
+pub(super) async fn upstreams_rule_add(
+    State(state): State<AppState>,
+    Path(format): Path<String>,
+    Query(query): Query<UiSettingsQuery>,
+    headers: HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
+    body: Bytes,
+) -> Response {
+    let pairs = parse_form_pairs(&body);
+    let lang = submit_lang(&pairs, &query, &headers);
+    if let Some(resp) = admin_error(&state, role.as_ref(), lang) {
+        return resp;
+    }
+    let Some(rt) = RegistryType::from_str_opt(&format) else {
+        return format_not_found(&format, lang);
+    };
+    let map = pairs_to_map(&pairs);
+    let pattern = form_last(&map, "pattern")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if pattern.is_empty() {
         let msg = get_translations(lang)
             .settings_err_invalid_field
-            .replace("{key}", "mode");
+            .replace("{key}", "pattern");
         return panel_with_error(&state, rt, lang, &msg, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let sources = collect_name_list(&pairs, "sources");
+    if sources.is_empty() {
+        let msg = get_translations(lang)
+            .settings_err_invalid_field
+            .replace("{key}", "sources");
+        return panel_with_error(&state, rt, lang, &msg, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let result = settings::add_package_rule(&state, rt, &pattern, &sources).await;
+    panel_after_result(&state, rt, lang, result)
+}
+
+/// POST /api/ui/upstreams/{format}/rules/{index}/delete — remove one package-source rule.
+pub(super) async fn upstreams_rule_delete(
+    State(state): State<AppState>,
+    Path((format, index)): Path<(String, usize)>,
+    Query(query): Query<UiSettingsQuery>,
+    headers: HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
+    body: Bytes,
+) -> Response {
+    let pairs = parse_form_pairs(&body);
+    let lang = submit_lang(&pairs, &query, &headers);
+    if let Some(resp) = admin_error(&state, role.as_ref(), lang) {
+        return resp;
+    }
+    let Some(rt) = RegistryType::from_str_opt(&format) else {
+        return format_not_found(&format, lang);
     };
-    let result = settings::set_selection(&state, rt, selection).await;
+    let result = settings::remove_package_rule(&state, rt, index).await;
     panel_after_result(&state, rt, lang, result)
 }
 
@@ -915,6 +1059,9 @@ fn field_label(key: &str, t: &Translations) -> String {
         "url" => t.upstream_url,
         "auth" => t.upstream_auth,
         "group" => t.upstream_group,
+        "name" => t.upstream_name,
+        "ignore_version" => t.upstream_ignore_version,
+        "explicit" => t.upstream_explicit,
         "scopes" => t.settings_label_upstream_scopes,
         "auth_bearer_env" => t.settings_label_upstream_auth_bearer_env,
         "prefix" => t.settings_label_upstream_prefix,
@@ -1126,6 +1273,15 @@ fn render_field_input(field: &Field, t: &Translations, attrs: &str) -> String {
 }
 
 fn render_field(field: &Field, lang: Lang, show_markers: bool) -> String {
+    render_field_with_attrs(field, lang, show_markers, "")
+}
+
+fn render_field_with_attrs(
+    field: &Field,
+    lang: Lang,
+    show_markers: bool,
+    extra_attrs: &str,
+) -> String {
     let t = get_translations(lang);
     let label = field_label(&field.key, t);
     let markers = if show_markers {
@@ -1138,7 +1294,7 @@ fn render_field(field: &Field, lang: Lang, show_markers: bool) -> String {
     } else {
         String::new()
     };
-    let mut attrs = String::new();
+    let mut attrs = String::from(extra_attrs);
     if field.overridden || field.read_only {
         attrs.push_str(" disabled");
     }
@@ -1541,28 +1697,329 @@ fn render_entry_extra(extra: &Value) -> String {
     }
 }
 
-fn render_add_form(view: &UpstreamsView, fmt: &str, lang: Lang, t: &Translations) -> String {
-    let fields: String = view
-        .add_fields
-        .iter()
-        .map(|field| render_field(field, lang, false))
-        .collect();
+fn credential_badge(has_credentials: bool, t: &Translations) -> String {
+    if has_credentials {
+        badge(
+            "text-green-400 bg-green-900/30 border-green-800",
+            t.upstream_has_credentials,
+        )
+    } else {
+        badge(
+            "text-slate-400 bg-slate-800 border-slate-600",
+            t.upstream_no_credentials,
+        )
+    }
+}
+
+fn flag_badges(ignore_version: bool, explicit: bool, t: &Translations) -> String {
+    let mut out = String::new();
+    if ignore_version {
+        out.push_str(&badge(
+            "text-sky-400 bg-sky-900/30 border-sky-800",
+            t.upstream_ignore_version,
+        ));
+    }
+    if explicit {
+        out.push_str(&badge(
+            "text-purple-400 bg-purple-900/30 border-purple-800",
+            t.upstream_explicit,
+        ));
+    }
+    out
+}
+
+fn is_repo_format(format: &str) -> bool {
+    matches!(
+        RegistryType::from_str_opt(format),
+        Some(RegistryType::Rpm | RegistryType::Deb)
+    )
+}
+
+fn source_order_button(
+    format: &str,
+    names: &[String],
+    pos: usize,
+    up: bool,
+    disabled: bool,
+    lang: Lang,
+) -> String {
+    let t = get_translations(lang);
+    let url = panel_action_url(format, "/sources/order", None, lang);
+    let mut order = names.to_vec();
+    if !disabled {
+        if up {
+            order.swap(pos, pos - 1);
+        } else {
+            order.swap(pos, pos + 1);
+        }
+    }
+    let names_value = order.join(",");
+    let label = if up {
+        t.upstream_move_up
+    } else {
+        t.upstream_move_down
+    };
+    let disabled_attr = if disabled { " disabled" } else { "" };
     format!(
-        r##"<div class="mt-4 pt-4 border-t border-slate-700">
-            <h3 class="text-sm font-semibold text-slate-300 mb-3">{}</h3>
-            <form hx-post="/api/ui/upstreams/{}" hx-target="#upstream-panel-{}" hx-swap="outerHTML" class="space-y-3">
-                <input type="hidden" name="lang" value="{}">
-                {}
-                <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">{}</button>
+        r##"<form hx-post="{}" hx-target="#upstream-panel-{}" hx-swap="outerHTML" class="inline">
+            <input type="hidden" name="lang" value="{}">
+            <input type="hidden" name="names" value="{}">
+            <button type="submit" title="{}" aria-label="{}"{disabled_attr} class="px-2 py-1 text-xs font-medium text-slate-300 hover:text-white bg-slate-700 hover:bg-slate-600 disabled:opacity-40 border border-slate-600 rounded">{}</button>
+        </form>"##,
+        html_escape(&url),
+        html_escape(format),
+        lang.code(),
+        html_escape(&names_value),
+        html_escape(t.upstream_order_sources),
+        html_escape(label),
+        html_escape(label),
+    )
+}
+
+fn source_delete_button(format: &str, index: usize, lang: Lang, t: &Translations) -> String {
+    let url = panel_action_url(format, &format!("/{index}/delete"), None, lang);
+    format!(
+        r##"<form hx-post="{}" hx-target="#upstream-panel-{}" hx-swap="outerHTML" hx-confirm="{}" class="inline">
+            <input type="hidden" name="lang" value="{}">
+            <button type="submit" class="px-2 py-1 text-xs font-medium text-red-400 hover:text-red-300 bg-red-900/20 hover:bg-red-900/40 border border-red-800 rounded">{}</button>
+        </form>"##,
+        html_escape(&url),
+        html_escape(format),
+        html_escape(t.upstream_remove_confirm),
+        lang.code(),
+        html_escape(t.upstream_remove),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct UpstreamEdit<'a> {
+    format: &'a str,
+    group: Option<&'a str>,
+    index: usize,
+    name: &'a str,
+    ignore_version: bool,
+    explicit: bool,
+}
+
+fn render_edit_details(edit: &UpstreamEdit<'_>, lang: Lang, t: &Translations) -> String {
+    let UpstreamEdit {
+        format,
+        group,
+        index,
+        name,
+        ignore_version,
+        explicit,
+    } = *edit;
+    let url = panel_action_url(format, &format!("/{index}/update"), group, lang);
+    let group_input = group
+        .map(|group| {
+            format!(
+                r##"<input type="hidden" name="group" value="{}">"##,
+                html_escape(group)
+            )
+        })
+        .unwrap_or_default();
+    let checked_ignore = if ignore_version { " checked" } else { "" };
+    let checked_explicit = if explicit { " checked" } else { "" };
+    format!(
+        r##"<details class="mt-2">
+            <summary class="inline-flex cursor-pointer items-center gap-1 px-2 py-1 text-xs font-medium text-slate-300 hover:text-white bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded">{edit}</summary>
+            <form hx-post="{url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="mt-2 grid gap-3 md:grid-cols-2 bg-slate-900/50 border border-slate-700 rounded-lg p-3">
+                <input type="hidden" name="lang" value="{lang}">
+                {group_input}
+                <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1">{name_label}</label>
+                    <input type="text" name="name" value="{name}" class="w-full px-3 py-2 bg-slate-800 border border-slate-600 text-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+                </div>
+                <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1">{auth_label}</label>
+                    <input type="password" name="auth" value="" placeholder="{auth_placeholder}" autocomplete="new-password" class="w-full px-3 py-2 bg-slate-800 border border-slate-600 text-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 placeholder-slate-500">
+                </div>
+                <div class="flex flex-wrap items-center gap-4 md:col-span-2">
+                    <input type="hidden" name="ignore_version" value="false">
+                    <label class="inline-flex items-center gap-2 text-sm text-slate-300"><input type="checkbox" name="ignore_version" value="true"{checked_ignore} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{ignore_label}</span></label>
+                    <input type="hidden" name="explicit" value="false">
+                    <label class="inline-flex items-center gap-2 text-sm text-slate-300"><input type="checkbox" name="explicit" value="true"{checked_explicit} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{explicit_label}</span></label>
+                </div>
+                <div class="flex items-center gap-2 md:col-span-2">
+                    <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors">{save}</button>
+                    <button type="button" onclick="this.closest('details').open=false" class="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-medium rounded-lg transition-colors">{cancel}</button>
+                </div>
+            </form>
+        </details>"##,
+        edit = html_escape(t.upstream_edit),
+        url = html_escape(&url),
+        fmt = html_escape(format),
+        lang = lang.code(),
+        group_input = group_input,
+        name_label = html_escape(t.upstream_name),
+        name = html_escape(name),
+        auth_label = html_escape(t.upstream_auth),
+        auth_placeholder = html_escape(t.upstream_auth_placeholder),
+        checked_ignore = checked_ignore,
+        ignore_label = html_escape(t.upstream_ignore_version),
+        checked_explicit = checked_explicit,
+        explicit_label = html_escape(t.upstream_explicit),
+        save = html_escape(t.upstream_save),
+        cancel = html_escape(t.upstream_cancel),
+    )
+}
+
+fn render_add_form(
+    view: &UpstreamsView,
+    format: &str,
+    group: Option<&str>,
+    lang: Lang,
+    t: &Translations,
+) -> String {
+    let mut fields = String::new();
+    for field in &view.add_fields {
+        if group.is_some() && field.key == "group" {
+            continue;
+        }
+        let required = if field.key == "url" || (field.key == "group" && group.is_none()) {
+            " required"
+        } else {
+            ""
+        };
+        fields.push_str(&render_field_with_attrs(field, lang, false, required));
+    }
+    let group_input = group
+        .map(|group| {
+            format!(
+                r##"<input type="hidden" name="group" value="{}">"##,
+                html_escape(group)
+            )
+        })
+        .unwrap_or_default();
+    let heading = match group {
+        Some(group) => format!("{} — {}", t.upstream_add, group),
+        None => t.upstream_add.to_string(),
+    };
+    format!(
+        r##"<div class="upstream-add-form mt-4 pt-4 border-t border-slate-700">
+            <h3 class="text-sm font-semibold text-slate-300 mb-3">{heading}</h3>
+            <form hx-post="/api/ui/upstreams/{fmt}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
+                <input type="hidden" name="lang" value="{lang}">
+                {group_input}
+                {fields}
+                <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">{submit}</button>
             </form>
         </div>"##,
-        html_escape(t.upstream_add),
-        fmt,
-        fmt,
-        lang.code(),
-        fields,
-        html_escape(t.upstream_add)
+        heading = html_escape(&heading),
+        fmt = html_escape(format),
+        lang = lang.code(),
+        group_input = group_input,
+        fields = fields,
+        submit = html_escape(t.add_upstream),
     )
+}
+
+fn render_rules_section(view: &UpstreamsView, lang: Lang, t: &Translations) -> String {
+    let fmt = html_escape(&view.format);
+    let mut html = String::new();
+    let _ = write!(
+        html,
+        r##"<div class="upstream-rules mt-6 pt-4 border-t border-slate-700" data-rules-format="{fmt}">
+            <h3 class="text-sm font-semibold text-slate-300 mb-1">{title}</h3>
+            <p class="text-xs text-slate-500 mb-3">{hint}</p>"##,
+        fmt = fmt,
+        title = html_escape(t.upstream_rules_title),
+        hint = html_escape(t.upstream_rules_hint),
+    );
+    if view.rules.is_empty() {
+        let _ = write!(
+            html,
+            r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
+            html_escape(t.upstream_rules_empty)
+        );
+    } else {
+        html.push_str(r##"<div class="space-y-2 mb-3">"##);
+        for rule in &view.rules {
+            let delete = if view.overridden {
+                String::new()
+            } else {
+                let url = panel_action_url(
+                    &view.format,
+                    &format!("/rules/{}/delete", rule.index),
+                    None,
+                    lang,
+                );
+                format!(
+                    r##"<form hx-post="{url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" hx-confirm="{confirm}" class="inline">
+                        <input type="hidden" name="lang" value="{lang}">
+                        <button type="submit" class="px-2 py-1 text-xs font-medium text-red-400 hover:text-red-300 bg-red-900/20 hover:bg-red-900/40 border border-red-800 rounded">{remove}</button>
+                    </form>"##,
+                    url = html_escape(&url),
+                    fmt = fmt,
+                    confirm = html_escape(t.upstream_rule_delete_confirm),
+                    lang = lang.code(),
+                    remove = html_escape(t.upstream_remove),
+                )
+            };
+            let _ = write!(
+                html,
+                r##"<div class="upstream-rule flex flex-col md:flex-row md:items-center md:justify-between gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-rule-index="{index}">
+                    <div class="min-w-0 flex flex-wrap items-center gap-2 text-sm">
+                        <code class="text-slate-200 break-all">{pattern}</code>
+                        <span class="text-slate-500">→</span>
+                        <span class="font-mono text-slate-300 break-all">{sources}</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1">{delete}</div>
+                </div>"##,
+                index = rule.index,
+                pattern = html_escape(&rule.pattern),
+                sources = html_escape(&rule.sources.join(", ")),
+                delete = delete,
+            );
+        }
+        html.push_str("</div>");
+    }
+    if !view.overridden {
+        let _ = write!(
+            html,
+            r##"<form hx-post="/api/ui/upstreams/{fmt}/rules" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="mt-4 space-y-3">
+                <input type="hidden" name="lang" value="{lang}">
+                <div>
+                    <label class="block text-xs font-medium text-slate-400 mb-1" for="upstream-rule-pattern-{fmt}">{pattern_label}</label>
+                    <input type="text" id="upstream-rule-pattern-{fmt}" name="pattern" required class="w-full max-w-md px-3 py-2 bg-slate-800 border border-slate-600 text-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+                </div>
+                <fieldset>
+                    <legend class="text-xs font-medium text-slate-400 mb-1">{sources_label}</legend>
+                    <div class="flex flex-wrap gap-x-4 gap-y-2">"##,
+            fmt = fmt,
+            lang = lang.code(),
+            pattern_label = html_escape(t.upstream_rule_pattern),
+            sources_label = html_escape(t.upstream_rule_sources),
+        );
+        for name in &view.source_names {
+            let local_extra = if name == "local" {
+                format!(
+                    r##"<span class="text-xs text-slate-500">({})</span>"##,
+                    html_escape(t.upstream_local)
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                html,
+                r##"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300"><input type="checkbox" name="sources" value="{value}" class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{label}</span>{extra}</label>"##,
+                value = html_escape(name),
+                label = html_escape(name),
+                extra = local_extra,
+            );
+        }
+        let _ = write!(
+            html,
+            r##"</div>
+                </fieldset>
+                <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">{add_rule}</button>
+            </form>"##,
+            add_rule = html_escape(t.upstream_rule_add),
+        );
+    }
+    html.push_str("</div>");
+    html
 }
 
 fn render_upstream_panel(
@@ -1596,10 +2053,13 @@ fn render_upstream_panel(
         html,
         r##"<div id="upstream-panel-{fmt}" class="upstream-panel mb-6 bg-[#1e293b] rounded-lg border border-slate-700 p-4 md:p-6" data-format="{fmt}">
             <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-                <h2 class="text-lg font-semibold text-slate-200">{} — {fmt}</h2>
+                <h2 class="text-lg font-semibold text-slate-200">{panel_title} — {fmt}</h2>
                 <span class="flex flex-wrap items-center gap-2">{apply_badge}{pending_badge}</span>
             </div>"##,
-        html_escape(t.upstream_panel_title)
+        fmt = fmt,
+        panel_title = html_escape(t.upstream_panel_title),
+        apply_badge = apply_badge,
+        pending_badge = pending_badge,
     );
     if let Some(err) = error {
         let _ = write!(
@@ -1628,123 +2088,215 @@ fn render_upstream_panel(
             html_escape(&note)
         );
     }
-    if view.selection_overridden {
-        let env = view.selection_env.join(", ");
-        let note = t.upstream_selection_env_overridden.replace("{env}", &env);
-        let _ = write!(
-            html,
-            r##"<div id="upstream-selection-env-override" role="status" class="mb-4 bg-amber-900/20 border border-amber-700 rounded-lg p-3 text-sm text-amber-400">{}</div>"##,
-            html_escape(&note)
-        );
-    }
-    let selection_disabled = view.overridden || view.selection_overridden;
-    let disabled_attr = if selection_disabled { " disabled" } else { "" };
-    let selected_order = if view.selection == "highest_version" {
-        ""
-    } else {
-        " selected"
-    };
-    let selected_highest = if view.selection == "highest_version" {
-        " selected"
-    } else {
-        ""
-    };
-    let save_selection = if selection_disabled {
-        String::new()
-    } else {
-        format!(
-            r##"<button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">{}</button>"##,
-            html_escape(t.upstream_save_selection)
-        )
-    };
-    let _ = write!(
-        html,
-        r##"<form hx-post="/api/ui/upstreams/{fmt}/selection" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="mb-4 flex flex-wrap items-end gap-3">
-            <input type="hidden" name="lang" value="{}">
-            <div>
-                <label class="block text-xs font-medium text-slate-400 mb-1">{}</label>
-                <select name="mode"{disabled_attr} class="px-3 py-1.5 bg-slate-800 border border-slate-600 text-slate-200 text-sm rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                    <option value="order"{selected_order}>{}</option>
-                    <option value="highest_version"{selected_highest}>{}</option>
-                </select>
-            </div>
-            {save_selection}
-        </form>"##,
-        lang.code(),
-        html_escape(t.upstream_selection),
-        html_escape(t.upstream_selection_order),
-        html_escape(t.upstream_selection_highest_version)
-    );
-    if view.groups.is_empty() {
-        let _ = write!(
-            html,
-            r##"<p class="text-sm text-slate-500">{}</p>"##,
-            html_escape(t.upstream_no_entries)
-        );
-    }
-    for group in &view.groups {
-        if let Some(name) = &group.name {
-            let _ = write!(
-                html,
-                r##"<h3 class="text-sm font-semibold text-slate-300 mb-2">{}</h3>"##,
-                html_escape(name)
-            );
-        }
-        if group.entries.is_empty() {
+    if is_repo_format(&view.format) {
+        if view.groups.is_empty() {
             let _ = write!(
                 html,
                 r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
                 html_escape(t.upstream_no_entries)
             );
-            continue;
         }
-        let indices: Vec<usize> = group.entries.iter().map(|entry| entry.index).collect();
-        html.push_str(r##"<div class="space-y-2 mb-3">"##);
-        for (pos, entry) in group.entries.iter().enumerate() {
-            let credential = if entry.auth.is_some() {
-                badge(
-                    "text-green-400 bg-green-900/30 border-green-800",
-                    t.upstream_has_credentials,
-                )
+        for group in &view.groups {
+            if let Some(name) = &group.name {
+                let _ = write!(
+                    html,
+                    r##"<h3 class="text-sm font-semibold text-slate-300 mb-2">{}</h3>"##,
+                    html_escape(name)
+                );
+            }
+            if group.entries.is_empty() {
+                let _ = write!(
+                    html,
+                    r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
+                    html_escape(t.upstream_no_entries)
+                );
             } else {
-                badge(
-                    "text-slate-400 bg-slate-800 border-slate-600",
-                    t.upstream_no_credentials,
-                )
-            };
-            let extra = render_entry_extra(&entry.extra);
-            let actions = if view.overridden {
-                String::new()
-            } else {
-                render_entry_actions(
+                let indices: Vec<usize> = group.entries.iter().map(|entry| entry.index).collect();
+                html.push_str(r##"<div class="space-y-2 mb-3">"##);
+                for (pos, entry) in group.entries.iter().enumerate() {
+                    let credential = credential_badge(entry.auth.is_some(), t);
+                    let flags = flag_badges(entry.ignore_version, entry.explicit, t);
+                    let extra = render_entry_extra(&entry.extra);
+                    let actions = if view.overridden {
+                        String::new()
+                    } else {
+                        render_entry_actions(
+                            view,
+                            group.name.as_deref(),
+                            &indices,
+                            pos,
+                            entry.index,
+                            lang,
+                        )
+                    };
+                    let edit = if view.overridden {
+                        String::new()
+                    } else {
+                        render_edit_details(
+                            &UpstreamEdit {
+                                format: &view.format,
+                                group: group.name.as_deref(),
+                                index: entry.index,
+                                name: &entry.name,
+                                ignore_version: entry.ignore_version,
+                                explicit: entry.explicit,
+                            },
+                            lang,
+                            t,
+                        )
+                    };
+                    let _ = write!(
+                        html,
+                        r##"<div class="upstream-entry flex flex-col gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-index="{index}" data-source-name="{name}">
+                            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                                <div class="min-w-0">
+                                    <div class="font-semibold text-sm text-slate-200 break-all">{name}</div>
+                                    <div class="font-mono text-xs text-slate-400 break-all mt-0.5">{url}</div>
+                                    <div class="mt-1 flex flex-wrap items-center gap-2">{credential}{flags}{extra}</div>
+                                </div>
+                                <div class="flex flex-wrap items-center gap-1">{actions}</div>
+                            </div>
+                            {edit}
+                        </div>"##,
+                        index = entry.index,
+                        name = html_escape(&entry.name),
+                        url = html_escape(&entry.url),
+                        credential = credential,
+                        flags = flags,
+                        extra = extra,
+                        actions = actions,
+                        edit = edit,
+                    );
+                }
+                html.push_str("</div>");
+            }
+            if !view.overridden {
+                html.push_str(&render_add_form(
                     view,
+                    &view.format,
                     group.name.as_deref(),
-                    &indices,
-                    pos,
-                    entry.index,
                     lang,
-                )
-            };
+                    t,
+                ));
+            }
+        }
+        if view.groups.is_empty() && !view.overridden {
+            html.push_str(&render_add_form(view, &view.format, None, lang, t));
+        }
+    } else {
+        if view.sources.is_empty() {
             let _ = write!(
                 html,
-                r##"<div class="upstream-entry flex flex-col md:flex-row md:items-center md:justify-between gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-index="{}">
-                    <div class="min-w-0">
-                        <div class="font-mono text-sm text-slate-200 break-all">{}</div>
-                        <div class="mt-1 flex flex-wrap items-center gap-2">{}{}</div>
-                    </div>
-                    <div class="flex flex-wrap items-center gap-1">{}</div>
-                </div>"##,
-                entry.index,
-                html_escape(&entry.url),
-                credential,
-                extra,
-                actions
+                r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
+                html_escape(t.upstream_no_entries)
             );
+        } else {
+            let names: Vec<String> = view
+                .sources
+                .iter()
+                .map(|source| source.name.clone())
+                .collect();
+            let _ = write!(
+                html,
+                r##"<h3 class="text-sm font-semibold text-slate-300 mb-2">{}</h3>"##,
+                html_escape(t.upstream_sources_title)
+            );
+            html.push_str(r##"<div class="space-y-2 mb-3">"##);
+            for (pos, source) in view.sources.iter().enumerate() {
+                let local_badge = if source.local {
+                    badge(
+                        "text-cyan-400 bg-cyan-900/30 border-cyan-800",
+                        t.upstream_local,
+                    )
+                } else {
+                    String::new()
+                };
+                let url_html = match (&source.url, source.local) {
+                    (Some(url), false) => format!(
+                        r##"<div class="font-mono text-xs text-slate-400 break-all mt-0.5">{}</div>"##,
+                        html_escape(url)
+                    ),
+                    _ => format!(
+                        r##"<div class="font-mono text-xs text-slate-500 break-all mt-0.5" title="{}">—</div>"##,
+                        html_escape(t.upstream_local)
+                    ),
+                };
+                let credential = credential_badge(source.auth.is_some(), t);
+                let flags = flag_badges(source.ignore_version, source.explicit, t);
+                let extra = render_entry_extra(&source.extra);
+                let mut actions = String::new();
+                if !view.overridden {
+                    actions.push_str(&source_order_button(
+                        &view.format,
+                        &names,
+                        pos,
+                        true,
+                        pos == 0,
+                        lang,
+                    ));
+                    actions.push_str(&source_order_button(
+                        &view.format,
+                        &names,
+                        pos,
+                        false,
+                        pos + 1 >= names.len(),
+                        lang,
+                    ));
+                    if let Some(index) = source.upstream_index {
+                        actions.push_str(&source_delete_button(&view.format, index, lang, t));
+                    }
+                }
+                let edit = if view.overridden {
+                    String::new()
+                } else if let Some(index) = source.upstream_index {
+                    render_edit_details(
+                        &UpstreamEdit {
+                            format: &view.format,
+                            group: None,
+                            index,
+                            name: &source.name,
+                            ignore_version: source.ignore_version,
+                            explicit: source.explicit,
+                        },
+                        lang,
+                        t,
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = write!(
+                    html,
+                    r##"<div class="upstream-entry source-entry flex flex-col gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-source-name="{name}" data-local="{local}">
+                        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="font-semibold text-sm text-slate-200 break-all">{name}</span>
+                                    {local_badge}
+                                </div>
+                                {url_html}
+                                <div class="mt-1 flex flex-wrap items-center gap-2">{credential}{flags}{extra}</div>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-1">{actions}</div>
+                        </div>
+                        {edit}
+                    </div>"##,
+                    name = html_escape(&source.name),
+                    local = source.local,
+                    local_badge = local_badge,
+                    url_html = url_html,
+                    credential = credential,
+                    flags = flags,
+                    extra = extra,
+                    actions = actions,
+                    edit = edit,
+                );
+            }
+            html.push_str("</div>");
         }
-        html.push_str("</div>");
-    }
-    if !view.overridden {
-        html.push_str(&render_add_form(view, &view.format, lang, t));
+        if !view.overridden {
+            html.push_str(&render_add_form(view, &view.format, None, lang, t));
+        }
+        html.push_str(&render_rules_section(view, lang, t));
     }
     let _ = write!(
         html,
@@ -1987,9 +2539,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_format_page_has_add_upstream_button_except_raw() {
+    async fn every_format_page_renders_upstream_sources_panel_except_raw() {
         let _lock = crate::test_env::env_lock();
-        let _no_config = no_config_env();
+        let file = config_file(
+            "[docker]\nupstreams = [{ url = \"https://docker.example/\", name = \"docker-src\" }]\n\
+             [maven]\nproxies = [{ url = \"https://maven.example/\", name = \"maven-src\" }]\n\
+             [npm]\nproxies = [{ url = \"https://npm.example/\", name = \"npm-src\" }]\n\
+             [cargo]\nproxies = [{ url = \"https://cargo.example/\", name = \"cargo-src\" }]\n\
+             [pypi]\nproxies = [{ url = \"https://pypi.example/\", name = \"pypi-src\" }]\n\
+             [go]\nproxies = [{ url = \"https://go.example/\", name = \"go-src\" }]\n\
+             [gems]\nproxies = [{ url = \"https://gems.example/\", name = \"gems-src\" }]\n\
+             [terraform]\nproxies = [{ url = \"https://terraform.example/\", name = \"terraform-src\" }]\n\
+             [nuget]\nproxies = [{ url = \"https://nuget.example/\", name = \"nuget-src\" }]\n\
+             [pub_dart]\nproxies = [{ url = \"https://pub.example/\", name = \"pub-src\" }]\n\
+             [conan]\nproxies = [{ url = \"https://conan.example/\", name = \"conan-src\" }]\n\
+             [composer]\nproxies = [{ url = \"https://composer.example/\", name = \"composer-src\" }]\n\
+             [hf]\nproxies = [{ url = \"https://hf.example/\", name = \"hf-src\" }]\n\
+             [ansible]\nproxies = [{ url = \"https://ansible.example/\", name = \"ansible-src\" }]\n\
+             [cpan]\nproxies = [{ url = \"https://cpan.example/\", name = \"cpan-src\" }]\n\
+             [rpm.proxies]\nfedora = { url = \"https://rpm.example/\", name = \"rpm-src\" }\n\
+             [deb.proxies]\ndebian = { url = \"https://deb.example/\", name = \"deb-src\" }\n",
+        );
+        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
         let ctx = create_test_context_with_config(|_| {});
         let formats = [
             "docker",
@@ -2011,25 +2582,122 @@ mod tests {
             "cpan",
         ];
         for format in formats {
-            let (status, html) = get(&ctx, &format!("/ui/{format}")).await;
+            let (status, html) = get(&ctx, &format!("/ui/{format}?lang=en")).await;
             assert_eq!(status, StatusCode::OK, "{format}");
+            assert!(
+                html.contains(&format!(r#"id="upstream-panel-{format}""#)),
+                "{format}: missing server-rendered upstream panel"
+            );
             assert!(
                 html.contains("Add Upstream"),
                 "{format}: missing Add Upstream button"
             );
             assert!(
-                html.contains(&format!(r#"id="upstream-panel-{format}""#)),
-                "{format}: missing upstream panel slot"
-            );
-            assert!(
                 html.contains(&format!("/api/ui/upstreams/{format}")),
                 "{format}: missing panel endpoint"
             );
+            let (source_name, url) = match format {
+                "docker" => ("docker-src", "https://docker.example/"),
+                "maven" => ("maven-src", "https://maven.example/"),
+                "npm" => ("npm-src", "https://npm.example/"),
+                "cargo" => ("cargo-src", "https://cargo.example/"),
+                "pypi" => ("pypi-src", "https://pypi.example/"),
+                "go" => ("go-src", "https://go.example/"),
+                "gems" => ("gems-src", "https://gems.example/"),
+                "terraform" => ("terraform-src", "https://terraform.example/"),
+                "nuget" => ("nuget-src", "https://nuget.example/"),
+                "pub" => ("pub-src", "https://pub.example/"),
+                "conan" => ("conan-src", "https://conan.example/"),
+                "rpm" => ("rpm-src", "https://rpm.example/"),
+                "deb" => ("deb-src", "https://deb.example/"),
+                "composer" => ("composer-src", "https://composer.example/"),
+                "hf" => ("hf-src", "https://hf.example/"),
+                "ansible" => ("ansible-src", "https://ansible.example/"),
+                "cpan" => ("cpan-src", "https://cpan.example/"),
+                _ => unreachable!(),
+            };
+            assert!(
+                html.contains(&format!(r#"data-source-name="{source_name}""#)),
+                "{format}: configured source {source_name} missing from page"
+            );
+            assert!(
+                html.contains(url),
+                "{format}: configured source URL missing"
+            );
+            if matches!(format, "rpm" | "deb") {
+                assert!(
+                    html.contains(if format == "rpm" { "fedora" } else { "debian" }),
+                    "{format}: repository group heading missing"
+                );
+            } else {
+                assert!(
+                    html.contains(r#"data-source-name="local""#),
+                    "{format}: built-in local source missing"
+                );
+                assert!(
+                    html.contains("Local hosting"),
+                    "{format}: local source badge missing"
+                );
+            }
         }
         let (status, html) = get(&ctx, "/ui/raw").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!html.contains("Add Upstream"), "raw has no upstream button");
         assert!(!html.contains("upstream-panel-raw"), "raw has no panel");
+        assert!(
+            !html.contains("data-source-name="),
+            "raw has no source list"
+        );
+    }
+
+    #[tokio::test]
+    async fn old_selection_controls_and_route_are_gone() {
+        let _lock = crate::test_env::env_lock();
+        let _no_config = no_config_env();
+        let ctx = create_test_context_with_config(|_| {});
+        let (status, page) = get(&ctx, "/ui/npm?lang=en").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        for forbidden in [
+            "upstream-selection",
+            "/selection",
+            "Selection mode",
+            r#"name="mode""#,
+            "highest_version",
+        ] {
+            assert!(
+                !page.contains(forbidden),
+                "format page must not render {forbidden}: {page}"
+            );
+        }
+        let (status, panel) = get(&ctx, "/api/ui/upstreams/npm?lang=en").await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        for forbidden in [
+            "upstream-selection",
+            "/selection",
+            "Selection mode",
+            r#"name="mode""#,
+            "highest_version",
+        ] {
+            assert!(
+                !panel.contains(forbidden),
+                "panel must not render {forbidden}: {panel}"
+            );
+        }
+        let (status, body) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/npm/selection",
+            None,
+            "lang=en&mode=highest_version",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let (status, settings) = get(&ctx, "/ui/settings?lang=en").await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        assert!(
+            !settings.contains("Selection mode"),
+            "settings page has no selection controls"
+        );
     }
 
     #[tokio::test]
@@ -2041,182 +2709,253 @@ mod tests {
         let (status, html) = request(&ctx, Method::GET, "/ui/docker", Some(&write_auth), "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!html.contains("Add Upstream"), "write token sees no button");
+        assert!(
+            !html.contains("upstream-panel-docker"),
+            "write token sees no panel"
+        );
         let admin_auth = admin_token(&ctx, Role::Admin);
         let (status, html) = request(&ctx, Method::GET, "/ui/docker", Some(&admin_auth), "").await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Add Upstream"), "admin sees the button");
-    }
-
-    #[tokio::test]
-    async fn invalid_settings_submission_reports_error_and_leaves_file_unchanged() {
-        let _lock = crate::test_env::env_lock();
-        let file = config_file("[curation]\nmode = \"audit\"\n\n[server]\nport = 4000\n");
-        let before = std::fs::read_to_string(&file.path).unwrap();
-        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
-        let ctx = create_test_context_with_config(|_| {});
-        for (lang, expected) in [
-            ("en", "Invalid configuration"),
-            ("ru", "Некорректная конфигурация"),
-            ("zh", "配置无效"),
-        ] {
-            let body = format!("lang={lang}&curation.mode=bogus");
-            let (status, html) = request(&ctx, Method::POST, "/api/ui/settings", None, &body).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{lang}: {html}");
-            assert!(html.contains("settings-error"), "{lang}: error banner");
-            assert!(
-                html.contains(expected),
-                "{lang}: expected {expected} in {html}"
-            );
-            assert!(!html.contains("settings-flash"), "{lang}: no applied flash");
-            assert_eq!(
-                std::fs::read_to_string(&file.path).unwrap(),
-                before,
-                "{lang}: file must not change"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn valid_settings_submission_rewrites_file_and_marks_restart() {
-        let _lock = crate::test_env::env_lock();
-        let file = config_file("[server]\nport = 4000\n\n[storage]\npath = \"data\"\n");
-        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
-        let ctx = create_test_context_with_config(|_| {});
-        let (status, html) = request(
-            &ctx,
-            Method::POST,
-            "/api/ui/settings",
-            None,
-            "lang=en&server.public_url=https%3A%2F%2Freg.example.com",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{html}");
-        assert!(html.contains("settings-flash"), "applied flash");
-        assert!(html.contains("Applied"), "applied word");
-        assert!(html.contains("Restart required"), "restart marker");
-        assert!(html.contains("Pending restart"), "pending-restart marker");
         assert!(
-            html.contains("systemctl restart nora"),
-            "restart command shown"
-        );
-        let written = std::fs::read_to_string(&file.path).unwrap();
-        assert!(
-            written.contains("https://reg.example.com"),
-            "config file rewritten: {written}"
+            html.contains("upstream-panel-docker"),
+            "admin sees the panel"
         );
     }
 
+    fn parse_config(path: &std::path::Path) -> crate::config::Config {
+        let content = std::fs::read_to_string(path).unwrap();
+        toml::from_str(&content).unwrap_or_else(|err| panic!("invalid config {content}: {err}"))
+    }
+
+    fn source_positions(html: &str, names: &[&str]) -> Vec<usize> {
+        names
+            .iter()
+            .map(|name| {
+                html.find(&format!(r#"data-source-name="{name}""#))
+                    .unwrap_or_else(|| panic!("source {name} missing from panel: {html}"))
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn upstream_panel_adds_deletes_reorders_and_selects() {
+    async fn upstream_panel_adds_edits_moves_deletes_and_manages_rules() {
         let _lock = crate::test_env::env_lock();
         let file = config_file(
-            "[npm]\nupstream_selection = \"order\"\nproxies = [\"https://a.example/npm\", \"https://b.example/npm\"]\n",
+            "[npm]\n[[npm.proxies]]\nurl = \"https://a.example/npm\"\nname = \"alpha\"\n[[npm.proxies]]\nurl = \"https://b.example/npm\"\nname = \"beta\"\n",
         );
         let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
         let ctx = create_test_context_with_config(|_| {});
 
         let (status, panel) = get(&ctx, "/api/ui/upstreams/npm?lang=en").await;
         assert_eq!(status, StatusCode::OK, "{panel}");
-        assert!(panel.contains(r#"name="url""#), "add form has url");
-        assert!(panel.contains(r#"name="auth""#), "add form has auth");
+        let names = ["local", "alpha", "beta"];
+        let positions = source_positions(&panel, &names);
         assert!(
-            panel.contains(r#"type="password""#),
-            "auth is a password input"
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "initial source order: {positions:?}\n{panel}"
         );
-
-        let (status, panel) = request(
-            &ctx,
-            Method::POST,
-            "/api/ui/upstreams/npm/order",
-            None,
-            "lang=en&order=1,0",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{panel}");
-        assert!(panel.contains("upstream-flash"), "applied banner");
-        let written = std::fs::read_to_string(&file.path).unwrap();
-        let b_at = written.find("b.example").expect("b present");
-        let a_at = written.find("a.example").expect("a present");
-        assert!(b_at < a_at, "reordered in file: {written}\npanel: {panel}");
-
-        let (status, panel) = request(
-            &ctx,
-            Method::POST,
-            "/api/ui/upstreams/npm/selection",
-            None,
-            "lang=en&mode=highest_version",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{panel}");
-        let written = std::fs::read_to_string(&file.path).unwrap();
         assert!(
-            written.contains("highest_version"),
-            "selection written: {written}"
+            panel.contains(r#"data-source-name="local""#)
+                && panel.contains("Local hosting")
+                && panel.contains("No credentials"),
+            "local row is rendered with its label and credential badge"
         );
+        let local_start = panel.find(r#"data-source-name="local""#).unwrap();
+        let next_row = panel[local_start + 1..]
+            .find(r#"class="upstream-entry source-entry"#)
+            .map(|offset| local_start + 1 + offset)
+            .unwrap_or(panel.len());
+        let local_row = &panel[local_start..next_row];
+        assert!(!local_row.contains("/delete"), "local row has no delete");
+        assert!(!local_row.contains("/update"), "local row has no edit");
+        for field in [
+            r#"name="url""#,
+            r#"name="name""#,
+            r#"name="auth""#,
+            r#"name="ignore_version""#,
+            r#"name="explicit""#,
+            r#"name="scopes""#,
+            r#"name="auth_bearer_env""#,
+            r#"type="password""#,
+        ] {
+            assert!(
+                panel.contains(field),
+                "add form is missing {field}: {panel}"
+            );
+        }
+        assert!(
+            panel.contains(r#"name="sources" value="local""#),
+            "rule source checkboxes include local: {panel}"
+        );
+        assert!(
+            panel.contains(r#"name="sources" value="alpha""#)
+                && panel.contains(r#"name="sources" value="beta""#),
+            "rule source checkboxes include every source name"
+        );
+        assert!(panel.contains("Package source rules"), "rules section");
+        assert!(
+            panel.contains("first match wins") && panel.contains("non-explicit"),
+            "rules explanation"
+        );
+        assert!(panel.contains("Add rule"), "add rule button");
 
+        // Add with optional name, credential and both boolean flags.
         let (status, panel) = request(
             &ctx,
             Method::POST,
             "/api/ui/upstreams/npm",
             None,
-            "lang=en&url=https%3A%2F%2Fc.example%2Fnpm&auth=alice%3Asecret",
+            "lang=en&url=https%3A%2F%2Fc.example%2Fnpm&auth=alice%3Asecret&name=gamma&ignore_version=true&explicit=true",
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{panel}");
-        assert!(
-            panel.contains("Restart required"),
-            "restart marker after add"
-        );
-        assert!(
-            panel.contains("Pending restart"),
-            "pending restart after add"
-        );
+        assert!(panel.contains("upstream-flash"), "applied banner");
+        assert!(panel.contains(r#"data-source-name="gamma""#));
         assert!(panel.contains("c.example"), "new upstream shown");
         assert!(!panel.contains("alice:secret"), "credential never echoed");
+        let cfg = parse_config(&file.path);
+        let gamma = crate::sources::sources_for_config(&cfg, RegistryType::Npm)
+            .into_iter()
+            .find(|source| source.name == "gamma")
+            .expect("gamma source");
+        assert!(gamma.ignore_version, "ignore_version written from checkbox");
+        assert!(gamma.explicit, "explicit written from checkbox");
         let written = std::fs::read_to_string(&file.path).unwrap();
-        assert!(written.contains("c.example"), "new upstream written");
-        assert!(
-            written.contains("alice:secret"),
-            "credential stored in config"
-        );
+        assert!(written.contains("c.example"));
+        assert!(written.contains("alice:secret"), "credential stored");
 
+        // Edit name, credential and flags on the first upstream.
         let (status, panel) = request(
             &ctx,
             Method::POST,
-            "/api/ui/upstreams/npm/0/delete?lang=en",
+            "/api/ui/upstreams/npm/0/update?lang=en",
+            None,
+            "lang=en&name=alpha-renamed&auth=bob%3Anewsecret&ignore_version=false&explicit=true",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(panel.contains(r#"data-source-name="alpha-renamed""#));
+        assert!(!panel.contains("alpha-renamed:secret"));
+        let cfg = parse_config(&file.path);
+        let alpha = crate::sources::sources_for_config(&cfg, RegistryType::Npm)
+            .into_iter()
+            .find(|source| source.name == "alpha-renamed")
+            .expect("renamed source");
+        assert!(!alpha.ignore_version, "ignore_version false submitted");
+        assert!(alpha.explicit, "explicit true submitted");
+        let written = std::fs::read_to_string(&file.path).unwrap();
+        assert!(
+            written.contains("bob:newsecret"),
+            "new credential stored: {written}"
+        );
+        assert_eq!(
+            written.matches("alice:secret").count(),
+            1,
+            "the edited upstream's old credential is replaced; gamma keeps its own: {written}"
+        );
+
+        // A blank credential in the edit form keeps the stored one.
+        let (status, _) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/npm/0/update?lang=en",
+            None,
+            "lang=en&name=alpha-renamed&auth=&ignore_version=false&explicit=true",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let written = std::fs::read_to_string(&file.path).unwrap();
+        assert!(
+            written.contains("bob:newsecret"),
+            "blank edit keeps credential: {written}"
+        );
+
+        // Move local after the first upstream by posting the full names order.
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/npm/sources/order",
+            None,
+            "lang=en&names=alpha-renamed%2Cgamma%2Clocal%2Cbeta",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(panel.contains("upstream-flash"), "applied banner");
+        let positions = source_positions(&panel, &["alpha-renamed", "gamma", "local", "beta"]);
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "reordered source list: {positions:?}\n{panel}"
+        );
+        let cfg = parse_config(&file.path);
+        assert_eq!(
+            cfg.npm.source_order.as_deref(),
+            Some(
+                [
+                    "alpha-renamed".to_string(),
+                    "gamma".to_string(),
+                    "local".to_string(),
+                    "beta".to_string()
+                ]
+                .as_slice()
+            ),
+            "source_order written"
+        );
+        assert!(
+            panel.contains("names=alpha-renamed,gamma,local,beta")
+                || panel.contains("value=\"alpha-renamed,gamma,local,beta\""),
+            "order buttons carry the complete names list: {panel}"
+        );
+
+        // Delete the added upstream (index 2, written order alpha/gamma/beta).
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/npm/2/delete?lang=en",
             None,
             "",
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{panel}");
-        let written = std::fs::read_to_string(&file.path).unwrap();
-        assert!(
-            !written.contains("b.example"),
-            "deleted from file: {written}"
-        );
-    }
+        assert!(!panel.contains(r#"data-source-name="gamma""#));
+        assert!(panel.contains(r#"data-source-name="local""#));
+        let cfg = parse_config(&file.path);
+        assert_eq!(cfg.npm.proxies.len(), 2, "gamma removed from config");
 
-    #[tokio::test]
-    async fn upstream_panel_reorders_array_of_tables() {
-        let _lock = crate::test_env::env_lock();
-        let file = config_file(
-            "[npm]\nupstream_selection = \"order\"\n\n[[npm.proxies]]\nurl = \"https://a.example/npm\"\n\n[[npm.proxies]]\nurl = \"https://b.example/npm\"\n",
-        );
-        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
-        let ctx = create_test_context_with_config(|_| {});
+        // Add a package_sources rule with local plus a named source.
         let (status, panel) = request(
             &ctx,
             Method::POST,
-            "/api/ui/upstreams/npm/order",
+            "/api/ui/upstreams/npm/rules",
             None,
-            "lang=en&order=1,0",
+            "lang=en&pattern=acme%2F*&sources=local&sources=alpha-renamed",
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{panel}");
-        let written = std::fs::read_to_string(&file.path).unwrap();
-        let b_at = written.find("b.example").expect("b present");
-        let a_at = written.find("a.example").expect("a present");
-        assert!(b_at < a_at, "reordered array-of-tables: {written}");
+        assert!(panel.contains(r#"data-rule-index="0""#));
+        assert!(panel.contains("acme/*"), "rule pattern shown");
+        assert!(panel.contains("local, alpha-renamed"), "rule sources shown");
+        let cfg = parse_config(&file.path);
+        assert_eq!(cfg.npm.package_sources.len(), 1);
+        assert_eq!(cfg.npm.package_sources[0].pattern, "acme/*");
+        assert_eq!(
+            cfg.npm.package_sources[0].sources,
+            vec!["local".to_string(), "alpha-renamed".to_string()]
+        );
+
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/npm/rules/0/delete?lang=en",
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(!panel.contains(r#"data-rule-index="0""#));
+        assert!(panel.contains("Add rule"), "rule form stays available");
+        let cfg = parse_config(&file.path);
+        assert!(cfg.npm.package_sources.is_empty(), "rule deleted");
     }
 
     #[tokio::test]
@@ -2225,17 +2964,41 @@ mod tests {
         let file = config_file("[rpm]\n[rpm.proxies]\nfedora = \"https://a.example/fedora\"\n");
         let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
         let ctx = create_test_context_with_config(|_| {});
+        let (status, panel) = get(&ctx, "/api/ui/upstreams/rpm?lang=en").await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(panel.contains("fedora"), "group heading");
+        assert!(panel.contains("https://a.example/fedora"));
+        assert!(
+            panel.contains(r#"<input type="hidden" name="group" value="fedora">"#),
+            "group add form carries the hidden group field: {panel}"
+        );
+        assert!(panel.contains("Add Upstream"), "group add button");
+        assert!(
+            !panel.contains("Package source rules"),
+            "rpm has no package rules section"
+        );
+        assert!(
+            !panel.contains(r#"name="sources""#),
+            "rpm has no rule source picker"
+        );
+
         let (status, panel) = request(
             &ctx,
             Method::POST,
             "/api/ui/upstreams/rpm",
             None,
-            "lang=en&group=fedora&url=https%3A%2F%2Fb.example%2Ffedora",
+            "lang=en&group=fedora&url=https%3A%2F%2Fb.example%2Ffedora&name=extra&ignore_version=true&explicit=true",
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{panel}");
         assert!(panel.contains("fedora"), "group heading");
-        assert!(panel.contains("b.example"), "new entry shown");
+        assert!(
+            panel.contains(r#"data-source-name="extra""#),
+            "new entry shown"
+        );
+        assert!(panel.contains("b.example"), "new entry URL shown");
+        assert!(panel.contains("Ignore version comparison"));
+        assert!(panel.contains("Use only when named in a rule"));
         let written = std::fs::read_to_string(&file.path).unwrap();
         assert!(
             written.contains("b.example"),
@@ -2251,10 +3014,28 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{panel}");
+        let positions = source_positions(&panel, &["extra", "a.example"]);
+        assert!(
+            positions[0] < positions[1],
+            "group reordered: {positions:?}\n{panel}"
+        );
         let written = std::fs::read_to_string(&file.path).unwrap();
         let b_at = written.find("b.example").expect("b present");
         let a_at = written.find("a.example").expect("a present");
-        assert!(b_at < a_at, "group reordered: {written}");
+        assert!(b_at < a_at, "group reordered in file: {written}");
+
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/rpm/0/update?group=fedora&lang=en",
+            None,
+            "lang=en&name=renamed&ignore_version=false&explicit=true",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(panel.contains(r#"data-source-name="renamed""#));
+        let written = std::fs::read_to_string(&file.path).unwrap();
+        assert!(written.contains("renamed"), "edited in file: {written}");
 
         let (status, panel) = request(
             &ctx,
@@ -2291,6 +3072,11 @@ mod tests {
             !panel.contains("/delete"),
             "no delete control when read-only"
         );
+        assert!(!panel.contains("/update"), "no edit control when read-only");
+        assert!(
+            !panel.contains("/sources/order"),
+            "no reorder control when read-only"
+        );
         let (status, panel) = request(
             &ctx,
             Method::POST,
@@ -2318,6 +3104,16 @@ mod tests {
                 "Read-only",
                 "Add Upstream",
                 "Upstream sources",
+                "Local hosting",
+                "Package source rules",
+                "Add rule",
+                "Local hosting",
+                "Ignore version comparison",
+                "Use only when named in a rule",
+                "Edit",
+                "Save",
+                "Cancel",
+                "Order by sources",
             ),
             (
                 "ru",
@@ -2327,6 +3123,16 @@ mod tests {
                 "Только чтение",
                 "Добавить upstream",
                 "Источники upstream",
+                "Локальное хранилище",
+                "Правила источников пакетов",
+                "Добавить правило",
+                "Локальное хранилище",
+                "Игнорировать сравнение версий",
+                "Использовать только при указании в правиле",
+                "Редактировать",
+                "Сохранить",
+                "Отмена",
+                "Сортировка по источникам",
             ),
             (
                 "zh",
@@ -2336,9 +3142,38 @@ mod tests {
                 "只读",
                 "添加上游源",
                 "上游源",
+                "本地托管",
+                "包源规则",
+                "添加规则",
+                "本地托管",
+                "忽略版本比较",
+                "仅被规则点名时使用",
+                "编辑",
+                "保存",
+                "取消",
+                "按源排序",
             ),
         ];
-        for (lang, title, restart, sighup, readonly, add, panel_title) in checks {
+        for (
+            lang,
+            title,
+            restart,
+            sighup,
+            readonly,
+            add,
+            panel_title,
+            local_label,
+            rules_title,
+            add_rule,
+            tr_local,
+            tr_ignore,
+            tr_explicit,
+            tr_edit,
+            tr_save,
+            tr_cancel,
+            tr_order,
+        ) in checks
+        {
             let (status, settings) = get(&ctx, &format!("/ui/settings?lang={lang}")).await;
             assert_eq!(status, StatusCode::OK, "{lang}");
             assert!(settings.contains(title), "{lang}: title {title}");
@@ -2348,10 +3183,39 @@ mod tests {
             let (status, page) = get(&ctx, &format!("/ui/docker?lang={lang}")).await;
             assert_eq!(status, StatusCode::OK, "{lang}");
             assert!(page.contains(add), "{lang}: add upstream button");
+            assert!(
+                page.contains(local_label),
+                "{lang}: local label on format page"
+            );
             let (status, panel) = get(&ctx, &format!("/api/ui/upstreams/npm?lang={lang}")).await;
             assert_eq!(status, StatusCode::OK, "{lang}");
             assert!(panel.contains(panel_title), "{lang}: panel title");
             assert!(panel.contains(restart), "{lang}: panel restart marker");
+            assert!(panel.contains(local_label), "{lang}: panel local label");
+            assert!(panel.contains(rules_title), "{lang}: rules title");
+            assert!(panel.contains(add_rule), "{lang}: add rule button");
+            let parsed = match lang {
+                "ru" => Lang::Ru,
+                "zh" => Lang::Zh,
+                _ => Lang::En,
+            };
+            let t = get_translations(parsed);
+            assert_eq!(t.upstream_local, tr_local, "{lang}: local translation");
+            assert_eq!(
+                t.upstream_ignore_version, tr_ignore,
+                "{lang}: ignore_version translation"
+            );
+            assert_eq!(
+                t.upstream_explicit, tr_explicit,
+                "{lang}: explicit translation"
+            );
+            assert_eq!(t.upstream_edit, tr_edit, "{lang}: edit translation");
+            assert_eq!(t.upstream_save, tr_save, "{lang}: save translation");
+            assert_eq!(t.upstream_cancel, tr_cancel, "{lang}: cancel translation");
+            assert_eq!(
+                t.upstream_order_sources, tr_order,
+                "{lang}: order sources translation"
+            );
         }
     }
 
@@ -2535,6 +3399,18 @@ mod tests {
             ".pb-24",
             ".shadow-lg",
             ".max-w-3xl",
+            ".text-red-500",
+            r".hover\:bg-red-900\/30",
+            r".hover\:text-red-400",
+            ".text-sky-400",
+            r".bg-sky-900\/30",
+            ".border-sky-800",
+            ".text-cyan-400",
+            r".bg-cyan-900\/30",
+            ".border-cyan-800",
+            ".cursor-pointer",
+            r".md\:grid-cols-2",
+            r".md\:col-span-2",
         ];
         for selector in required {
             assert!(css.contains(selector), "tailwind.css is missing {selector}");

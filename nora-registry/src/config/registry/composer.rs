@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
+use super::{upstream_list_problems, PackageSourceRule};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -23,8 +23,14 @@ pub struct ComposerConfig {
     /// its repositories in order and stops at the first that has the package.
     #[serde(default)]
     pub proxies: Vec<ComposerProxyEntry>,
-    #[serde(default)]
-    pub(crate) upstream_selection: UpstreamSelection,
+    /// Per-package source rules (first matching rule wins; package names are normalized by the
+    /// handler).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_sources: Vec<PackageSourceRule>,
+    /// Effective source order, including the built-in "local" source; unset means "local" first,
+    /// then the written upstream order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<Vec<String>>,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// Seconds a cached upstream document (`packages.json`, `p2/*.json`) is served
@@ -68,11 +74,20 @@ impl<'de> Deserialize<'de> for ComposerProxyEntry {
 
 /// Composer upstream with an optional `user:pass` credential (HTTP Basic, as
 /// Composer's own `http-basic` auth sends it).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ComposerProxy {
     pub url: String,
     #[serde(default, skip_serializing)]
     pub auth: Option<ProtectedString>,
+    /// Source name; blank derives from the URL host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Anchor source: excluded from version comparison, fixed at its source-order position.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub ignore_version: bool,
+    /// Explicit source: only used when a `package_sources` rule names it.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub explicit: bool,
 }
 
 impl ComposerProxyEntry {
@@ -86,6 +101,24 @@ impl ComposerProxyEntry {
         match self {
             ComposerProxyEntry::Simple(_) => None,
             ComposerProxyEntry::Full(p) => crate::secrets::expose_opt(&p.auth),
+        }
+    }
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            ComposerProxyEntry::Simple(_) => None,
+            ComposerProxyEntry::Full(p) => p.name.as_deref(),
+        }
+    }
+    pub fn ignore_version(&self) -> bool {
+        match self {
+            ComposerProxyEntry::Simple(_) => false,
+            ComposerProxyEntry::Full(p) => p.ignore_version,
+        }
+    }
+    pub fn explicit(&self) -> bool {
+        match self {
+            ComposerProxyEntry::Simple(_) => false,
+            ComposerProxyEntry::Full(p) => p.explicit,
         }
     }
 }
@@ -104,7 +137,8 @@ impl Default for ComposerConfig {
             proxy: default_composer_proxy(),
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 30,
             metadata_ttl: 300,
             serve_stale: true,
@@ -126,6 +160,7 @@ impl ComposerConfig {
                 Some(auth) => ComposerProxyEntry::Full(ComposerProxy {
                     url: url.clone(),
                     auth: Some(auth.clone()),
+                    ..Default::default()
                 }),
                 None => ComposerProxyEntry::Simple(url.clone()),
             }]
@@ -160,10 +195,6 @@ impl ComposerConfig {
         if let Ok(val) = env::var("NORA_COMPOSER_PROXIES") {
             self.proxies = parse_proxies_env(&val);
         }
-        apply_upstream_selection_env(
-            &mut self.upstream_selection,
-            "NORA_COMPOSER_UPSTREAM_SELECTION",
-        );
         if let Ok(val) = env::var("NORA_COMPOSER_PROXY_TIMEOUT") {
             super::super::parse_env_warn(
                 "NORA_COMPOSER_PROXY_TIMEOUT",
@@ -205,6 +236,7 @@ fn parse_proxies_env(val: &str) -> Vec<ComposerProxyEntry> {
             Some((url, auth)) => ComposerProxyEntry::Full(ComposerProxy {
                 url: url.to_string(),
                 auth: Some(ProtectedString::from(auth)),
+                ..Default::default()
             }),
             None => ComposerProxyEntry::Simple(s.trim().to_string()),
         })

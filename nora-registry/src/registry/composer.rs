@@ -26,15 +26,17 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, AuthenticatedUser, NamespaceAuthority};
 use crate::cache_ttl::is_within_ttl;
 use crate::circuit_breaker::BreakerScope;
-use crate::config::{ComposerProxyEntry, UpstreamAuth, UpstreamSelection};
+use crate::config::{ComposerProxyEntry, UpstreamAuth};
 use crate::registry::{
     method_not_allowed, nora_base_url, proxy_fetch, proxy_fetch_conditional_refusals,
-    proxy_fetch_hop, proxy_forward_post, record_origin, recorded_origin_url, validators_key,
-    Hopped, ProxyError, Revalidation, UpstreamMiss, Validators,
+    proxy_fetch_hop, proxy_forward_post, record_origin, validators_key, Hopped, ProxyError,
+    Revalidation, UpstreamMiss, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::upstream_client::UpstreamError;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::AppState;
 use axum::{
     body::{Body, Bytes},
@@ -47,6 +49,8 @@ use axum::{
 use nora_registry::npm_links::{self, Hop};
 use serde_json::{Map, Value};
 use sha2::Digest;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The registry name in metrics, logs, audit records and storage keys.
@@ -864,71 +868,154 @@ fn rank_ttls(state: &AppState) -> (Duration, Duration) {
     (ttl, ttl.min(Duration::from_secs(30)))
 }
 
+/// What a ranking probe already fetched from one upstream, so the ranked metadata request can
+/// answer from it without asking the same upstream twice.
+#[derive(Clone)]
+enum CapturedProbe {
+    Modified {
+        body: Vec<u8>,
+        validators: Validators,
+    },
+    NotModified,
+}
+
+type ProbeCaptures = Arc<Mutex<HashMap<usize, CapturedProbe>>>;
+
 /// One upstream's answer to the p2 probe of `name`: the versions its release document lists,
 /// whether it lacks the package, or a failure.
 async fn probe_package(
     state: &AppState,
     up: &ComposerProxyEntry,
     name: &str,
-) -> Result<ProbeOutcome, UpstreamError> {
+) -> Result<(ProbeOutcome, Option<CapturedProbe>), UpstreamError> {
     let (root, _known) = root_of(state, up).await;
     let url = root.p2_url(name, false);
+    let key = p2_key(name, false);
+    let cached = cached_document(state, &key).await;
+    let from_here = cached.as_ref().filter(|c| {
+        c.origin
+            .as_deref()
+            .is_some_and(|origin| same_upstream(origin, up.url()))
+    });
+    let validators = match from_here {
+        Some(c) if state.config.composer.revalidate => read_bound_validators(state, &key, &c.body)
+            .await
+            .unwrap_or_default(),
+        _ => Validators::default(),
+    };
     match proxy_fetch_conditional_refusals(
         &state.http_client,
         &url,
         timeout(state),
         auth_for(up, &url),
-        &Validators::default(),
+        &validators,
         &state.circuit_breaker,
         BreakerScope::upstream(RegistryType::Composer, up.url()),
     )
     .await
     {
-        Ok(Revalidation::Modified { body, .. }) => {
+        Ok(Revalidation::Modified { body, validators }) => {
             if !is_package_list(&body) {
                 tracing::warn!(
                     registry = REGISTRY,
                     url,
                     "upstream answered with something that is not Composer metadata"
                 );
-                return Ok(ProbeOutcome::Failed);
+                return Ok((ProbeOutcome::Failed, None));
             }
-            if !names_package(&body, name) {
-                return Ok(ProbeOutcome::Missing);
-            }
-            Ok(ProbeOutcome::Versions(listed_versions(&body, name)))
+            let outcome = if names_package(&body, name) {
+                ProbeOutcome::Versions(listed_versions(&body, name))
+            } else {
+                ProbeOutcome::Missing
+            };
+            Ok((
+                outcome,
+                Some(CapturedProbe::Modified {
+                    body: body.to_vec(),
+                    validators,
+                }),
+            ))
         }
-        Ok(Revalidation::NotModified) => Ok(ProbeOutcome::Failed),
-        Err(e) => probe_from_proxy_error(&e, &url),
+        Ok(Revalidation::NotModified) => {
+            let Some(c) = from_here else {
+                return Ok((ProbeOutcome::Failed, None));
+            };
+            let outcome = if names_package(&c.body, name) {
+                ProbeOutcome::Versions(listed_versions(&c.body, name))
+            } else {
+                ProbeOutcome::Missing
+            };
+            Ok((outcome, Some(CapturedProbe::NotModified)))
+        }
+        Err(e) => Ok((probe_from_proxy_error(&e, &url)?, None)),
     }
 }
 
-/// The configured upstream indices in the order they are asked for `name`: the ranking, or the
-/// configured order when `order` is selected (which probes nothing).
-async fn ranked_upstream_order(state: &AppState, name: &str) -> Result<Vec<usize>, Response> {
-    let ups = state.config.composer.upstreams();
-    if ups.is_empty() {
-        return Ok(Vec::new());
+/// Rank the candidate sources of `name`. A fresh local source first is returned in source order
+/// without any probe; otherwise the candidate sources are probed and ranked by version with
+/// anchors fixed at their source-order positions. The returned indices are positions in
+/// `sources`.
+async fn rank_composer_candidates(
+    state: &AppState,
+    name: &str,
+    sources: &[crate::sources::Source],
+    local_present: bool,
+) -> Result<(Vec<usize>, ProbeCaptures), Response> {
+    let captures: ProbeCaptures = Arc::new(Mutex::new(HashMap::new()));
+    if sources.is_empty() {
+        return Ok((Vec::new(), captures));
     }
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    if sources.first().is_some_and(|source| source.local) && local_present {
+        return Ok(((0..sources.len()).collect(), captures));
+    }
+    let ups = state.config.composer.upstreams();
+    let rank_candidates_list: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .map(|source| RankCandidate {
+            name: &source.name,
+            url: source
+                .upstream_index
+                .and_then(|index| ups.get(index))
+                .map(|up| up.url()),
+            anchor: source.is_anchor(),
+        })
+        .collect();
     let (ttl, negative_ttl) = rank_ttls(state);
-    match rank_upstreams(
+    let ranked = rank_candidates(
         state,
         RegistryType::Composer,
         name,
-        &urls,
+        &rank_candidates_list,
+        local_present,
         ttl,
         negative_ttl,
         |index, _url| {
             let state = state.clone();
-            let up = ups[index].clone();
+            let captures = Arc::clone(&captures);
+            let upstream_index = sources.get(index).and_then(|source| source.upstream_index);
+            let up = upstream_index
+                .and_then(|upstream_index| ups.get(upstream_index))
+                .cloned();
             let name = name.to_string();
-            async move { probe_package(&state, &up, &name).await }
+            async move {
+                let Some(up) = up else {
+                    return Ok(ProbeOutcome::Unknown);
+                };
+                let (outcome, captured) = probe_package(&state, &up, &name).await?;
+                if let Some(captured) = captured {
+                    if let Some(upstream_index) = upstream_index {
+                        if let Ok(mut map) = captures.lock() {
+                            map.insert(upstream_index, captured);
+                        }
+                    }
+                }
+                Ok(outcome)
+            }
         },
     )
-    .await
-    {
-        Ok(ranked) => Ok(ranked),
+    .await;
+    match ranked {
+        Ok(ranked) => Ok((ranked, captures)),
         Err(UpstreamError::Refused(_)) => {
             let path = format!("/composer/p2/{name}.json");
             Err(UpstreamMiss::of(&ProxyError::Refused).response(REGISTRY, &path))
@@ -940,51 +1027,21 @@ async fn ranked_upstream_order(state: &AppState, name: &str) -> Result<Vec<usize
     }
 }
 
-/// Candidates to walk: the ranking, or every upstream in configured order when none ranked (so
-/// the failure semantics of an all-missing or all-failed probe stay those of the upstreams asked).
-fn candidate_order(ranked: Vec<usize>, count: usize) -> Vec<usize> {
-    if ranked.is_empty() {
-        (0..count).collect()
-    } else {
-        ranked
-    }
-}
-
-/// In `highest_version` mode, ask the upstream recorded for `key` first when it is still
-/// configured: its copy is revalidated while it answers, and the ranking takes over only when
-/// it lacks the object or fails.
-async fn prefer_recorded_origin(
-    state: &AppState,
-    key: &str,
-    cached_origin: Option<&str>,
-    ups: &[ComposerProxyEntry],
-    order: Vec<usize>,
-) -> Vec<usize> {
-    if state.config.upstream_selection_of(RegistryType::Composer)
-        != UpstreamSelection::HighestVersion
-    {
-        return order;
-    }
-    let recorded = match recorded_origin_url(&state.storage, key).await {
-        Some(url) => Some(url),
-        None => cached_origin
-            .filter(|origin| is_configured(state, Some(origin)))
-            .map(str::to_string),
-    };
-    let Some(recorded) = recorded else {
-        return order;
-    };
-    let Some(pos) = order
+/// The configured upstream indices to walk for `sources`, in ranked order. When nothing ranked
+/// (every probe was missing or failed), every candidate upstream stays in source order so the
+/// request's failure semantics are those of the upstreams that were allowed to answer.
+fn composer_upstream_order(sources: &[crate::sources::Source], ranked: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = ranked
         .iter()
-        .position(|&index| same_upstream(ups[index].url(), &recorded))
-    else {
-        return order;
-    };
-    let chosen = order[pos];
-    let mut reordered = Vec::with_capacity(order.len());
-    reordered.push(chosen);
-    reordered.extend(order.iter().copied().filter(|&index| index != chosen));
-    reordered
+        .filter_map(|&index| sources.get(index).and_then(|source| source.upstream_index))
+        .collect();
+    if ranked.is_empty() {
+        order = sources
+            .iter()
+            .filter_map(|source| source.upstream_index)
+            .collect();
+    }
+    order
 }
 
 /// What an upstream's `packages.json` says of where its documents are.
@@ -1112,8 +1169,6 @@ async fn root_of(state: &AppState, up: &ComposerProxyEntry) -> (UpstreamRoot, bo
 /// An upstream metadata document as cached.
 struct UpstreamDocument {
     body: Bytes,
-    /// The configured upstream that served it.
-    origin: String,
     last_modified: Option<String>,
     stale: bool,
 }
@@ -1427,6 +1482,8 @@ async fn upstream_document(
     state: &AppState,
     name: &str,
     dev: bool,
+    order: &[usize],
+    probe_captures: &ProbeCaptures,
 ) -> Result<UpstreamDocument, Response> {
     let key = p2_key(name, dev);
     let cached = cached_document(state, &key).await;
@@ -1434,7 +1491,6 @@ async fn upstream_document(
         if c.fresh && is_configured(state, c.origin.as_deref()) {
             return Ok(UpstreamDocument {
                 body: c.body.clone(),
-                origin: c.origin.clone().unwrap_or_default(),
                 last_modified: c.last_modified.clone(),
                 stale: false,
             });
@@ -1442,21 +1498,6 @@ async fn upstream_document(
     }
     let upstreams = state.config.composer.upstreams();
     let path = format!("/composer/p2/{name}{}.json", if dev { "~dev" } else { "" });
-    let highest = state.config.upstream_selection_of(RegistryType::Composer)
-        == UpstreamSelection::HighestVersion;
-    let ranked = if upstreams.is_empty() {
-        Vec::new()
-    } else {
-        ranked_upstream_order(state, name).await?
-    };
-    let order = prefer_recorded_origin(
-        state,
-        &key,
-        cached.as_ref().and_then(|c| c.origin.as_deref()),
-        &upstreams,
-        candidate_order(ranked, upstreams.len()),
-    )
-    .await;
     let mut miss = UpstreamMiss::default();
     let mut failed = false;
     for (pos, &index) in order.iter().enumerate() {
@@ -1479,26 +1520,39 @@ async fn upstream_document(
             _ => Validators::default(),
         };
         let had_validators = validators.is_some();
-        match proxy_fetch_conditional_refusals(
-            &state.http_client,
-            &url,
-            timeout(state),
-            auth_for(up, &url),
-            &validators,
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::Composer, up.url()),
-        )
-        .await
-        {
+        let captured = if dev {
+            None
+        } else {
+            probe_captures
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&index))
+        };
+        let fetched = match captured {
+            Some(CapturedProbe::Modified { body, validators }) => {
+                Ok(Revalidation::Modified { body, validators })
+            }
+            Some(CapturedProbe::NotModified) => Ok(Revalidation::NotModified),
+            None => {
+                proxy_fetch_conditional_refusals(
+                    &state.http_client,
+                    &url,
+                    timeout(state),
+                    auth_for(up, &url),
+                    &validators,
+                    &state.circuit_breaker,
+                    BreakerScope::upstream(RegistryType::Composer, up.url()),
+                )
+                .await
+            }
+        };
+        match fetched {
             Ok(Revalidation::NotModified) => {
                 let Some(c) = from_here else {
                     // A 304 to a request without validators: not an answer to rely on.
                     failed = true;
                     miss.record(&ProxyError::Upstream(304));
-                    if highest && pos + 1 < order.len() {
-                        continue;
-                    }
-                    break;
+                    continue;
                 };
                 crate::metrics::PROXY_UPSTREAM_304_TOTAL
                     .with_label_values(&[REGISTRY])
@@ -1519,14 +1573,13 @@ async fn upstream_document(
                 // Rewrite the same bytes to restart the TTL.
                 if let Err(e) = state.storage.put(&key, &c.body).await {
                     tracing::warn!(registry = REGISTRY, key, error = %e, "failed to refresh cached metadata");
-                } else if highest {
+                } else {
                     if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
                         tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata origin");
                     }
                 }
                 return Ok(UpstreamDocument {
                     body: c.body.clone(),
-                    origin: up.url().to_string(),
                     last_modified: c.last_modified.clone(),
                     stale: false,
                 });
@@ -1540,10 +1593,7 @@ async fn upstream_document(
                     );
                     failed = true;
                     miss.record(&ProxyError::Network("not Composer metadata".into()));
-                    if highest && pos + 1 < order.len() {
-                        continue;
-                    }
-                    break;
+                    continue;
                 }
                 // Versions first seen now; an earlier copy of this upstream's seeds a ledger
                 // that does not exist yet.
@@ -1582,10 +1632,8 @@ async fn upstream_document(
                         {
                             tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata origin");
                         }
-                        if highest {
-                            if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
-                                tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata provenance");
-                            }
+                        if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
+                            tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record metadata provenance");
                         }
                         if validators.is_some() {
                             write_bound_validators(state, &key, &body, &validators).await;
@@ -1604,7 +1652,6 @@ async fn upstream_document(
                     .or_else(|| Some(http_date(crate::datetime::now_unix() as u64)));
                 return Ok(UpstreamDocument {
                     body: Bytes::from(body),
-                    origin: up.url().to_string(),
                     last_modified,
                     stale: false,
                 });
@@ -1637,10 +1684,7 @@ async fn upstream_document(
                     if matches!(e, ProxyError::Refused) {
                         break;
                     }
-                    if highest && pos + 1 < order.len() {
-                        continue;
-                    }
-                    break;
+                    continue;
                 }
                 // An upstream without this document that has the package has it all: Composer
                 // finds a package in a repository by either document and asks no later
@@ -1661,10 +1705,7 @@ async fn upstream_document(
                             if matches!(e, ProxyError::Refused) {
                                 break;
                             }
-                            if highest && pos + 1 < order.len() {
-                                continue;
-                            }
-                            break;
+                            continue;
                         }
                     }
                 }
@@ -1681,7 +1722,6 @@ async fn upstream_document(
             );
             return Ok(UpstreamDocument {
                 body: c.body,
-                origin: c.origin.unwrap_or_default(),
                 last_modified: c.last_modified,
                 stale: true,
             });
@@ -1769,17 +1809,30 @@ async fn package_metadata(
     let name = format!("{vendor}/{package}");
     let base = nora_base_url(&state);
 
-    match hosted_state(&state, &name).await {
-        Hosted::Yes => return hosted_metadata(&state, &headers, &name, dev, &base).await,
-        Hosted::Unknown(e) => {
-            return crate::registry::local_copy_unreadable(REGISTRY, &hosted_prefix(&name), &e)
+    let candidate_sources =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Composer, &name);
+    let local_candidate = candidate_sources.iter().any(|source| source.local);
+    let hosted = if local_candidate {
+        match hosted_state(&state, &name).await {
+            Hosted::Yes => true,
+            Hosted::Unknown(e) => {
+                return crate::registry::local_copy_unreadable(REGISTRY, &hosted_prefix(&name), &e)
+            }
+            Hosted::No => false,
         }
-        Hosted::No => {}
+    } else {
+        false
+    };
+    if candidate_sources.first().is_some_and(|source| source.local) && hosted {
+        return hosted_metadata(&state, &headers, &name, dev, &base).await;
     }
 
     // An internal package is NORA's own: never asked of an upstream. What NORA cached of it
     // before it was made internal is still served, stale or not; without a copy it is refused.
     if is_internal(&state, &name) {
+        if hosted {
+            return hosted_metadata(&state, &headers, &name, dev, &base).await;
+        }
         let cached = cached_document(&state, &p2_key(&name, dev))
             .await
             .filter(|c| is_configured(&state, c.origin.as_deref()));
@@ -1823,13 +1876,54 @@ async fn package_metadata(
         return response;
     }
 
-    let doc = match upstream_document(&state, &name, dev).await {
+    // A fresh cached upstream document answers before any ranking probe (the cache is the
+    // format's existing fast path).
+    let cached_key = p2_key(&name, dev);
+    if let Some(cached) = cached_document(&state, &cached_key).await {
+        if cached.fresh && is_configured(&state, cached.origin.as_deref()) {
+            return metadata_document_response(
+                &state,
+                &headers,
+                &name,
+                &base,
+                UpstreamDocument {
+                    body: cached.body,
+                    last_modified: cached.last_modified,
+                    stale: false,
+                },
+            );
+        }
+    }
+    let (ranked, probe_captures) =
+        match rank_composer_candidates(&state, &name, &candidate_sources, hosted).await {
+            Ok(ranked) => ranked,
+            Err(response) => return response,
+        };
+    if ranked.first().is_some_and(|&index| {
+        candidate_sources
+            .get(index)
+            .is_some_and(|source| source.local)
+    }) {
+        return hosted_metadata(&state, &headers, &name, dev, &base).await;
+    }
+    let upstream_order = composer_upstream_order(&candidate_sources, &ranked);
+    let doc = match upstream_document(&state, &name, dev, &upstream_order, &probe_captures).await {
         Ok(doc) => doc,
         Err(response) => return response,
     };
-    match rewrite_document(&doc.body, &name, &base, false, Sources::for_proxy(&state)) {
+    metadata_document_response(&state, &headers, &name, &base, doc)
+}
+
+fn metadata_document_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    name: &str,
+    base: &str,
+    doc: UpstreamDocument,
+) -> Response {
+    match rewrite_document(&doc.body, name, base, false, Sources::for_proxy(state)) {
         Some(body) => metadata_response(
-            &headers,
+            headers,
             body,
             doc.last_modified,
             doc.stale,
@@ -2024,6 +2118,7 @@ async fn cached_listing(
     segment: &str,
     token: &str,
     ext: &str,
+    allowed_ups: &[ComposerProxyEntry],
 ) -> Result<(Listed, String, String), Vec<bool>> {
     let expected = (!segment.starts_with('~')).then(|| is_dev_version(segment));
     let documents = match expected {
@@ -2034,9 +2129,11 @@ async fn cached_listing(
     for dev in documents {
         let key = p2_key(name, dev);
         let cached = cached_document(state, &key).await;
-        let trusted = cached
-            .as_ref()
-            .filter(|c| is_configured(state, c.origin.as_deref()));
+        let trusted = cached.as_ref().filter(|c| {
+            c.origin
+                .as_deref()
+                .is_some_and(|origin| allowed_ups.iter().any(|up| same_upstream(up.url(), origin)))
+        });
         if let Some(c) = trusted {
             if let Some(listed) = find_listed(&c.body, name, segment, token, ext) {
                 return Ok((listed, c.origin.clone().unwrap_or_default(), key));
@@ -2050,44 +2147,9 @@ async fn cached_listing(
     Err(refetch)
 }
 
-async fn listed_dist(
-    state: &AppState,
-    name: &str,
-    segment: &str,
-    token: &str,
-    ext: &str,
-) -> Result<(Listed, String, String), Response> {
-    let refetch = match cached_listing(state, name, segment, token, ext).await {
-        Ok(found) => return Ok(found),
-        Err(refetch) => refetch,
-    };
-    let mut miss = None;
-    for dev in refetch {
-        match upstream_document(state, name, dev).await {
-            Ok(doc) => {
-                if let Some(listed) = find_listed(&doc.body, name, segment, token, ext) {
-                    return Ok((listed, doc.origin, p2_key(name, dev)));
-                }
-            }
-            Err(response) if response.status() != StatusCode::NOT_FOUND => {
-                miss.get_or_insert(response);
-            }
-            Err(_) => {}
-        }
-    }
-    tracing::info!(
-        registry = REGISTRY,
-        package = name,
-        version = segment,
-        "archive not listed by the upstream's metadata, not asked for"
-    );
-    Err(miss.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()))
-}
-
 /// The listing of an archive in the metadata of one upstream, fetched from that upstream when
-/// the cached copies do not answer: the highest-ranked upstream that lists a version serves its
-/// archive, and a version it does not list falls back along the ranking in `highest_version`
-/// mode. Returns `None` when that upstream's metadata does not list it.
+/// the cached copies do not answer. Returns `None` when that upstream's metadata does not list
+/// it.
 async fn candidate_listing(
     state: &AppState,
     name: &str,
@@ -2172,63 +2234,6 @@ async fn candidate_listing(
     Ok(None)
 }
 
-/// Every upstream listing of the archive, in the order they are asked: one entry in `order`
-/// mode (exactly the single-upstream walk), or the ranked chain in `highest_version` mode.
-async fn listed_dists(
-    state: &AppState,
-    name: &str,
-    segment: &str,
-    token: &str,
-    ext: &str,
-) -> Result<Vec<(Listed, String, String)>, Response> {
-    if state.config.upstream_selection_of(RegistryType::Composer)
-        != UpstreamSelection::HighestVersion
-    {
-        return listed_dist(state, name, segment, token, ext)
-            .await
-            .map(|found| vec![found]);
-    }
-    let ups = state.config.composer.upstreams();
-    if ups.is_empty() {
-        return Err(StatusCode::NOT_FOUND.into_response());
-    }
-    let ranked = ranked_upstream_order(state, name).await?;
-    let order = candidate_order(ranked, ups.len());
-    let path = format!("/composer/dists/{name}/{segment}/{token}.{ext}");
-    let mut found = Vec::new();
-    let mut miss = UpstreamMiss::default();
-    let mut failed = false;
-    for index in order {
-        let up = &ups[index];
-        match candidate_listing(state, name, segment, token, ext, up).await {
-            Ok(Some((listed, key))) => found.push((listed, up.url().to_string(), key)),
-            Ok(None) => miss.answered(),
-            Err(e) => {
-                if matches!(e, ProxyError::Refused) {
-                    return Err(UpstreamMiss::of(&e).response(REGISTRY, &path));
-                }
-                if !matches!(e, ProxyError::NotFound) {
-                    failed = true;
-                }
-                miss.record(&e);
-            }
-        }
-    }
-    if !found.is_empty() {
-        return Ok(found);
-    }
-    tracing::info!(
-        registry = REGISTRY,
-        package = name,
-        version = segment,
-        "archive not listed by the upstream's metadata, not asked for"
-    );
-    if failed {
-        return Err(miss.for_listing().response(REGISTRY, &path));
-    }
-    Err(StatusCode::NOT_FOUND.into_response())
-}
-
 /// Where the release date a cached archive was served under is kept: beside the first-seen
 /// ledgers, under the internal prefix no listing, retention or GC walk of `composer/` reaches
 /// (a key beside the archive would be counted as one).
@@ -2310,39 +2315,139 @@ async fn download_dist(
     }
     let name = format!("{vendor}/{package}");
     let internal = is_internal(&state, &name);
-    match hosted_state(&state, &name).await {
-        Hosted::Yes => {
-            return hosted_dist(&state, &headers, &name, &segment, token, ext, internal).await
-        }
-        Hosted::Unknown(e) => {
-            return crate::registry::local_copy_unreadable(REGISTRY, &hosted_prefix(&name), &e)
-        }
-        Hosted::No => {}
-    }
-    // An internal package's archive is served from what NORA cached of it, found in the
-    // metadata NORA holds; nothing of it is asked of an upstream.
-    let found = if internal {
-        match cached_listing(&state, &name, &segment, token, ext).await {
-            Ok(found) => Ok(vec![found]),
-            // Not cached: the documents to fetch again are not fetched for an internal name.
-            Err(_refetch) => Err(internal_refused(&state, &name)),
+    let candidate_sources =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Composer, &name);
+    let local_candidate = candidate_sources.iter().any(|source| source.local);
+    let hosted = if local_candidate {
+        match hosted_state(&state, &name).await {
+            Hosted::Yes => true,
+            Hosted::Unknown(e) => {
+                return crate::registry::local_copy_unreadable(REGISTRY, &hosted_prefix(&name), &e);
+            }
+            Hosted::No => false,
         }
     } else {
-        listed_dists(&state, &name, &segment, token, ext).await
+        false
     };
-    let candidates: Vec<(Listed, String, String)> = match found {
-        Ok(found) => found,
-        // Not listed any more (a branch moved on since a lock file named it), or the metadata
-        // cannot be read now: an archive NORA holds is still served from the cache.
-        Err(response) if !internal => {
+    let local_present = hosted;
+    if candidate_sources.first().is_some_and(|source| source.local) && local_present {
+        return hosted_dist(&state, &headers, &name, &segment, token, ext, internal).await;
+    }
+    enum Step {
+        Upstream((Listed, String, String)),
+        Local,
+    }
+    let dist_path = format!("/composer/dists/{name}/{segment}/{token}.{ext}");
+    let mut ordered: Vec<Step> = Vec::new();
+    // An internal package's archive is served from what NORA cached of it, found in the
+    // metadata NORA holds; nothing of it is asked of an upstream.
+    if internal {
+        if local_candidate && local_present {
+            return hosted_dist(&state, &headers, &name, &segment, token, ext, internal).await;
+        }
+        let configured = state.config.composer.upstreams();
+        match cached_listing(&state, &name, &segment, token, ext, &configured).await {
+            Ok(found) => ordered.push(Step::Upstream(found)),
+            // Not cached: the documents to fetch again are not fetched for an internal name.
+            Err(_refetch) => return internal_refused(&state, &name),
+        }
+    } else {
+        let ups = state.config.composer.upstreams();
+        let allowed_ups: Vec<ComposerProxyEntry> = candidate_sources
+            .iter()
+            .filter_map(|source| {
+                source
+                    .upstream_index
+                    .and_then(|index| ups.get(index).cloned())
+            })
+            .collect();
+        // Fresh cached metadata is the format's fast path: when local is not shadowing the
+        // package, it answers without a ranking probe or an extra upstream request.
+        let mut listing_decided = false;
+        if !hosted {
+            match cached_listing(&state, &name, &segment, token, ext, &allowed_ups).await {
+                Ok(found) => {
+                    ordered.push(Step::Upstream(found));
+                    listing_decided = true;
+                }
+                Err(refetch) if refetch.is_empty() => {
+                    listing_decided = true;
+                }
+                Err(_) => {}
+            }
+        }
+        let mut miss = UpstreamMiss::default();
+        let mut failed = false;
+        if !listing_decided {
+            let (ranked, _captures) =
+                match rank_composer_candidates(&state, &name, &candidate_sources, local_present)
+                    .await
+                {
+                    Ok(ranked) => ranked,
+                    Err(response) => return response,
+                };
+            let source_order: Vec<usize> = if ranked.is_empty() {
+                (0..candidate_sources.len()).collect()
+            } else {
+                ranked
+            };
+            for source_index in source_order {
+                let Some(source) = candidate_sources.get(source_index) else {
+                    continue;
+                };
+                if source.local {
+                    if local_present {
+                        ordered.push(Step::Local);
+                        break;
+                    }
+                    continue;
+                }
+                let Some(upstream_index) = source.upstream_index else {
+                    continue;
+                };
+                let Some(up) = ups.get(upstream_index) else {
+                    continue;
+                };
+                match candidate_listing(&state, &name, &segment, token, ext, up).await {
+                    Ok(Some((listed, key))) => {
+                        ordered.push(Step::Upstream((listed, up.url().to_string(), key)))
+                    }
+                    Ok(None) => miss.answered(),
+                    Err(e) => {
+                        if matches!(e, ProxyError::Refused) {
+                            return UpstreamMiss::of(&e).response(REGISTRY, &dist_path);
+                        }
+                        if !matches!(e, ProxyError::NotFound) {
+                            failed = true;
+                        }
+                        miss.record(&e);
+                    }
+                }
+            }
+        }
+        if ordered.is_empty() {
+            // Not listed any more (a branch moved on since a lock file named it), or the metadata
+            // cannot be read now: an archive NORA holds is still served from the cache.
+            let response = if failed {
+                miss.for_listing().response(REGISTRY, &dist_path)
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            };
             match held_archive(&state, &name, &segment, token, ext).await {
-                Some((listed, metadata_key)) => vec![(listed, String::new(), metadata_key)],
+                Some((listed, metadata_key)) => {
+                    ordered.push(Step::Upstream((listed, String::new(), metadata_key)))
+                }
                 None => return response,
             }
         }
-        Err(response) => return response,
-    };
-    let Some((mut listed, _origin, metadata_key)) = candidates.first().cloned() else {
+    }
+    if matches!(ordered.first(), Some(Step::Local)) {
+        return hosted_dist(&state, &headers, &name, &segment, token, ext, internal).await;
+    }
+    let Some((mut listed, _origin, metadata_key)) = ordered.iter().find_map(|step| match step {
+        Step::Upstream(candidate) => Some(candidate.clone()),
+        Step::Local => None,
+    }) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let key = proxied_dist_key(&name, &segment, token, ext);
@@ -2481,55 +2586,66 @@ async fn download_dist(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let highest = state.config.upstream_selection_of(RegistryType::Composer)
-        == UpstreamSelection::HighestVersion;
     let mut miss = UpstreamMiss::default();
     let mut failed_fetch = false;
     let mut fetched: Option<(Vec<u8>, ComposerProxyEntry)> = None;
-    for (candidate, candidate_origin, _) in &candidates {
-        if candidate.url.is_empty() {
-            miss.answered();
-            continue;
-        }
-        let Some(up) = state
-            .config
-            .composer
-            .upstreams()
-            .into_iter()
-            .find(|up| same_upstream(up.url(), candidate_origin))
-        else {
-            miss.answered();
-            continue;
-        };
-        match fetch_dist(&state, &up, &candidate.url).await {
-            Ok(data) => {
-                if let Some(expected) = &candidate.shasum {
-                    let computed = hex::encode(sha1::Sha1::digest(&data));
-                    if &computed != expected {
-                        tracing::error!(
-                            registry = REGISTRY,
-                            package = name,
-                            version = candidate.version,
-                            expected,
-                            computed,
-                            "archive does not match the sha1 its metadata lists"
-                        );
-                        return StatusCode::BAD_GATEWAY.into_response();
-                    }
-                }
-                listed = candidate.clone();
-                fetched = Some((data, up));
+    let mut local_response: Option<Response> = None;
+    let ups = state.config.composer.upstreams();
+    for step in &ordered {
+        match step {
+            Step::Local => {
+                local_response = Some(
+                    hosted_dist(&state, &headers, &name, &segment, token, ext, internal).await,
+                );
                 break;
             }
-            Err(e) => {
-                if matches!(e, ProxyError::Refused) {
-                    return UpstreamMiss::of(&e).response(REGISTRY, &key);
+            Step::Upstream((candidate, candidate_origin, _)) => {
+                if candidate.url.is_empty() {
+                    miss.answered();
+                    continue;
                 }
-                tracing::warn!(registry = REGISTRY, package = name, version = candidate.version, error = ?e, "archive download failed");
-                failed_fetch = true;
-                miss.record(&e);
+                let Some(up) = ups
+                    .iter()
+                    .find(|up| same_upstream(up.url(), candidate_origin))
+                    .cloned()
+                else {
+                    miss.answered();
+                    continue;
+                };
+                match fetch_dist(&state, &up, &candidate.url).await {
+                    Ok(data) => {
+                        if let Some(expected) = &candidate.shasum {
+                            let computed = hex::encode(sha1::Sha1::digest(&data));
+                            if &computed != expected {
+                                tracing::error!(
+                                    registry = REGISTRY,
+                                    package = name,
+                                    version = candidate.version,
+                                    expected,
+                                    computed,
+                                    "archive does not match the sha1 its metadata lists"
+                                );
+                                return StatusCode::BAD_GATEWAY.into_response();
+                            }
+                        }
+                        listed = candidate.clone();
+                        fetched = Some((data, up));
+                        break;
+                    }
+                    Err(e) => {
+                        if matches!(e, ProxyError::Refused) {
+                            return UpstreamMiss::of(&e).response(REGISTRY, &key);
+                        }
+                        tracing::warn!(registry = REGISTRY, package = name, version = candidate.version, error = ?e, "archive download failed");
+                        failed_fetch = true;
+                        miss.record(&e);
+                    }
+                }
             }
         }
+    }
+    if let Some(response) = local_response {
+        return response;
     }
     let Some((data, up)) = fetched else {
         if failed_fetch {
@@ -2551,10 +2667,8 @@ async fn download_dist(
     if let Err(e) = state.storage.put(&key, &data).await {
         tracing::warn!(registry = REGISTRY, key, error = %e, "failed to cache archive");
     } else {
-        if highest {
-            if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
-                tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record archive provenance");
-            }
+        if let Err(e) = record_origin(&state.storage, &key, up.url()).await {
+            tracing::warn!(registry = REGISTRY, key, error = %e, "failed to record archive provenance");
         }
         if let Err(e) = state
             .storage

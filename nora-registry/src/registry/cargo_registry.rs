@@ -20,7 +20,9 @@ use crate::registry::{
 };
 use crate::registry_type::RegistryType;
 use crate::storage::Storage;
-use crate::upstream_select::{probe_from_proxy_error, rank_upstreams, ProbeOutcome};
+use crate::upstream_select::{
+    probe_from_proxy_error, rank_candidates, ProbeOutcome, RankCandidate,
+};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::{
@@ -32,7 +34,7 @@ use axum::{
     Extension, Router,
 };
 use sha2::Digest;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Resolve the effective quarantine mode and TTL for the cargo registry,
@@ -94,27 +96,56 @@ fn cargo_index_url(proxy_url: &str, prefix: &str, crate_name: &str) -> String {
     }
 }
 
-/// Rank the configured cargo upstreams by the highest version their sparse index lists.
-///
-/// `order` mode returns the configured indices without asking any upstream.
-async fn rank_cargo_upstreams(
+/// The sparse-index bodies the ranking probes already fetched, by configured upstream index.
+type CargoProbeBodies = Arc<Mutex<std::collections::HashMap<usize, Vec<u8>>>>;
+
+/// Rank the candidate cargo sources of `crate_name`, returning the ranked indices into
+/// `sources` and the index bodies the probes fetched. A local source first and present is
+/// returned in source order without probing; otherwise every candidate upstream is probed by the
+/// highest version its sparse index lists.
+async fn rank_cargo_candidates(
     state: &AppState,
     crate_name: &str,
     prefix: &str,
-    ups: &[crate::config::ProxyEntry],
-) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let urls: Vec<&str> = ups.iter().map(|u| u.url()).collect();
+    sources: &[crate::sources::Source],
+    local_present: bool,
+) -> Result<(Vec<usize>, CargoProbeBodies), crate::upstream_client::UpstreamError> {
+    let probe_bodies: CargoProbeBodies = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    if sources.is_empty() {
+        return Ok((Vec::new(), probe_bodies));
+    }
+    if sources.first().is_some_and(|source| source.local) && local_present {
+        return Ok(((0..sources.len()).collect(), probe_bodies));
+    }
+    let ups = state.config.cargo.upstreams();
+    let rank_candidates_list: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .map(|source| RankCandidate {
+            name: &source.name,
+            url: source
+                .upstream_index
+                .and_then(|index| ups.get(index))
+                .map(|up| up.url()),
+            anchor: source.is_anchor(),
+        })
+        .collect();
+    let coordinate = canonical_crate_name(crate_name);
     let (ttl, negative_ttl) = cargo_rank_ttl(state.config.cargo.metadata_ttl);
-    rank_upstreams(
+    let ranked = rank_candidates(
         state,
         RegistryType::Cargo,
-        crate_name,
-        &urls,
+        &coordinate,
+        &rank_candidates_list,
+        local_present,
         ttl,
         negative_ttl,
         |index, url| {
             let state = state.clone();
-            let auth = ups[index].auth().map(str::to_string);
+            let probe_bodies = Arc::clone(&probe_bodies);
+            let upstream_index = sources.get(index).and_then(|source| source.upstream_index);
+            let auth = upstream_index
+                .and_then(|upstream_index| ups.get(upstream_index))
+                .and_then(|up| up.auth().map(str::to_string));
             let prefix = prefix.to_string();
             let crate_name = crate_name.to_string();
             async move {
@@ -129,30 +160,49 @@ async fn rank_cargo_upstreams(
                 )
                 .await
                 {
-                    Ok(data) => Ok(match index_versions(&data) {
-                        Some(versions) => ProbeOutcome::Versions(versions.into_iter().collect()),
-                        None => ProbeOutcome::Unknown,
-                    }),
+                    Ok(data) => {
+                        let outcome = match index_versions(&data) {
+                            Some(versions) => {
+                                ProbeOutcome::Versions(versions.into_iter().collect())
+                            }
+                            None => ProbeOutcome::Unknown,
+                        };
+                        if let Some(upstream_index) = upstream_index {
+                            if let Ok(mut bodies) = probe_bodies.lock() {
+                                bodies.insert(upstream_index, data);
+                            }
+                        }
+                        Ok(outcome)
+                    }
                     Err(e) => probe_from_proxy_error(&e, &url),
                 }
             }
         },
     )
-    .await
+    .await?;
+    Ok((ranked, probe_bodies))
 }
 
-/// The breaker scope of an upstream call: the format breaker for the legacy single-upstream
-/// order path, the upstream's own breaker on the multi-upstream path.
-fn cargo_fetch_scope<'a>(
-    mode: crate::config::UpstreamSelection,
-    upstream_count: usize,
-    url: &'a str,
-) -> BreakerScope<'a> {
-    if mode == crate::config::UpstreamSelection::Order && upstream_count == 1 {
-        BreakerScope::from(RegistryType::Cargo)
-    } else {
-        BreakerScope::upstream(RegistryType::Cargo, url)
+/// The configured upstream indices to walk for `sources`, in ranked order. When nothing ranked
+/// (every probe was missing or failed), every candidate upstream stays in source order so the
+/// request's failure semantics are those of the upstreams allowed to answer.
+fn cargo_upstream_order(sources: &[crate::sources::Source], ranked: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = ranked
+        .iter()
+        .filter_map(|&index| sources.get(index).and_then(|source| source.upstream_index))
+        .collect();
+    if ranked.is_empty() {
+        order = sources
+            .iter()
+            .filter_map(|source| source.upstream_index)
+            .collect();
     }
+    order
+}
+
+/// The breaker scope of an upstream call: the upstream's own breaker, where ranking probed it.
+fn cargo_fetch_scope<'a>(url: &'a str) -> BreakerScope<'a> {
+    BreakerScope::upstream(RegistryType::Cargo, url)
 }
 
 /// Cache a cargo response in the background and record its origin when one is given.
@@ -207,6 +257,45 @@ async fn index_config(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// Answer a sparse-index request from the locally hosted crate when there is a local index:
+/// published entries, an assembled index, or a legacy stored index the operator claimed.
+#[allow(clippy::too_many_arguments)]
+async fn cargo_local_index_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    expected_prefix: &str,
+    crate_name: &str,
+    published: &Published,
+    assembled: &Result<Option<Bytes>, crate::storage::StorageError>,
+    stored_index: &Option<Bytes>,
+    embedded: bool,
+) -> Option<Response> {
+    if let Published::Yes(entries) = published {
+        return Some(
+            published_index_response(state, headers, expected_prefix, crate_name, entries).await,
+        );
+    }
+    match assembled {
+        Ok(Some(data)) => {
+            tracing::warn!(registry = "cargo", crate_name = %crate_name, "cargo: no entries listed beside an assembled index");
+            state.metrics.record_cache_hit("cargo");
+            return Some(sparse_index_conditional(data.to_vec(), headers));
+        }
+        Err(e) => {
+            tracing::error!(registry = "cargo", crate_name = %crate_name, error = %e, "cargo: reading the assembled index failed");
+            return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+        Ok(None) => {}
+    }
+    if embedded {
+        if let Some(data) = stored_index {
+            state.metrics.record_cache_hit("cargo");
+            return Some(sparse_index_conditional(data.to_vec(), headers));
+        }
+    }
+    None
+}
+
 /// GET /cargo/index/{prefix}/{crate} — sparse index lookup.
 ///
 /// Cargo sparse index uses a directory structure based on crate name length:
@@ -239,38 +328,62 @@ async fn sparse_index(
     }
 
     let index_key = format!("cargo/index/{}/{}", expected_prefix, crate_name);
+    let package_name = canonical_crate_name(&crate_name);
+    let candidate_sources =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Cargo, &package_name);
+    let local_candidate = candidate_sources.iter().any(|source| source.local);
+    let local_first_candidate = candidate_sources.first().is_some_and(|source| source.local);
 
-    // A crate published here is served only from its own entries: no upstream is asked, and
-    // nothing an upstream answers is written over its index.
+    // A crate published here is served from its own entries when the local source is first (the
+    // default): no upstream is asked, and nothing an upstream answers is written over its index.
     let published = published_state(&state.storage, &expected_prefix, &crate_name).await;
-    if let Published::Yes(ref entries) = published {
-        return published_index_response(&state, &headers, &expected_prefix, &crate_name, entries)
+    if local_candidate && local_first_candidate {
+        if let Published::Yes(ref entries) = published {
+            return published_index_response(
+                &state,
+                &headers,
+                &expected_prefix,
+                &crate_name,
+                entries,
+            )
             .await;
+        }
     }
 
     // Another spelling of a published crate (`-` and `_` name one crate, as on crates.io) is
-    // refused, never asked of an upstream: the upstream's crate of that name is not this one.
-    let own = match published {
+    // refused while local has priority; when local moves behind an upstream the ranked winner
+    // answers.
+    let own = match &published {
         Published::No => OwnSpelling::Known(false),
         _ => OwnSpelling::Read,
     };
-    let refusal = match canon_record(&state.storage, &crate_name).await {
+    let mut spelling_refusal = match canon_record(&state.storage, &crate_name).await {
         Ok(record) => {
-            another_published_spelling(&state.storage, &crate_name, record.as_deref(), own).await
+            match another_published_spelling(&state.storage, &crate_name, record.as_deref(), own)
+                .await
+            {
+                Ok(Some(published_spelling)) => {
+                    Some(another_spelling_response(&crate_name, &published_spelling))
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::error!(registry = "cargo", crate_name = %crate_name, error = %e, "cargo: reading the crate's name record failed");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
         }
-        Err(e) => Err(e),
-    };
-    match refusal {
-        Ok(Some(published)) => return another_spelling_response(&crate_name, &published),
-        Ok(None) => {}
         Err(e) => {
             tracing::error!(registry = "cargo", crate_name = %crate_name, error = %e, "cargo: reading the crate's name record failed");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+    };
+    if local_candidate && local_first_candidate {
+        if let Some(response) = spelling_refusal.take() {
+            return response;
+        }
     }
 
-    // An unpublished crate, or one whose listing failed: what is stored is read first, and one
-    // pure decision (`index_answer`, a decision table) says what answers.
+    // An unpublished crate, or one whose listing failed: what is stored is read first.
     let assembled = assembled_index(&state.storage, &expected_prefix, &crate_name).await;
     // What an older release left at the crate's index: its upstream cache, or a crate published
     // before per-version entries.
@@ -280,54 +393,162 @@ async fn sparse_index(
     let copy_key = upstream_copy_key(&expected_prefix, &crate_name);
     let upstream_copy = state.storage.get(&copy_key).await.ok();
     let ups = state.config.cargo.upstreams();
-    let has_upstream = !ups.is_empty();
-    let mode = state.config.upstream_selection_of(RegistryType::Cargo);
-    let highest_version = mode == crate::config::UpstreamSelection::HighestVersion;
     let internal = crate::curation::is_internal_namespace(
         &state.curation().curation_engine,
         crate::curation::RegistryType::Cargo,
         &crate_name,
     );
     let embedded = is_import_embedded(&state, &crate_name);
-    // highest_version ranks the configured upstreams before deciding whether the cached copy is
-    // still the winner's. Internal crates and crates already answered locally never probe.
-    let ranked: Option<Vec<usize>> = if highest_version
-        && !internal
-        && has_upstream
-        && matches!(assembled, Ok(None))
-        && !(embedded && stored_index.is_some())
-    {
-        match rank_cargo_upstreams(&state, &crate_name, &expected_prefix, &ups).await {
-            Ok(ranked) => Some(ranked),
-            Err(_) => return crate::upstream_client::refused_response(),
+    let local_present = matches!(&published, Published::Yes(_))
+        || matches!(&assembled, Ok(Some(_)) | Err(_))
+        || (embedded && stored_index.is_some());
+    let has_upstream_candidate = candidate_sources
+        .iter()
+        .any(|source| source.upstream_index.is_some());
+    // #68 namespace isolation: an internal-namespace crate is never asked of an upstream.
+    if internal {
+        if local_candidate && local_present {
+            if let Some(response) = spelling_refusal.take() {
+                return response;
+            }
+            if let Some(response) = cargo_local_index_response(
+                &state,
+                &headers,
+                &expected_prefix,
+                &crate_name,
+                &published,
+                &assembled,
+                &stored_index,
+                embedded,
+            )
+            .await
+            {
+                return response;
+            }
         }
-    } else {
-        None
+        if let Some(ref data) = upstream_copy {
+            state.metrics.record_download("cargo");
+            state.metrics.record_cache_hit("cargo");
+            state.activity.push(ActivityEntry::new(
+                ActionType::CacheHit,
+                crate_name.to_string(),
+                crate::registry_type::RegistryType::Cargo,
+                "CACHE",
+            ));
+            return sparse_index_conditional(data.to_vec(), &headers);
+        }
+        if local_candidate {
+            if let Some(ref data) = stored_index {
+                state.metrics.record_cache_hit("cargo");
+                return sparse_index_conditional(data.to_vec(), &headers);
+            }
+        }
+        return crate::curation::check_namespace_isolation(
+            &state.curation().curation_engine,
+            crate::curation::RegistryType::Cargo,
+            &crate_name,
+        )
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
+    }
+    // A fresh cache copy answers before any ranking probe when local does not shadow it.
+    if !local_present && has_upstream_candidate {
+        if let Some(ref data) = upstream_copy {
+            let modified = state.storage.stat(&copy_key).await.map(|m| m.modified);
+            if crate::cache_ttl::mutable_ref_fresh(
+                has_upstream_candidate,
+                state.config.cargo.metadata_ttl,
+                modified,
+            ) {
+                state.metrics.record_download("cargo");
+                state.metrics.record_cache_hit("cargo");
+                state.activity.push(ActivityEntry::new(
+                    ActionType::CacheHit,
+                    crate_name.to_string(),
+                    crate::registry_type::RegistryType::Cargo,
+                    "CACHE",
+                ));
+                return sparse_index_conditional(data.to_vec(), &headers);
+            }
+        }
+    }
+    let (ranked, probe_bodies) = match rank_cargo_candidates(
+        &state,
+        &crate_name,
+        &expected_prefix,
+        &candidate_sources,
+        local_present,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => return crate::upstream_client::refused_response(),
     };
+    let effective: Vec<usize> = if ranked.is_empty() {
+        (0..candidate_sources.len()).collect()
+    } else {
+        ranked.clone()
+    };
+    let local_wins = local_present
+        && effective
+            .first()
+            .and_then(|&index| candidate_sources.get(index))
+            .is_some_and(|source| source.local);
+    if local_wins {
+        if let Some(response) = spelling_refusal.take() {
+            return response;
+        }
+        if let Some(response) = cargo_local_index_response(
+            &state,
+            &headers,
+            &expected_prefix,
+            &crate_name,
+            &published,
+            &assembled,
+            &stored_index,
+            embedded,
+        )
+        .await
+        {
+            return response;
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
     // The sparse index is MUTABLE (new versions append and `yanked` flips at any time), so a
     // proxied copy is revalidated unless a positive `metadata_ttl` keeps it fresh; without an
-    // upstream the copy is all there is. Only NORA's upstream copy has a TTL.
-    let copy_fresh = match upstream_copy {
+    // upstream the copy is all there is. Only NORA's upstream copy has a TTL, and a fresh copy is
+    // only valid while its recorded origin is still the ranked winner.
+    let winner_upstream = effective.iter().find_map(|&index| {
+        candidate_sources
+            .get(index)
+            .and_then(|source| source.upstream_index)
+    });
+    let copy_fresh = match &upstream_copy {
         Some(_) => {
             let modified = state.storage.stat(&copy_key).await.map(|m| m.modified);
             let fresh = crate::cache_ttl::mutable_ref_fresh(
-                has_upstream,
+                has_upstream_candidate,
                 state.config.cargo.metadata_ttl,
                 modified,
             );
-            if fresh && highest_version {
-                match ranked.as_deref() {
-                    Some(ranked) if !ranked.is_empty() => {
-                        let winner = ups[ranked[0]].url();
-                        crate::registry::recorded_origin(&state.storage, &copy_key)
-                            .await
-                            .as_deref()
-                            == Some(
-                                crate::registry::origin_identity(RegistryType::Cargo, winner)
+            if fresh && !ranked.is_empty() {
+                match winner_upstream {
+                    Some(upstream_index) => match ups.get(upstream_index) {
+                        Some(winner) => {
+                            let winner_url = winner.url();
+                            crate::registry::recorded_origin(&state.storage, &copy_key)
+                                .await
+                                .as_deref()
+                                == Some(
+                                    crate::registry::origin_identity(
+                                        RegistryType::Cargo,
+                                        winner_url,
+                                    )
                                     .as_str(),
-                            )
-                    }
-                    _ => true,
+                                )
+                        }
+                        None => false,
+                    },
+                    None => true,
                 }
             } else {
                 fresh
@@ -335,110 +556,97 @@ async fn sparse_index(
         }
         None => false,
     };
-    let facts = UnpublishedFacts {
-        listing_failed: matches!(published, Published::Unknown),
-        assembled: match &assembled {
-            Ok(Some(_)) => Stored::Present,
-            Ok(None) => Stored::Absent,
-            Err(_) => Stored::Unreadable,
-        },
-        stored_index: stored_index.is_some(),
-        embedded,
-        upstream_copy: match (&upstream_copy, copy_fresh) {
-            (None, _) => CopyState::Absent,
-            (Some(_), true) => CopyState::Fresh,
-            (Some(_), false) => CopyState::Stale,
-        },
-        internal,
-        upstream: has_upstream,
-    };
-    let fetch = match index_answer(facts) {
-        IndexAnswer::Assembled => {
-            if let Ok(Some(data)) = assembled {
-                tracing::warn!(registry = "cargo", crate_name = %crate_name, "cargo: no entries listed beside an assembled index");
+    if copy_fresh {
+        if let Some(ref data) = upstream_copy {
+            state.metrics.record_download("cargo");
+            state.metrics.record_cache_hit("cargo");
+            state.activity.push(ActivityEntry::new(
+                ActionType::CacheHit,
+                crate_name.to_string(),
+                crate::registry_type::RegistryType::Cargo,
+                "CACHE",
+            ));
+            return sparse_index_conditional(data.to_vec(), &headers);
+        }
+    }
+    if !has_upstream_candidate {
+        if let Some(ref data) = upstream_copy {
+            state.metrics.record_download("cargo");
+            state.metrics.record_cache_hit("cargo");
+            return sparse_index_conditional(data.to_vec(), &headers);
+        }
+        if local_candidate {
+            if let Some(ref data) = stored_index {
                 state.metrics.record_cache_hit("cargo");
                 return sparse_index_conditional(data.to_vec(), &headers);
             }
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        IndexAnswer::Unavailable => {
-            if let Err(e) = assembled {
-                tracing::error!(registry = "cargo", crate_name = %crate_name, error = %e, "cargo: reading the assembled index failed");
-            }
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        IndexAnswer::StoredIndex => {
-            return match stored_index {
-                Some(data) => {
-                    state.metrics.record_cache_hit("cargo");
-                    sparse_index_conditional(data.to_vec(), &headers)
-                }
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
-        IndexAnswer::UpstreamCopy => {
-            return match upstream_copy {
-                Some(data) => {
-                    state.metrics.record_download("cargo");
-                    state.metrics.record_cache_hit("cargo");
-                    state.activity.push(ActivityEntry::new(
-                        ActionType::CacheHit,
-                        crate_name.to_string(),
-                        crate::registry_type::RegistryType::Cargo,
-                        "CACHE",
-                    ));
-                    sparse_index_conditional(data.to_vec(), &headers)
-                }
-                None => StatusCode::NOT_FOUND.into_response(),
-            };
-        }
-        // #68 namespace isolation: an internal-namespace crate is never fetched upstream.
-        IndexAnswer::Refuse => {
-            return crate::curation::check_namespace_isolation(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Cargo,
-                &crate_name,
-            )
-            .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response());
-        }
-        IndexAnswer::NotFound => return StatusCode::NOT_FOUND.into_response(),
-        IndexAnswer::Fetch { cache, fallback } => (cache, fallback),
-    };
-    let (cache, fallback) = fetch;
-    if ups.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let indices: Vec<usize> = if highest_version {
-        match ranked.as_deref() {
-            Some(ranked) if !ranked.is_empty() => ranked.to_vec(),
-            _ => (0..ups.len()).collect(),
-        }
-    } else if state.config.cargo.proxies.is_empty() {
-        vec![0]
-    } else {
-        (0..ups.len()).collect()
-    };
+    let cache_upstream = !matches!(&published, Published::Unknown);
     let mut miss = UpstreamMiss::default();
     let mut last_error: Option<ProxyError> = None;
     let mut fetched: Option<(String, Vec<u8>)> = None;
-    for index in indices {
-        let upstream = &ups[index];
+    let mut local_response: Option<Response> = None;
+    'walk: for source_index in effective {
+        let Some(source) = candidate_sources.get(source_index) else {
+            continue;
+        };
+        if source.local {
+            if !local_present {
+                continue;
+            }
+            if let Some(response) = spelling_refusal.take() {
+                return response;
+            }
+            if let Some(response) = cargo_local_index_response(
+                &state,
+                &headers,
+                &expected_prefix,
+                &crate_name,
+                &published,
+                &assembled,
+                &stored_index,
+                embedded,
+            )
+            .await
+            {
+                local_response = Some(response);
+                break 'walk;
+            }
+            continue;
+        }
+        let Some(upstream_index) = source.upstream_index else {
+            continue;
+        };
+        let Some(upstream) = ups.get(upstream_index) else {
+            continue;
+        };
         let proxy_url = upstream.url();
         let upstream_index_url = cargo_index_url(proxy_url, &expected_prefix, &crate_name);
-        let scope = cargo_fetch_scope(mode, ups.len(), proxy_url);
-        match proxy_fetch(
-            &state.http_client,
-            &upstream_index_url,
-            Duration::from_secs(state.config.cargo.proxy_timeout),
-            upstream.auth().map(UpstreamAuth::Basic),
-            &state.circuit_breaker,
-            scope,
-        )
-        .await
-        {
+        let scope = cargo_fetch_scope(proxy_url);
+        let probe_body = probe_bodies
+            .lock()
+            .ok()
+            .and_then(|mut bodies| bodies.remove(&upstream_index));
+        let fetched_result = match probe_body {
+            Some(data) => Ok(data),
+            None => {
+                proxy_fetch(
+                    &state.http_client,
+                    &upstream_index_url,
+                    Duration::from_secs(state.config.cargo.proxy_timeout),
+                    upstream.auth().map(UpstreamAuth::Basic),
+                    &state.circuit_breaker,
+                    scope,
+                )
+                .await
+            }
+        };
+        match fetched_result {
             Ok(data) => {
                 fetched = Some((proxy_url.to_string(), data));
-                break;
+                break 'walk;
             }
             Err(ProxyError::Refused) => {
                 return crate::upstream_client::refused_response();
@@ -455,6 +663,9 @@ async fn sparse_index(
             }
         }
     }
+    if let Some(response) = local_response {
+        return response;
+    }
     if let Some((winner_url, data)) = fetched {
         state.metrics.record_download("cargo");
         state.metrics.record_cache_miss("cargo");
@@ -467,28 +678,19 @@ async fn sparse_index(
         state
             .audit
             .log(AuditEntry::new("proxy_fetch", "proxy", "", "cargo", ""));
-        // Cached only for a crate known not to be published here, and only at NORA's
-        // upstream copy.
-        if cache {
-            if highest_version {
-                spawn_cargo_cache(
-                    &state,
-                    copy_key,
-                    Bytes::from(data.clone()),
-                    Some(&winner_url),
-                );
-            } else {
-                state.spawn_cache("cargo", copy_key, Bytes::from(data.clone()));
-            }
+        // Cached at NORA's upstream copy (never over a published index) with provenance.
+        if cache_upstream {
+            spawn_cargo_cache(
+                &state,
+                copy_key,
+                Bytes::from(data.clone()),
+                Some(&winner_url),
+            );
         }
         return sparse_index_conditional(data, &headers);
     }
     // Upstream unreachable — serve the stored copy if there is one (graceful).
-    let stale = match fallback {
-        Fallback::UpstreamCopy => upstream_copy,
-        Fallback::StoredIndex => stored_index,
-        Fallback::None => None,
-    };
+    let stale = upstream_copy.or(if local_candidate { stored_index } else { None });
     if let Some(data) = stale {
         tracing::warn!(
             crate_name,
@@ -501,7 +703,7 @@ async fn sparse_index(
         );
         return response;
     }
-    if !highest_version && state.config.cargo.proxies.is_empty() {
+    if state.config.cargo.proxies.is_empty() {
         if let Some(e) = last_error {
             return match e {
                 ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
@@ -535,27 +737,33 @@ async fn get_metadata(State(state): State<AppState>, Path(crate_name): Path<Stri
         crate::curation::RegistryType::Cargo,
         &crate_name,
     );
-    let ups = state.config.cargo.upstreams();
-    let mode = state.config.upstream_selection_of(RegistryType::Cargo);
-    let highest_version = mode == crate::config::UpstreamSelection::HighestVersion;
     let prefix = crate_index_prefix(&crate_name);
+    let package_name = canonical_crate_name(&crate_name);
+    let candidate_sources =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Cargo, &package_name);
+    let ups = state.config.cargo.upstreams();
+    // `metadata.json` is a proxy cache, not a locally hosted artefact: local hosting for cargo is
+    // the published sparse index and its crate files.
     let mut ranked_cargo: Option<Vec<usize>> = None;
 
     if let Ok(data) = state.storage.get(&key).await {
-        if !highest_version || internal || ups.is_empty() {
+        if internal || candidate_sources.is_empty() {
             return (StatusCode::OK, data).into_response();
         }
-        match rank_cargo_upstreams(&state, &crate_name, &prefix, &ups).await {
-            Ok(ranked) => {
-                if let Some(&winner_index) = ranked.first() {
-                    let winner = ups[winner_index].url();
-                    let origin = crate::registry::recorded_origin(&state.storage, &key).await;
-                    if origin.as_deref()
-                        == Some(
-                            crate::registry::origin_identity(RegistryType::Cargo, winner).as_str(),
-                        )
-                    {
-                        return (StatusCode::OK, data).into_response();
+        match rank_cargo_candidates(&state, &crate_name, &prefix, &candidate_sources, false).await {
+            Ok((ranked, _)) => {
+                let upstream_order = cargo_upstream_order(&candidate_sources, &ranked);
+                if let Some(&upstream_index) = upstream_order.first() {
+                    if let Some(winner) = ups.get(upstream_index) {
+                        let origin = crate::registry::recorded_origin(&state.storage, &key).await;
+                        if origin.as_deref()
+                            == Some(
+                                crate::registry::origin_identity(RegistryType::Cargo, winner.url())
+                                    .as_str(),
+                            )
+                        {
+                            return (StatusCode::OK, data).into_response();
+                        }
                     }
                 } else {
                     return (StatusCode::OK, data).into_response();
@@ -566,8 +774,7 @@ async fn get_metadata(State(state): State<AppState>, Path(crate_name): Path<Stri
         }
     }
 
-    // #68 namespace isolation: a locally-published internal crate was served above;
-    // an internal name with no local copy must not be fetched upstream.
+    // #68 namespace isolation: an internal name must not be fetched upstream.
     if let Some(response) = crate::curation::check_namespace_isolation(
         &state.curation().curation_engine,
         crate::curation::RegistryType::Cargo,
@@ -576,25 +783,23 @@ async fn get_metadata(State(state): State<AppState>, Path(crate_name): Path<Stri
         return response;
     }
 
-    if ups.is_empty() {
+    if !candidate_sources
+        .iter()
+        .any(|source| source.upstream_index.is_some())
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if highest_version && ranked_cargo.is_none() {
-        match rank_cargo_upstreams(&state, &crate_name, &prefix, &ups).await {
-            Ok(ranked) => ranked_cargo = Some(ranked),
+    if ranked_cargo.is_none() {
+        match rank_cargo_candidates(&state, &crate_name, &prefix, &candidate_sources, false).await {
+            Ok((ranked, _)) => ranked_cargo = Some(ranked),
             Err(_) => return crate::upstream_client::refused_response(),
         }
     }
-    let indices: Vec<usize> = if highest_version {
-        match ranked_cargo.as_deref() {
-            Some(ranked) if !ranked.is_empty() => ranked.to_vec(),
-            _ => (0..ups.len()).collect(),
-        }
-    } else if state.config.cargo.proxies.is_empty() {
-        vec![0]
-    } else {
-        (0..ups.len()).collect()
-    };
+    let indices: Vec<usize> =
+        cargo_upstream_order(&candidate_sources, ranked_cargo.as_deref().unwrap_or(&[]));
+    if indices.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut miss = UpstreamMiss::default();
     let mut last_error: Option<ProxyError> = None;
     for index in indices {
@@ -605,7 +810,7 @@ async fn get_metadata(State(state): State<AppState>, Path(crate_name): Path<Stri
             proxy_url.trim_end_matches('/'),
             crate_name
         );
-        let scope = cargo_fetch_scope(mode, ups.len(), proxy_url);
+        let scope = cargo_fetch_scope(proxy_url);
         match proxy_fetch(
             &state.http_client,
             &url,
@@ -617,16 +822,12 @@ async fn get_metadata(State(state): State<AppState>, Path(crate_name): Path<Stri
         .await
         {
             Ok(data) => {
-                if highest_version {
-                    spawn_cargo_cache(
-                        &state,
-                        key.clone(),
-                        Bytes::from(data.clone()),
-                        Some(proxy_url),
-                    );
-                } else {
-                    state.spawn_cache("cargo", key.clone(), Bytes::from(data.clone()));
-                }
+                spawn_cargo_cache(
+                    &state,
+                    key.clone(),
+                    Bytes::from(data.clone()),
+                    Some(proxy_url),
+                );
                 return (StatusCode::OK, data).into_response();
             }
             Err(ProxyError::Refused) => return crate::upstream_client::refused_response(),
@@ -637,7 +838,7 @@ async fn get_metadata(State(state): State<AppState>, Path(crate_name): Path<Stri
             }
         }
     }
-    if !highest_version && state.config.cargo.proxies.is_empty() {
+    if state.config.cargo.proxies.is_empty() {
         if let Some(e) = last_error {
             return match e {
                 ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
@@ -673,40 +874,33 @@ async fn ensure_cargo_metadata_cached(state: &AppState, crate_name: &str) {
         return;
     }
     let ups = state.config.cargo.upstreams();
-    if ups.is_empty() {
+    let prefix = crate_index_prefix(crate_name);
+    let package_name = canonical_crate_name(crate_name);
+    let candidate_sources =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Cargo, &package_name);
+    if !candidate_sources
+        .iter()
+        .any(|source| source.upstream_index.is_some())
+    {
         return;
     }
-    let mode = state.config.upstream_selection_of(RegistryType::Cargo);
-    let highest_version = mode == crate::config::UpstreamSelection::HighestVersion;
-    let prefix = crate_index_prefix(crate_name);
-    let ranked = if highest_version {
-        match rank_cargo_upstreams(state, crate_name, &prefix, &ups).await {
-            Ok(ranked) => ranked,
+    let ranked =
+        match rank_cargo_candidates(state, crate_name, &prefix, &candidate_sources, false).await {
+            Ok((ranked, _)) => ranked,
             Err(_) => return,
-        }
-    } else {
-        Vec::new()
-    };
-    let indices: Vec<usize> = if highest_version {
-        if ranked.is_empty() {
-            (0..ups.len()).collect()
-        } else {
-            ranked
-        }
-    } else if state.config.cargo.proxies.is_empty() {
-        vec![0]
-    } else {
-        (0..ups.len()).collect()
-    };
+        };
+    let indices = cargo_upstream_order(&candidate_sources, &ranked);
     for index in indices {
-        let upstream = &ups[index];
+        let Some(upstream) = ups.get(index) else {
+            continue;
+        };
         let proxy_url = upstream.url();
         let url = format!(
             "{}/api/v1/crates/{}",
             proxy_url.trim_end_matches('/'),
             crate_name
         );
-        let scope = cargo_fetch_scope(mode, ups.len(), proxy_url);
+        let scope = cargo_fetch_scope(proxy_url);
         if let Ok(data) = proxy_fetch(
             &state.http_client,
             &url,
@@ -717,7 +911,7 @@ async fn ensure_cargo_metadata_cached(state: &AppState, crate_name: &str) {
         )
         .await
         {
-            if state.storage.put(&key, &data).await.is_ok() && highest_version {
+            if state.storage.put(&key, &data).await.is_ok() {
                 if let Err(e) =
                     crate::registry::record_origin(&state.storage, &key, proxy_url).await
                 {
@@ -730,6 +924,85 @@ async fn ensure_cargo_metadata_cached(state: &AppState, crate_name: &str) {
 }
 
 /// GET /cargo/api/v1/crates/{name}/{version}/download — download .crate file.
+/// Serve a locally held crate file after the caller has applied the published-version guards:
+/// integrity policy, quarantine, range support and the immutable response headers.
+async fn serve_cargo_cached_crate(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: &str,
+    data: Bytes,
+    crate_name: &str,
+    version: &str,
+    publish_date: Option<i64>,
+) -> Response {
+    if let Some(response) = crate::curation::verify_integrity(
+        &state.curation().curation_engine,
+        crate::curation::RegistryType::Cargo,
+        crate_name,
+        Some(version),
+        &data,
+    ) {
+        return response;
+    }
+    state.metrics.record_download("cargo");
+    state.metrics.record_cache_hit("cargo");
+    state.activity.push(ActivityEntry::new(
+        ActionType::Pull,
+        format!("{crate_name}@{version}"),
+        crate::registry_type::RegistryType::Cargo,
+        "LOCAL",
+    ));
+    state
+        .audit
+        .log(AuditEntry::new("pull", "proxy", "", "cargo", ""));
+    let (q_mode, q_secs) = resolve_cargo_quarantine_config(state);
+    if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+        &state.digest_store,
+        "cargo",
+        &data,
+        &q_mode,
+        q_secs,
+        "cache",
+        crate::digest_quarantine::first_seen_seed(
+            state.config.server.trust_upstream_dates,
+            publish_date,
+        ),
+    ) {
+        return resp;
+    }
+    if let Some(response) = crate::registry::range::range_response(
+        &state.storage,
+        &[key],
+        headers,
+        data.len() as u64,
+        "application/x-tar",
+        &[(
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".to_string(),
+        )],
+    )
+    .await
+    {
+        return response;
+    }
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/x-tar"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+            (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+        ],
+        data,
+    )
+        .into_response()
+}
+
 async fn download(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -744,10 +1017,32 @@ async fn download(
     // isolation, publish date, integrity — sees only the lowercase name.
     let upstream_path = format!("api/v1/crates/{}/{}/download", crate_name, version);
     let crate_name = crate_name.to_lowercase();
+    let prefix = crate_index_prefix(&crate_name);
+    let package_name = canonical_crate_name(&crate_name);
+    let candidate_sources =
+        crate::sources::candidates_for_config(&state.config, RegistryType::Cargo, &package_name);
+    let local_candidate = candidate_sources.iter().any(|source| source.local);
+    let local_first_candidate = candidate_sources.first().is_some_and(|source| source.local);
+    let key = format!(
+        "cargo/{}/{}/{}-{}.crate",
+        crate_name, version, crate_name, version
+    );
+    let entry_key = format!(
+        "cargo/index-entries/{}/{}/{}.json",
+        prefix, crate_name, version
+    );
+    let entry_present = state.storage.stat(&entry_key).await.is_some();
+    let key_present = state.storage.stat(&key).await.is_some();
+    let key_origin = if key_present {
+        crate::registry::recorded_origin(&state.storage, &key).await
+    } else {
+        None
+    };
+    let local_present = local_candidate && (entry_present || (key_present && key_origin.is_none()));
 
     // Another spelling of a published crate is refused here too: neither an upstream nor a copy
-    // cached from one answers for it. A record naming this spelling is weighed before an upstream is
-    // asked (below), so a download of a published crate lists nothing. The record is read once.
+    // cached from one answers for it. A record naming this spelling is weighed before an upstream
+    // is asked (below), so a download of a published crate lists nothing. The record is read once.
     let record = match canon_record(&state.storage, &crate_name).await {
         Ok(record) => record,
         Err(e) => {
@@ -755,7 +1050,7 @@ async fn download(
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
-    match another_published_spelling(
+    let mut spelling_refusal = match another_published_spelling(
         &state.storage,
         &crate_name,
         record.as_deref(),
@@ -763,11 +1058,18 @@ async fn download(
     )
     .await
     {
-        Ok(Some(published)) => return another_spelling_response(&crate_name, &published),
-        Ok(None) => {}
+        Ok(Some(published_spelling)) => {
+            Some(another_spelling_response(&crate_name, &published_spelling))
+        }
+        Ok(None) => None,
         Err(e) => {
             tracing::error!(registry = "cargo", crate_name = %crate_name, error = %e, "cargo: reading the crate's name record failed");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    if local_candidate && local_first_candidate {
+        if let Some(response) = spelling_refusal.take() {
+            return response;
         }
     }
 
@@ -817,11 +1119,6 @@ async fn download(
         }
     }
 
-    let key = format!(
-        "cargo/{}/{}/{}-{}.crate",
-        crate_name, version, crate_name, version
-    );
-
     // Try local storage first. `get_verified` runs the same fail-closed pin gate
     // as `get`, but reflects the outcome in the type: the integrity witness is
     // discharged once, here at the serve site, through `verified_body` — serving
@@ -830,109 +1127,61 @@ async fn download(
     // silently. (Typestate rollout — see `crate::verified`, raw.rs is the PoC.)
     let (cached, read_failure) =
         crate::registry::cached_read(state.storage.get_verified(&key).await);
-    if let Some(outcome) = cached {
+    let cached_data: Option<Bytes> = cached.map(|outcome| {
         use nora_registry::verified::{verified_body, GateOutcome};
+        match outcome {
+            GateOutcome::Verified(blob) => verified_body(blob),
+            GateOutcome::Unpinned(blob) => blob.into_inner(),
+        }
+    });
+    // A hosted local copy is not served ahead of a higher-ranked upstream, nor when the rules
+    // leave local out; a proxied cache copy still hits as before.
+    let cached_is_hosted =
+        key_present && !(local_candidate && local_first_candidate) && key_origin.is_none();
+    let local_cached = if cached_is_hosted {
+        cached_data.clone()
+    } else {
+        None
+    };
+    let cached_data = if cached_is_hosted { None } else { cached_data };
+    if let Some(data) = cached_data {
         // A stored copy of a version that is not published, under a name with a canon record: of a
         // published crate it is an upstream's bytes or a removed version and is never served; under a
         // stale record, another published spelling of the name refuses it.
-        if record.is_some() {
-            let entry = format!(
-                "cargo/index-entries/{}/{}/{}.json",
-                crate_index_prefix(&crate_name),
-                crate_name,
-                version
-            );
-            if state.storage.stat(&entry).await.is_none() {
-                if let Some(response) =
-                    unpublished_version_refusal(&state, &crate_name, record.as_deref()).await
-                {
-                    return response;
-                }
+        if record.is_some() && !entry_present {
+            if let Some(response) =
+                unpublished_version_refusal(&state, &crate_name, record.as_deref()).await
+            {
+                return response;
             }
         }
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
-
-        // Post-download integrity verification (issue #189) — a curation policy
-        // check, separate from the typestate pin gate, run on the witnessed bytes.
-        if let Some(response) = crate::curation::verify_integrity(
-            &state.curation().curation_engine,
-            crate::curation::RegistryType::Cargo,
-            &crate_name,
-            Some(&version),
-            &data,
-        ) {
-            return response;
-        }
-
-        state.metrics.record_download("cargo");
-        state.metrics.record_cache_hit("cargo");
-        state.activity.push(ActivityEntry::new(
-            ActionType::Pull,
-            format!("{}@{}", crate_name, version),
-            crate::registry_type::RegistryType::Cargo,
-            "LOCAL",
-        ));
-        state
-            .audit
-            .log(AuditEntry::new("pull", "proxy", "", "cargo", ""));
-        let (q_mode, q_secs) = resolve_cargo_quarantine_config(&state);
-        if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-            &state.digest_store,
-            "cargo",
-            &data,
-            &q_mode,
-            q_secs,
-            "cache",
-            crate::digest_quarantine::first_seen_seed(
-                state.config.server.trust_upstream_dates,
-                publish_date,
-            ),
-        ) {
-            return resp;
-        }
-        // Resume support: 206 for a `Range` request, 416 when the client asks past
-        // the end. It sits after the gates above because the quarantine digest check
-        // needs the whole object. A partial body cannot be rehashed, so the serve
-        // relies on the lockfile checksum cargo verifies itself (docker did the same
-        // in #657). An absent/malformed range falls through to the full 200.
-        if let Some(response) = crate::registry::range::range_response(
-            &state.storage,
-            &[&key],
+        return serve_cargo_cached_crate(
+            &state,
             &headers,
-            data.len() as u64,
-            "application/x-tar",
-            &[(
-                header::CACHE_CONTROL,
-                "public, max-age=31536000, immutable".to_string(),
-            )],
-        )
-        .await
-        {
-            return response;
-        }
-        return (
-            StatusCode::OK,
-            [
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/x-tar"),
-                ),
-                (
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                ),
-                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-            ],
+            &key,
             data,
+            &crate_name,
+            &version,
+            publish_date,
         )
-            .into_response();
+        .await;
     }
 
-    // #733: an internal-namespace crate with no local copy is never proxied upstream.
+    // #733: an internal-namespace crate is never proxied upstream; serve any local copy, else
+    // refuse.
     if internal {
+        if let Some(data) = local_cached.clone() {
+            return serve_cargo_cached_crate(
+                &state,
+                &headers,
+                &key,
+                data,
+                &crate_name,
+                &version,
+                publish_date,
+            )
+            .await;
+        }
         if let Some(e) = &read_failure {
             return crate::registry::local_copy_unreadable("cargo", &key, e);
         }
@@ -947,47 +1196,130 @@ async fn download(
     // Before an upstream is asked: a version of a published crate that is not stored is not one of
     // its versions (404; nothing is fetched or stored, so an upstream's bytes never sit beside the
     // published ones), and a stale record of this spelling while another is published refuses too.
-    if let Some(response) =
+    // Local first (the default) keeps that final; with local behind an upstream only a local win
+    // enforces it.
+    let mut version_refusal = if entry_present {
+        None
+    } else {
         unpublished_version_refusal(&state, &crate_name, record.as_deref()).await
-    {
-        return response;
+    };
+    if local_candidate && local_first_candidate {
+        if let Some(response) = version_refusal.take() {
+            return response;
+        }
     }
 
-    // Proxy fetch from upstream along the ranked chain; a cached crate above is immutable and
-    // never re-selected.
-    let ups = state.config.cargo.upstreams();
-    if ups.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let mode = state.config.upstream_selection_of(RegistryType::Cargo);
-    let highest_version = mode == crate::config::UpstreamSelection::HighestVersion;
-    let prefix = crate_index_prefix(&crate_name);
-    let ranked = if highest_version {
-        match rank_cargo_upstreams(&state, &crate_name, &prefix, &ups).await {
-            Ok(ranked) => ranked,
-            Err(_) => return crate::upstream_client::refused_response(),
-        }
+    let local_first_present = local_candidate && local_first_candidate && local_present;
+    let effective: Vec<usize> = if local_first_present {
+        // Existing local-first behavior: no rank probe.
+        (0..candidate_sources.len()).collect()
     } else {
-        Vec::new()
-    };
-    let indices: Vec<usize> = if highest_version {
+        let ranked = match rank_cargo_candidates(
+            &state,
+            &crate_name,
+            &prefix,
+            &candidate_sources,
+            local_present,
+        )
+        .await
+        {
+            Ok((ranked, _)) => ranked,
+            Err(_) => return crate::upstream_client::refused_response(),
+        };
         if ranked.is_empty() {
-            (0..ups.len()).collect()
+            (0..candidate_sources.len()).collect()
         } else {
             ranked
         }
-    } else if state.config.cargo.proxies.is_empty() {
-        vec![0]
-    } else {
-        (0..ups.len()).collect()
     };
+    let local_wins = local_present
+        && effective
+            .first()
+            .and_then(|&index| candidate_sources.get(index))
+            .is_some_and(|source| source.local);
+    if local_wins {
+        if let Some(response) = spelling_refusal.take() {
+            return response;
+        }
+        if let Some(response) = version_refusal.take() {
+            return response;
+        }
+        if !entry_present {
+            if let Some(response) =
+                unpublished_version_refusal(&state, &crate_name, record.as_deref()).await
+            {
+                return response;
+            }
+        }
+        if let Some(data) = local_cached.clone() {
+            return serve_cargo_cached_crate(
+                &state,
+                &headers,
+                &key,
+                data,
+                &crate_name,
+                &version,
+                publish_date,
+            )
+            .await;
+        }
+        if let Some(e) = &read_failure {
+            return crate::registry::local_copy_unreadable("cargo", &key, e);
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    // Proxy fetch from upstream along the ranked chain; local is tried where its source sits.
+    let ups = state.config.cargo.upstreams();
     let mut miss = UpstreamMiss::default();
     let mut last_error: Option<ProxyError> = None;
-    for index in indices {
-        let upstream = &ups[index];
+    for source_index in effective {
+        let Some(source) = candidate_sources.get(source_index) else {
+            continue;
+        };
+        if source.local {
+            if !local_present {
+                continue;
+            }
+            if let Some(response) = spelling_refusal.take() {
+                return response;
+            }
+            if let Some(response) = version_refusal.take() {
+                return response;
+            }
+            if !entry_present {
+                if let Some(response) =
+                    unpublished_version_refusal(&state, &crate_name, record.as_deref()).await
+                {
+                    return response;
+                }
+            }
+            if let Some(data) = local_cached.clone() {
+                return serve_cargo_cached_crate(
+                    &state,
+                    &headers,
+                    &key,
+                    data,
+                    &crate_name,
+                    &version,
+                    publish_date,
+                )
+                .await;
+            }
+            if let Some(e) = &read_failure {
+                return crate::registry::local_copy_unreadable("cargo", &key, e);
+            }
+            continue;
+        }
+        let Some(upstream_index) = source.upstream_index else {
+            continue;
+        };
+        let Some(upstream) = ups.get(upstream_index) else {
+            continue;
+        };
         let proxy_url = upstream.url();
         let url = format!("{}/{}", proxy_url.trim_end_matches('/'), upstream_path);
-        let scope = cargo_fetch_scope(mode, ups.len(), proxy_url);
+        let scope = cargo_fetch_scope(proxy_url);
         match proxy_fetch(
             &state.http_client,
             &url,
@@ -1010,16 +1342,12 @@ async fn download(
                 ) {
                     return response;
                 }
-                if highest_version {
-                    spawn_cargo_cache(
-                        &state,
-                        key.clone(),
-                        Bytes::from(data.clone()),
-                        Some(proxy_url),
-                    );
-                } else {
-                    state.spawn_cache("cargo", key.clone(), Bytes::from(data.clone()));
-                }
+                spawn_cargo_cache(
+                    &state,
+                    key.clone(),
+                    Bytes::from(data.clone()),
+                    Some(proxy_url),
+                );
                 state.metrics.record_download("cargo");
                 state.metrics.record_cache_miss("cargo");
                 state.activity.push(ActivityEntry::new(
@@ -1070,7 +1398,7 @@ async fn download(
             }
         }
     }
-    if !highest_version && state.config.cargo.proxies.is_empty() {
+    if state.config.cargo.proxies.is_empty() {
         if let Some(e) = last_error {
             return match e {
                 ProxyError::CircuitOpen(reg) => circuit_open_response(&reg),
@@ -1080,7 +1408,6 @@ async fn download(
     }
     miss.response("cargo", &format!("{crate_name}@{version}"))
 }
-
 // ============================================================================
 // Cargo publish
 // ============================================================================
@@ -1397,6 +1724,7 @@ fn assembled_index_key(prefix: &str, name: &str) -> String {
 /// What an index request for a crate with no listed entries found, read before anything is
 /// decided.
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 struct UnpublishedFacts {
     /// The entries listing failed (the crate may be published) rather than finding none.
     listing_failed: bool,
@@ -1416,6 +1744,7 @@ struct UnpublishedFacts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 enum Stored {
     Absent,
     Present,
@@ -1424,6 +1753,7 @@ enum Stored {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 enum CopyState {
     Absent,
     Stale,
@@ -1432,6 +1762,7 @@ enum CopyState {
 
 /// What answers an index request for a crate with no listed entries.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 enum IndexAnswer {
     /// The index NORA assembled.
     Assembled,
@@ -1453,6 +1784,7 @@ enum IndexAnswer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 enum Fallback {
     UpstreamCopy,
     StoredIndex,
@@ -1465,6 +1797,7 @@ enum Fallback {
 /// internal name or a missing upstream is served from the stored copy (the upstream copy, else
 /// `cargo/index/…`) or refused / not found, and anything else asks the upstream — caching its
 /// answer only when the listing found nothing rather than failed.
+#[allow(dead_code)]
 fn index_answer(f: UnpublishedFacts) -> IndexAnswer {
     match f.assembled {
         Stored::Present => return IndexAnswer::Assembled,
@@ -5814,12 +6147,15 @@ mod publish_over_unreadable_entries {
         probe.forget_mutations().await;
 
         std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = std::fs::read_dir(&entries).is_err();
+        if std::fs::read_dir(&entries).is_ok() {
+            // Running as root bypasses the directory permissions; the scenario cannot be set up.
+            std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         let (capture, guard) = LogCapture::start();
         let (status, body) = publish(&ctx.app, "1.0.1").await;
         drop(guard);
         std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(unreadable, "precondition: the test runs as root");
 
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert!(
@@ -5841,8 +6177,7 @@ mod publish_over_unreadable_entries {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod upstream_selection_tests {
-    use crate::config::UpstreamSelection;
+mod multi_upstream_tests {
     use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
     use axum::http::{Method, StatusCode};
     use wiremock::matchers::{method, path};
@@ -5851,14 +6186,46 @@ mod upstream_selection_tests {
     const INDEX: &str = "/index/se/rd/serde";
     const META: &str = "/api/v1/crates/serde";
 
-    fn cargo_context(entries: serde_json::Value, selection: UpstreamSelection) -> TestContext {
+    fn cargo_context(entries: serde_json::Value) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.cargo.proxies = serde_json::from_value(entries).unwrap();
             cfg.cargo.proxy = None;
-            cfg.cargo.upstream_selection = selection;
             cfg.cargo.metadata_ttl = 300;
             cfg.server.trust_upstream_dates = false;
         })
+    }
+
+    fn cargo_named(url: &str, name: &str) -> crate::config::ProxyEntry {
+        crate::config::ProxyEntry::Full(crate::config::Proxy {
+            url: url.to_string(),
+            name: Some(name.to_string()),
+            ..Default::default()
+        })
+    }
+
+    fn cargo_anchored(url: &str, name: &str) -> crate::config::ProxyEntry {
+        crate::config::ProxyEntry::Full(crate::config::Proxy {
+            url: url.to_string(),
+            name: Some(name.to_string()),
+            ignore_version: true,
+            ..Default::default()
+        })
+    }
+
+    fn publish_payload(name: &str, version: &str, crate_data: &[u8]) -> Vec<u8> {
+        let metadata = serde_json::json!({
+            "name": name,
+            "vers": version,
+            "deps": [],
+            "features": {},
+        });
+        let meta = serde_json::to_vec(&metadata).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&meta);
+        payload.extend_from_slice(&(crate_data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(crate_data);
+        payload
     }
 
     fn index_body(versions: &[&str]) -> String {
@@ -5905,10 +6272,6 @@ mod upstream_selection_tests {
             .count()
     }
 
-    fn highest() -> UpstreamSelection {
-        UpstreamSelection::HighestVersion
-    }
-
     #[tokio::test]
     async fn higher_version_upstream_wins_for_index_and_metadata() {
         let a = MockServer::start().await;
@@ -5917,7 +6280,7 @@ mod upstream_selection_tests {
         mount_index(&b, &["2.0.0"]).await;
         mount_json(&a, META, 200, "{\"source\":\"A\"}").await;
         mount_json(&b, META, 200, "{\"source\":\"B\"}").await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
 
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -5942,13 +6305,13 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_index(&a, &["2.0.0", "1.0.0"]).await;
         mount_index(&b, &["2.0.0", "1.2.0"]).await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
         assert!(body.contains("1.0.0"), "{body}");
         assert!(!body.contains("1.2.0"), "second index merged: {body}");
-        assert_eq!(count_path(&a, INDEX).await, 2);
+        assert_eq!(count_path(&a, INDEX).await, 1);
         assert_eq!(count_path(&b, INDEX).await, 1);
     }
 
@@ -5958,7 +6321,7 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_index(&a, &["legacy-a"]).await;
         mount_index(&b, &["legacy-b"]).await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
@@ -5975,7 +6338,7 @@ mod upstream_selection_tests {
         let crate_path = "/api/v1/crates/serde/1.0.0/download";
         mount_bytes(&a, crate_path, 404, Vec::new()).await;
         mount_bytes(&b, crate_path, 200, b"CRATE-B".to_vec()).await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -5998,7 +6361,7 @@ mod upstream_selection_tests {
         let crate_path = "/api/v1/crates/serde/1.0.0/download";
         mount_bytes(&a, crate_path, 503, Vec::new()).await;
         mount_bytes(&b, crate_path, 200, b"CRATE-B".to_vec()).await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(
             &ctx.app,
             Method::GET,
@@ -6018,7 +6381,7 @@ mod upstream_selection_tests {
             for up in [&a, &b] {
                 mount_json(up, INDEX, status, "").await;
             }
-            let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+            let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
             let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
             assert_eq!(resp.status(), want, "upstream status {status}");
         }
@@ -6032,7 +6395,7 @@ mod upstream_selection_tests {
         mount_index(&b, &["1.0.0"]).await;
         mount_json(&a, META, 503, "").await;
         mount_json(&b, META, 200, "{\"source\":\"B\"}").await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/cargo/api/v1/crates/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"{\"source\":\"B\"}");
@@ -6051,7 +6414,7 @@ mod upstream_selection_tests {
             {"url": a.uri(), "auth": "alice:secret"},
             {"url": b.uri(), "auth": "bob:other"}
         ]);
-        let ctx = cargo_context(entries, highest());
+        let ctx = cargo_context(entries);
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_bytes(resp).await;
@@ -6088,13 +6451,13 @@ mod upstream_selection_tests {
         let b = MockServer::start().await;
         mount_index(&a, &["1.0.0"]).await;
         mount_index(&b, &["2.0.0"]).await;
-        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]), highest());
+        let ctx = cargo_context(serde_json::json!([a.uri(), b.uri()]));
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         ctx.state.cache_writes.settled().await;
         let a_index = count_path(&a, INDEX).await;
         let b_index = count_path(&b, INDEX).await;
-        assert_eq!((a_index, b_index), (1, 2));
+        assert_eq!((a_index, b_index), (1, 1));
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(count_path(&a, INDEX).await, a_index);
@@ -6102,23 +6465,277 @@ mod upstream_selection_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_asks_only_the_first_upstream() {
+    async fn ignore_version_sources_keep_written_order() {
         let a = MockServer::start().await;
         let b = MockServer::start().await;
         mount_index(&a, &["1.0.0"]).await;
         mount_index(&b, &["2.0.0"]).await;
-        let ctx = cargo_context(
-            serde_json::json!([a.uri(), b.uri()]),
-            UpstreamSelection::Order,
-        );
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![cargo_anchored(&a_url, "a"), cargo_anchored(&b_url, "b")];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.server.trust_upstream_dates = false;
+        });
         let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
         assert!(body.contains("1.0.0"), "{body}");
-        assert_eq!(count_path(&a, INDEX).await, 1);
+        assert!(!body.contains("2.0.0"), "{body}");
+        assert_eq!(count_path(&b, INDEX).await, 1, "only the ranking probe");
+    }
+
+    #[tokio::test]
+    async fn package_sources_restricts_upstreams_and_local_only_queries_none() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        mount_index(&a, &["1.0.0"]).await;
+        mount_index(&b, &["2.0.0"]).await;
+        let (a_url, b_url) = (a.uri(), b.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![cargo_named(&a_url, "a"), cargo_named(&b_url, "b")];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.cargo.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "serde".to_string(),
+                sources: vec!["b".to_string()],
+            }];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("2.0.0"), "{body}");
         assert!(
-            b.received_requests().await.unwrap().is_empty(),
-            "order mode asked another upstream"
+            count_path(&a, INDEX).await == 0,
+            "a source not named by the rule must not be asked"
+        );
+
+        // A local-only rule serves a published crate without asking any upstream.
+        let up = MockServer::start().await;
+        mount_index(&up, &["2.0.0"]).await;
+        let up_url = up.uri();
+        let local_ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![cargo_named(&up_url, "up")];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.cargo.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "serde".to_string(),
+                sources: vec!["local".to_string()],
+            }];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let publish = send(
+            &local_ctx.app,
+            Method::PUT,
+            "/cargo/api/v1/crates/new",
+            axum::body::Body::from(publish_payload("serde", "1.0.0", b"local-crate")),
+        )
+        .await;
+        assert_eq!(publish.status(), StatusCode::OK);
+        let resp = send(&local_ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(
+            up.received_requests().await.unwrap_or_default().is_empty(),
+            "a local-only rule must not ask an upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_sources_are_only_queried_when_named() {
+        let public = MockServer::start().await;
+        let private = MockServer::start().await;
+        mount_index(&public, &["1.0.0"]).await;
+        mount_index(&private, &["2.0.0"]).await;
+        let (public_url, private_url) = (public.uri(), private.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![
+                cargo_named(&public_url, "public"),
+                crate::config::ProxyEntry::Full(crate::config::Proxy {
+                    url: private_url,
+                    name: Some("private".to_string()),
+                    explicit: true,
+                    ..Default::default()
+                }),
+            ];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.server.trust_upstream_dates = false;
+        });
+        let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("1.0.0"), "{body}");
+        assert!(
+            private
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "an explicit source is not asked without a rule naming it"
+        );
+
+        let public2 = MockServer::start().await;
+        let private2 = MockServer::start().await;
+        mount_index(&public2, &["1.0.0"]).await;
+        mount_index(&private2, &["2.0.0"]).await;
+        let (public_url, private_url) = (public2.uri(), private2.uri());
+        let named_ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![
+                cargo_named(&public_url, "public"),
+                crate::config::ProxyEntry::Full(crate::config::Proxy {
+                    url: private_url,
+                    name: Some("private".to_string()),
+                    explicit: true,
+                    ..Default::default()
+                }),
+            ];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.cargo.package_sources = vec![crate::config::PackageSourceRule {
+                pattern: "serde".to_string(),
+                sources: vec!["private".to_string()],
+            }];
+            cfg.server.trust_upstream_dates = false;
+        });
+        let resp = send(&named_ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(
+            public2
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "only the named explicit source answers"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ignore_version_anchor_middle_splits_version_segments() {
+        let a = MockServer::start().await;
+        let c = MockServer::start().await;
+        let b = MockServer::start().await;
+        let e = MockServer::start().await;
+        mount_index(&a, &["1.0.0"]).await;
+        mount_index(&c, &["3.0.0"]).await;
+        mount_index(&b, &["9.9.0"]).await;
+        mount_index(&e, &["4.0.0"]).await;
+        let (a_url, c_url, b_url, e_url) = (a.uri(), c.uri(), b.uri(), e.uri());
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![
+                cargo_named(&a_url, "a"),
+                cargo_named(&c_url, "c"),
+                cargo_anchored(&b_url, "b"),
+                cargo_named(&e_url, "e"),
+            ];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.server.trust_upstream_dates = false;
+        });
+        let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("3.0.0"), "{body}");
+        assert!(!body.contains("4.0.0"), "{body}");
+        assert!(!body.contains("1.0.0"), "{body}");
+        assert!(!body.contains("9.9.0"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn local_behind_an_upstream_is_overridden_and_local_first_does_not_probe() {
+        let up = MockServer::start().await;
+        mount_index(&up, &["2.0.0"]).await;
+        let crate_path = "/api/v1/crates/serde/2.0.0/download";
+        mount_bytes(&up, crate_path, 200, b"UPSTREAM-CRATE".to_vec()).await;
+        let crate_path_one = "/api/v1/crates/serde/1.0.0/download";
+        mount_bytes(&up, crate_path_one, 404, Vec::new()).await;
+        let up_url = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![cargo_named(&up_url, "up")];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.cargo.source_order = Some(vec!["up".to_string(), "local".to_string()]);
+            cfg.server.trust_upstream_dates = false;
+        });
+        for (version, data) in [("1.0.0", &b"local-one"[..]), ("2.0.0", &b"local-two"[..])] {
+            let publish = send(
+                &ctx.app,
+                Method::PUT,
+                "/cargo/api/v1/crates/new",
+                axum::body::Body::from(publish_payload("serde", version, data)),
+            )
+            .await;
+            assert_eq!(publish.status(), StatusCode::OK);
+        }
+        // The sparse index comes from the ranked upstream and hides the published versions.
+        let resp = send(&ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+        assert!(body.contains("2.0.0"), "{body}");
+        assert!(!body.contains("1.0.0"), "{body}");
+        // The upstream's crate overrides the locally published same-version crate.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/cargo/api/v1/crates/serde/2.0.0/download",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"UPSTREAM-CRATE");
+        // A version only published locally falls back to local hosting.
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/cargo/api/v1/crates/serde/1.0.0/download",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"local-one");
+
+        // Default local-first: the published crate answers with no upstream request.
+        let default_up = MockServer::start().await;
+        mount_index(&default_up, &["2.0.0"]).await;
+        let crate_path = "/api/v1/crates/serde/2.0.0/download";
+        mount_bytes(&default_up, crate_path, 200, b"UPSTREAM-CRATE".to_vec()).await;
+        let default_url = default_up.uri();
+        let local_ctx = create_test_context_with_config(move |cfg| {
+            cfg.cargo.proxies = vec![cargo_named(&default_url, "up")];
+            cfg.cargo.proxy = None;
+            cfg.cargo.metadata_ttl = 300;
+            cfg.server.trust_upstream_dates = false;
+        });
+        let publish = send(
+            &local_ctx.app,
+            Method::PUT,
+            "/cargo/api/v1/crates/new",
+            axum::body::Body::from(publish_payload("serde", "2.0.0", b"local-two")),
+        )
+        .await;
+        assert_eq!(publish.status(), StatusCode::OK);
+        let index = send(&local_ctx.app, Method::GET, "/cargo/index/se/rd/serde", "").await;
+        assert_eq!(index.status(), StatusCode::OK);
+        let crate_resp = send(
+            &local_ctx.app,
+            Method::GET,
+            "/cargo/api/v1/crates/serde/2.0.0/download",
+            "",
+        )
+        .await;
+        assert_eq!(crate_resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(crate_resp).await[..], b"local-two");
+        assert!(
+            default_up
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a local-first published crate must not probe the upstream"
         );
     }
 }

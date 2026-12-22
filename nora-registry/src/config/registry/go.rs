@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    apply_upstream_selection_env, fold_legacy_proxy, parse_proxy_entries_env,
-    proxy_entries_problems, ProxyEntry, UpstreamSelection,
+    fold_legacy_proxy, parse_proxy_entries_env, proxy_entries_problems, PackageSourceRule,
+    ProxyEntry,
 };
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,14 @@ pub struct GoConfig {
     /// Multi-upstream list; when non-empty replaces `proxy`/`proxy_auth`.
     #[serde(default)]
     pub proxies: Vec<ProxyEntry>,
-    #[serde(default)]
-    pub(crate) upstream_selection: UpstreamSelection,
+    /// Per-package source rules (first matching rule wins; package names are normalized by the
+    /// handler).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_sources: Vec<PackageSourceRule>,
+    /// Effective source order, including the built-in "local" source; unset means "local" first,
+    /// then the written upstream order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<Vec<String>>,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     #[serde(default = "default_go_zip_timeout")]
@@ -54,7 +60,8 @@ impl Default for GoConfig {
             proxy: default_go_proxy(),
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 30,
             proxy_timeout_zip: 120,
             max_zip_size: 104_857_600,
@@ -94,7 +101,6 @@ impl GoConfig {
         if let Ok(val) = env::var("NORA_GO_PROXIES") {
             self.proxies = parse_proxy_entries_env(&val);
         }
-        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_GO_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_GO_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_GO_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }

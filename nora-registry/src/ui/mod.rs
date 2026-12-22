@@ -189,8 +189,20 @@ pub fn routes() -> Router<AppState> {
                     post(settings::upstreams_order),
                 )
                 .route(
-                    "/api/ui/upstreams/{format}/selection",
-                    post(settings::upstreams_selection),
+                    "/api/ui/upstreams/{format}/sources/order",
+                    post(settings::upstreams_sources_order),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/{index}/update",
+                    post(settings::upstreams_update),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/rules",
+                    post(settings::upstreams_rule_add),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/rules/{index}/delete",
+                    post(settings::upstreams_rule_delete),
                 ),
         )
         // Static assets (embedded)
@@ -2878,6 +2890,7 @@ mod mount_points {
                     namespace: None,
                     prefix: None,
                     namespaces: Vec::new(),
+                    ..Default::default()
                 }]
             }
             RegistryType::Maven => c.maven.proxies = vec![MavenProxyEntry::Simple(url)],

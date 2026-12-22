@@ -804,6 +804,7 @@ mod hosts_tests {
                 prefix: None,
                 namespaces: Vec::new(),
                 metadata_ttl: None,
+                ..Default::default()
             };
             assert!(
                 !upstream.serves_host("ci-bot"),

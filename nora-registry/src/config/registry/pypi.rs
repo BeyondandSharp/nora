@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
-use super::{apply_upstream_selection_env, upstream_list_problems, UpstreamSelection};
+use super::{upstream_list_problems, PackageSourceRule};
 use crate::secrets::ProtectedString;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -21,8 +21,14 @@ pub struct PypiConfig {
     /// `--extra-index-url`.
     #[serde(default)]
     pub proxies: Vec<PypiProxyEntry>,
-    #[serde(default)]
-    pub(crate) upstream_selection: UpstreamSelection,
+    /// Per-package source rules (first matching rule wins; package names are normalized by the
+    /// handler).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_sources: Vec<PackageSourceRule>,
+    /// Effective source order, including the built-in "local" source; unset means "local" first,
+    /// then the written upstream order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<Vec<String>>,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
     /// How long a request NORA can answer from its own files waits for the upstreams, in seconds
@@ -51,11 +57,20 @@ impl<'de> Deserialize<'de> for PypiProxyEntry {
 }
 
 /// PyPI upstream proxy with optional auth.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PypiProxy {
     pub url: String,
     #[serde(default, skip_serializing)]
     pub auth: Option<ProtectedString>,
+    /// Source name; blank derives from the URL host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Anchor source: excluded from version comparison, fixed at its source-order position.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub ignore_version: bool,
+    /// Explicit source: only used when a `package_sources` rule names it.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub explicit: bool,
 }
 
 impl PypiProxyEntry {
@@ -70,6 +85,24 @@ impl PypiProxyEntry {
         match self {
             PypiProxyEntry::Simple(_) => None,
             PypiProxyEntry::Full(p) => expose_opt(&p.auth),
+        }
+    }
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            PypiProxyEntry::Simple(_) => None,
+            PypiProxyEntry::Full(p) => p.name.as_deref(),
+        }
+    }
+    pub fn ignore_version(&self) -> bool {
+        match self {
+            PypiProxyEntry::Simple(_) => false,
+            PypiProxyEntry::Full(p) => p.ignore_version,
+        }
+    }
+    pub fn explicit(&self) -> bool {
+        match self {
+            PypiProxyEntry::Simple(_) => false,
+            PypiProxyEntry::Full(p) => p.explicit,
         }
     }
 }
@@ -89,7 +122,8 @@ impl Default for PypiConfig {
             proxy: default_pypi_proxy(),
             proxy_auth: None,
             proxies: Vec::new(),
-            upstream_selection: UpstreamSelection::Order,
+            package_sources: Vec::new(),
+            source_order: None,
             proxy_timeout: 30,
             cached_index_wait: default_cached_index_wait(),
         }
@@ -112,6 +146,7 @@ impl PypiConfig {
                 Some(auth) => PypiProxyEntry::Full(PypiProxy {
                     url: url.clone(),
                     auth: Some(auth.clone()),
+                    ..Default::default()
                 }),
                 None => PypiProxyEntry::Simple(url.clone()),
             }]
@@ -153,6 +188,7 @@ impl PypiConfig {
                         PypiProxyEntry::Full(PypiProxy {
                             url: parts[0].to_string(),
                             auth: Some(ProtectedString::from(parts[1])),
+                            ..Default::default()
                         })
                     } else {
                         PypiProxyEntry::Simple(parts[0].to_string())
@@ -160,7 +196,6 @@ impl PypiConfig {
                 })
                 .collect();
         }
-        apply_upstream_selection_env(&mut self.upstream_selection, "NORA_PYPI_UPSTREAM_SELECTION");
         if let Ok(val) = env::var("NORA_PYPI_PROXY_TIMEOUT") {
             super::super::parse_env_warn("NORA_PYPI_PROXY_TIMEOUT", &val, &mut self.proxy_timeout);
         }
@@ -222,6 +257,7 @@ mod tests {
                     PypiProxyEntry::Full(PypiProxy {
                         url: parts[0].to_string(),
                         auth: Some(ProtectedString::from(parts[1])),
+                        ..Default::default()
                     })
                 } else {
                     PypiProxyEntry::Simple(parts[0].to_string())

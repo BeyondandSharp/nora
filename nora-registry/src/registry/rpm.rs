@@ -21,7 +21,7 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::registry::RepoProxyEntry;
-use crate::config::{UpstreamAuth, UpstreamSelection};
+use crate::config::UpstreamAuth;
 use crate::registry::repo_pin::{self, KeptIndex, RepoPath, Sha256Hex};
 use crate::registry::{head_response, method_not_allowed, proxied_repo_conflict};
 use crate::registry_type::RegistryType;
@@ -879,6 +879,8 @@ async fn upload(
     StatusCode::CREATED.into_response()
 }
 
+/// The single-upstream path: keeps the streaming and pin behavior of the default order
+/// (one upstream has no version to rank, so its behavior is unchanged).
 async fn proxied_get(state: &AppState, repo: &str, entry: &RepoProxyEntry, path: &str) -> Response {
     let Some(file) = proxy_file(state, repo, entry, path) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -937,10 +939,6 @@ fn proxied_path_ok(repo: &str, path: &str) -> bool {
 }
 
 const MAX_PRIMARY_XML_BYTES: usize = 64 * 1024 * 1024;
-
-fn rpm_selects_highest(state: &AppState) -> bool {
-    state.config.upstream_selection_of(RegistryType::Rpm) == UpstreamSelection::HighestVersion
-}
 
 fn rpm_attr_value(element: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     for attr in element.attributes().with_checks(true) {
@@ -1698,6 +1696,7 @@ fn pinned_repodata(index: &[u8]) -> Result<Vec<String>, UnservablePin> {
     Ok(hrefs)
 }
 
+/// The single-upstream pinned index path.
 async fn pinned_index(
     state: &AppState,
     repo: &str,
@@ -1815,20 +1814,20 @@ async fn download(
         return StatusCode::NOT_FOUND.into_response();
     }
     if let Some(entry) = state.config.rpm.proxies.get(&repo) {
-        let highest = rpm_selects_highest(&state);
+        let single = entry.entries().len() <= 1;
         return match ProxiedRequest::parse(&path) {
             Some(ProxiedRequest::Live(path)) => {
-                if highest {
-                    ranked_proxied_get(&state, &repo, entry, path).await
-                } else {
+                if single {
                     proxied_get(&state, &repo, entry, path).await
+                } else {
+                    ranked_proxied_get(&state, &repo, entry, path).await
                 }
             }
             Some(ProxiedRequest::PinnedIndex(digest)) => {
-                if highest {
-                    ranked_pinned_index(&state, &repo, entry, &digest).await
-                } else {
+                if single {
                     pinned_index(&state, &repo, entry, &digest).await
+                } else {
+                    ranked_pinned_index(&state, &repo, entry, &digest).await
                 }
             }
             Some(ProxiedRequest::PinnedSignature) => StatusCode::NOT_FOUND.into_response(),
@@ -3171,7 +3170,6 @@ mod reindex_tests {
 #[allow(clippy::unwrap_used)]
 mod proxy_tests {
     use crate::config::registry::{RepoProxy, RepoProxyEntry};
-    use crate::config::UpstreamSelection;
     use crate::test_helpers::{
         body_bytes, create_test_context_in_memory, create_test_context_with_config,
         create_test_context_with_storage_and_config, send,
@@ -3373,20 +3371,28 @@ mod proxy_tests {
             Some(auth) => RepoProxyEntry::Full(RepoProxy {
                 url: url.to_string(),
                 auth: Some(auth.into()),
+                ..Default::default()
             }),
             None => RepoProxyEntry::Simple(url.to_string()),
         }
     }
 
+    fn named_upstream_entry(url: &str, name: &str, ignore_version: bool) -> RepoProxyEntry {
+        RepoProxyEntry::Full(RepoProxy {
+            url: url.to_string(),
+            name: Some(name.to_string()),
+            ignore_version,
+            ..Default::default()
+        })
+    }
+
     fn ranked_context(
         upstreams: Vec<RepoProxyEntry>,
-        selection: UpstreamSelection,
         metadata_ttl: i64,
     ) -> crate::test_helpers::TestContext {
         create_test_context_in_memory(move |cfg| {
             cfg.rpm.enabled = true;
             cfg.rpm.metadata_ttl = metadata_ttl;
-            cfg.rpm.upstream_selection = selection;
             cfg.rpm
                 .proxies
                 .insert("fedora".to_string(), RepoProxyEntry::Multiple(upstreams));
@@ -3419,12 +3425,6 @@ mod proxy_tests {
         })
     }
 
-    async fn total_asked(up: &MockServer) -> usize {
-        up.received_requests()
-            .await
-            .map_or(0, |requests| requests.len())
-    }
-
     async fn get(ctx: &crate::test_helpers::TestContext, path: &str) -> (StatusCode, Vec<u8>) {
         let resp = send(&ctx.app, Method::GET, path, "").await;
         (resp.status(), body_bytes(resp).await.to_vec())
@@ -3452,7 +3452,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
 
@@ -3482,7 +3481,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -3503,7 +3501,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -3523,7 +3520,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         assert_eq!(
@@ -3546,7 +3542,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         assert_eq!(
@@ -3566,7 +3561,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), Some("user:pass")),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         assert_eq!(
@@ -3596,7 +3590,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         assert_eq!(
@@ -3620,24 +3613,71 @@ mod proxy_tests {
     }
 
     #[tokio::test]
-    async fn order_mode_never_probes_or_falls_back() {
+    async fn written_order_holds_when_every_upstream_is_an_anchor() {
         let (a, b) = (MockServer::start().await, MockServer::start().await);
+        serve(&a, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        serve(&b, "repodata/repomd.xml", repomd("200").into_bytes()).await;
         serve(&a, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-a".to_vec()).await;
         serve(&b, "Packages/foo-1.0-1.x86_64.rpm", b"pkg-b".to_vec()).await;
         let ctx = ranked_context(
             vec![
-                upstream_entry(&a.uri(), None),
-                upstream_entry(&b.uri(), None),
+                named_upstream_entry(&a.uri(), "a", true),
+                named_upstream_entry(&b.uri(), "b", true),
             ],
-            UpstreamSelection::Order,
             300,
         );
         assert_eq!(
             get(&ctx, "/rpm/fedora/Packages/foo-1.0-1.x86_64.rpm").await,
             (StatusCode::OK, b"pkg-a".to_vec())
         );
-        assert_eq!(total_asked(&b).await, 0);
-        assert_eq!(asked(&a, "repodata/repomd.xml").await, 0);
+        // Both anchors are probed to know they are available, but neither takes part in version
+        // comparison: the written order decides and the package is not requested from b.
+        assert_eq!(asked(&a, "repodata/repomd.xml").await, 1);
+        assert_eq!(asked(&b, "repodata/repomd.xml").await, 1);
+        assert_eq!(asked(&b, "Packages/foo-1.0-1.x86_64.rpm").await, 0);
+    }
+
+    #[tokio::test]
+    async fn ignore_version_anchor_keeps_its_place_and_segments_rank_between_anchors() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        let mid = MockServer::start().await;
+        let c = MockServer::start().await;
+        let d = MockServer::start().await;
+        let (a, b, mid, c, d) = (&a, &b, &mid, &c, &d);
+        serve(a, "repodata/repomd.xml", repomd("100").into_bytes()).await;
+        serve(b, "repodata/repomd.xml", repomd("300").into_bytes()).await;
+        serve(mid, "repodata/repomd.xml", repomd("999").into_bytes()).await;
+        serve(c, "repodata/repomd.xml", repomd("150").into_bytes()).await;
+        serve(d, "repodata/repomd.xml", repomd("250").into_bytes()).await;
+        let package = "Packages/foo-1.0-1.x86_64.rpm";
+        serve(c, package, b"pkg-c".to_vec()).await;
+        let ctx = ranked_context(
+            vec![
+                named_upstream_entry(&a.uri(), "a", false),
+                named_upstream_entry(&b.uri(), "b", false),
+                named_upstream_entry(&mid.uri(), "mid", true),
+                named_upstream_entry(&c.uri(), "c", false),
+                named_upstream_entry(&d.uri(), "d", false),
+            ],
+            0,
+        );
+        let (status, body) = get(&ctx, "/rpm/fedora/repodata/repomd.xml").await;
+        assert_eq!(status, StatusCode::OK);
+        // Before the anchor: b (300) before a (100); after it: d (250) before c (150). The anchor's
+        // own revision (999) is never compared; it stays between them.
+        assert_eq!(String::from_utf8_lossy(&body), repomd("300"));
+        assert_eq!(
+            get(&ctx, &format!("/rpm/fedora/{package}")).await,
+            (StatusCode::OK, b"pkg-c".to_vec())
+        );
+        for (server, name) in [(b, "b"), (a, "a"), (mid, "mid"), (d, "d"), (c, "c")] {
+            assert!(
+                asked(server, package).await >= 1,
+                "{name} was not asked in ranked order"
+            );
+        }
+        assert_eq!(asked(c, package).await, 1);
     }
 
     #[tokio::test]
@@ -3661,7 +3701,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             300,
         );
         let kept_key = format!(
@@ -3710,7 +3749,6 @@ mod proxy_tests {
                 upstream_entry(&c.uri(), None),
                 upstream_entry(&d.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         let mismatch_key = format!(
@@ -3756,7 +3794,6 @@ mod proxy_tests {
                 upstream_entry(&a.uri(), None),
                 upstream_entry(&b.uri(), None),
             ],
-            UpstreamSelection::HighestVersion,
             0,
         );
         ctx.state

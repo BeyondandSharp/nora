@@ -33,10 +33,9 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 
 > **Pull/Push legend:** ✅ supported · ⚠️ pull-through available but off by default (no default upstream) · ❌ not implemented · — not applicable (protocol has no push). Per-format details and cache strategy in [COMPAT.md](COMPAT.md).
 
-## Multiple upstreams and upstream selection
+## Multiple upstreams and the source model
 
-Every proxy format accepts more than one upstream. A list is ordered: its order is the
-priority.
+Every proxy format accepts more than one upstream.
 
 - Formats that had only `proxy` / `proxy_auth` (Cargo, Go, RubyGems, Terraform,
   Ansible Galaxy, NuGet, Pub, Conan, CPAN, Hugging Face) also accept
@@ -54,53 +53,93 @@ priority.
   repos with `,` and the upstreams of one repo with `;`:
   `NORA_RPM_PROXIES="fedora=https://a;https://b|user:pass"`.
 
-Every proxy format also has `upstream_selection = "order" | "highest_version"`
-(default `order`) and `NORA_<FMT>_UPSTREAM_SELECTION` with the prefixes `DOCKER`,
-`MAVEN`, `NPM`, `CARGO`, `PYPI`, `GO`, `GEMS`, `TF`, `ANSIBLE`, `NUGET`,
-`PUB`, `CONAN`, `RPM`, `DEB`, `CPAN`, `COMPOSER` and `HF`. An unknown value in
-the configuration file refuses the configuration; an unknown value in the environment
-variable refuses startup.
+### Sources, names and flags
 
-**`order`** (default) is the behavior before this change: upstreams are asked in
-configured order and no extra upstream request is made.
+Every flat format (all proxy formats except rpm, deb and raw) has a set of **sources**:
+the built-in **`local`** source (NORA's locally hosted copies) and its configured
+upstreams. Each upstream entry (a table in `proxies`/`upstreams`) accepts:
 
-**`highest_version`** ranks the candidates by the highest version each offers for
-the package (each format's version source is named in its section below). Known
-versions sort before unknown ones, higher versions before lower ones, and equal or
-unparseable versions keep the configured order. Each package is answered by one
-upstream: metadata is not merged across upstreams. The metadata request is answered
-by the first upstream in the ranking that answers; artifacts fall back along the
-ranking. A probe that says the upstream lacks the package (404) or failed excludes
-that candidate from the ranking; when nothing ranks, the configured order is used so
-the request reports the usual miss. During a fetch a 404, 5xx, timeout, open breaker
-or rate limit moves to the next candidate; all 404 answers produce 404, and all
-failures keep the format's existing failure answer. A refusal from the egress guard
-is final (`502`).
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `name` | derived | Source name. Blank derives the URL's lower-cased host (or `upstream-<i>` when the URL has no host); a derived name that collides gets `-2`, `-3`, ... appended. An explicit name is trimmed; a duplicate explicit name or the reserved name `local` is a configuration error. |
+| `ignore_version` | `false` | Anchor source: it is never compared by version and stays at its position in the source order. `local` is always an anchor. Comparisons never cross an anchor. |
+| `explicit` | `false` | The source is left out unless a `package_sources` rule names it. |
 
-The ranking is cached per (format, package coordinate). The TTL is the format's
-`metadata_ttl` (a non-positive value caches no ranking: every request probes); PyPI
-and Hugging Face have no `metadata_ttl` and cache a ranking for 60 s; Docker uses
-the longest positive of `docker.metadata_ttl` and the upstreams' `metadata_ttl`,
-and with none positive caches no ranking. An empty ranking is cached for at most 30 s
-(`min(TTL, 30s)`). Concurrent requests for the same coordinate share one round of
-probes (single-flight).
+The `local` source is first by default. Moving it behind an upstream with `source_order` lets that
+upstream answer a package that is also hosted locally (metadata and artifacts); a local copy still
+answers when the source order reaches it and no upstream did. A `local` source that is first and
+has the package answers alone, with no upstream probe.
 
-**Provenance.** In `highest_version` mode a cached object has a sidecar at
-`.nora-origins/<key>` holding the upstream identity and the SHA-256 of the exact
-stored bytes. Storage keys and their layout are unchanged, and no migration is
-needed: an object cached before this change simply has no sidecar. Cached immutable
-objects are stored once and keep the source recorded when they were stored; where a
-cached copy is revalidated or served, its recorded upstream is preferred (asked first
-while it answers), with the ranking taking over on a miss or failure.
+**`source_order`** (flat formats, `config.toml` only) is an optional list of every source name
+(`local` included) in any order, e.g. `source_order = ["mirror", "local", "crates.io"]`. Unset,
+the order is `local` followed by the written upstream order. An unknown, duplicate or missing
+source name is a configuration error at startup.
 
-**Validation at startup.** In the new fields (`proxies` lists and rpm/deb upstream
-arrays) an empty URL, a URL that is not `http://` or `https://`, a duplicate URL
-within one list, and an `auth` containing control characters are configuration
-errors. The pre-existing fields (the legacy `proxy`/`proxy_auth`, the
-pypi/composer/maven/docker lists and single rpm/deb entries) only warn for the same
-problems, as does an `auth` that is not shaped `user:pass` anywhere; existing
-deployments keep starting. npm's existing `proxies` validation keeps its own startup
-errors (see npm below).
+**`package_sources`** (flat formats, `config.toml` only) are per-package source rules:
+
+```toml
+[[cargo.package_sources]]
+pattern = "internal/*"
+sources = ["local", "private"]
+```
+
+Rules are tried in declaration order and the first whose `pattern` matches the package's
+normalized name wins. `*` matches any sequence of characters; every other character is literal
+(case-sensitive). The matching rule limits the package's candidate sources to those it names
+(`local` included); their order is still the effective source order, not the rule's list order.
+`explicit` sources are available only when a named rule lists them. A package matching no rule
+uses every non-explicit source plus `local`. A rule that names only `local` leaves the package
+with no upstream. An empty pattern, an empty `sources` list, a pattern over 256 characters or an
+unknown source name is a configuration error at startup.
+
+**rpm and deb** stay grouped by repository (`[rpm.proxies]`, `[deb.proxies]`): they have no
+`local` source, no `source_order` and no `package_sources` rules. Their upstream entries accept
+`name` and `ignore_version` (an anchor fixed at its written position); `explicit` is accepted on
+the entry but has no effect without rules.
+
+### How a request picks a source
+
+The fixed rule is: **the source that lists the highest version of the package wins**; equal or
+incomparable versions (and sources whose version is unknown) keep the written source order. Known
+versions sort before unknown ones. A metadata request ranks the candidate sources by the highest
+version each offers for the package (each format's version source is named in its section below).
+Each candidate is probed concurrently; a 404 or failed probe excludes that candidate, and a probe
+that answers without a usable version is kept as unknown. When nothing ranks, the effective source
+order is used so the request reports the usual miss. Between anchors, only the non-anchor sources
+sort by version; anchors (and the segments split by them) keep their positions. One upstream
+answers the package's metadata (metadata is not merged across upstreams; a format's local merge
+rules still apply while `local` is first). Artifacts fall back along the ranked candidates. A
+fixed-version artifact request that a format resolves directly without a version ranking (Maven
+artifact files, PyPI files) walks the candidate sources in effective source order instead: the
+first source whose metadata lists the file serves it. During a fetch a 404, 5xx, timeout, open
+breaker or rate limit moves to the next candidate; all 404 answers produce 404, and all failures
+keep the format's existing failure answer. A refusal from the egress guard is final (`502`).
+
+The ranking is cached per (format, package coordinate). The TTL is the format's `metadata_ttl`
+(a non-positive value caches no ranking: every request probes); PyPI and Hugging Face have no
+`metadata_ttl` and cache a ranking for 60 s; Docker uses the longest positive of
+`docker.metadata_ttl` and the upstreams' `metadata_ttl`, and with none positive caches no
+ranking. An empty ranking is cached for at most 30 s (`min(TTL, 30s)`). Concurrent requests for
+the same coordinate share one round of probes (single-flight). The metric
+`nora_upstream_selection_total{registry,outcome}` counts ranking outcomes (`winner`: the first
+candidate in source order ranked first; `fallback`: a later candidate ranked first; `none`: no
+candidate or a guard refusal).
+
+**Provenance.** A cached object has a sidecar at `.nora-origins/<key>` holding the upstream
+identity and the SHA-256 of the exact stored bytes. Storage keys and their layout are unchanged,
+and no migration is needed: an object cached before this change simply has no sidecar. Cached
+immutable objects are stored once and keep the source recorded when they were stored; where a
+cached copy is revalidated or served, its recorded upstream is preferred (asked first while it
+answers), with the ranking taking over on a miss or failure.
+
+**Validation at startup.** In the new fields (`proxies` lists and rpm/deb upstream arrays) an
+empty URL, a URL that is not `http://` or `https://`, a duplicate URL within one list, and an
+`auth` containing control characters are configuration errors. The pre-existing fields (the
+legacy `proxy`/`proxy_auth`, the pypi/composer/maven/docker lists and single rpm/deb entries) only
+warn for the same problems, as does an `auth` that is not shaped `user:pass` anywhere; existing
+deployments keep starting. npm's existing `proxies` validation keeps its own startup errors (see
+npm below). Source names, `source_order` and `package_sources` are validated for every format as
+described above.
 
 ## Settings in the Web UI and the admin API
 
@@ -123,11 +162,15 @@ file written with `all` or exclusions is shown expanded). A change saved but not
 yet (pending restart) is shown as such, and setting a field back to the running value saves
 that value again instead of being ignored.
 
-**Upstream sources** are edited where the formats live: every format page carries an
-**Add upstream source** button (all formats but raw) that opens a panel with the format's
-upstream list, its `upstream_selection` mode, and add / remove / move controls. The
-format-specific fields are there too: npm `scopes` and `auth_bearer_env`, Docker `prefix`,
-`namespace`, `namespaces` and `metadata_ttl`, and the rpm/deb repository groups.
+**Upstream sources** are edited where the formats live: every format page always shows
+its source list (all formats but raw), with add, edit, delete and move controls for
+each source — including the built-in `local` source — and an editor for the
+`package_sources` rules (add and delete rules, ordered by declaration). Editing a
+source sets its `name`, `ignore_version` and `explicit` flags and its credential; there
+is no mode drop-down. The format-specific fields are there too: npm `scopes`
+and `auth_bearer_env`, Docker `prefix`, `namespace`, `namespaces` and `metadata_ttl`,
+and the rpm/deb repository groups. Upstream edits are written to the configuration
+file and marked restart required.
 
 **The admin API** (admin token, same gate as the other `/api/v1/admin/*` routes):
 
@@ -136,13 +179,16 @@ format-specific fields are there too: npm `scopes` and `auth_bearer_env`, Docker
 | `/api/v1/admin/settings` | GET | — |
 | `/api/v1/admin/settings` | PUT | `{"patch": {"<key>": <value>}}` |
 | `/api/v1/admin/upstreams/{format}` | GET | — |
-| `/api/v1/admin/upstreams/{format}` | POST | `{"group"?, "url", "auth"?, …}` |
+| `/api/v1/admin/upstreams/{format}` | POST | `{"group"?, "url", "auth"?, "name"?, "ignore_version"?, "explicit"?}` |
+| `/api/v1/admin/upstreams/{format}/{index}?group=…` | PUT | `{"name"?, "auth"?, "ignore_version"?, "explicit"?}` |
 | `/api/v1/admin/upstreams/{format}/{index}?group=…` | DELETE | — |
 | `/api/v1/admin/upstreams/{format}/order` | PUT | `{"group"?, "order": [index…]}` |
-| `/api/v1/admin/upstreams/{format}/selection` | PUT | `{"mode": "order"\|"highest_version"}` |
+| `/api/v1/admin/upstreams/{format}/sources/order` | PUT | `{"names": ["local", …]}` |
+| `/api/v1/admin/upstreams/{format}/rules` | POST | `{"pattern": "…", "sources": ["…"]}` |
+| `/api/v1/admin/upstreams/{format}/rules/{index}` | DELETE | — |
 | `/api/v1/admin/restart` | POST | — (restarts the process) |
 
-**Restarting from the UI.** The header's **Restart** button (on every page; the same
+**Restarting from the UI.** The header's red **Restart** icon (on every page; the same
 endpoint is `POST /api/ui/restart` and `POST /api/v1/admin/restart`, admin role) asks the
 server to shut down gracefully — draining in-flight requests, finishing background writes
 and flushing the audit log — and then replaces itself with a fresh process (`execve`, so
@@ -220,12 +266,11 @@ default); the formats that had only a legacy `proxy` are switched off by writing
   would otherwise proxy pins that tag to the pushed copy — to keep a tag
   tracking the upstream, do not push to it.
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
-| `[[docker.upstreams]]` | `NORA_DOCKER_PROXIES` (`NORA_DOCKER_UPSTREAMS` is deprecated) | `https://registry-1.docker.io` | Upstream registries, each `{ url, auth, namespace, prefix, namespaces, metadata_ttl }`; env form `url\|auth\|prefix\|ns1;ns2,...` |
-| `upstream_selection` | `NORA_DOCKER_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `[[docker.upstreams]]` | `NORA_DOCKER_PROXIES` (`NORA_DOCKER_UPSTREAMS` is deprecated) | `https://registry-1.docker.io` | Upstream registries, each `{ url, auth, namespace, prefix, namespaces, metadata_ttl, name, ignore_version, explicit }`; env form `url\|auth\|prefix\|ns1;ns2,...` (source flags are config.toml only) |
 | `metadata_ttl` | `NORA_DOCKER_METADATA_TTL` | `-1` | Tag staleness window; also bounds the ranking cache (a positive value, else the longest positive per-upstream `metadata_ttl`; with none positive every request probes) |
 
 **Version source.** A fallback-chain candidate's version is the highest tag that its
@@ -233,13 +278,13 @@ default); the formats that had only a legacy `proxy` are switched off by writing
 accepted); tags that do not parse (`latest`, for example) take no part in the
 ranking. The ranking is per repository name.
 
-**Routing is unchanged.** A name bound by a `prefix`, `namespaces` or registry
-host is asked of its owner only in either mode and is never ranked or sent to another
-upstream. Only the fallback chain (the upstreams without `namespaces`, in configured
-order) takes part in the ranking. With `highest_version`, the upstream part of
-`/v2/{name}/tags/list` is the elected winner's tags only (not merged with another
-upstream's); local copies are still listed. A cached fallback-chain copy may live
-under any chain upstream's namespace, and its recorded origin is preferred.
+**Routing comes first.** A name bound by a `prefix`, `namespaces` or registry host is
+asked of its owner only and is never ranked or sent to another upstream. Only the
+fallback chain (the upstreams without `namespaces`, in effective source order) takes
+part in the ranking, where `local` is an anchor at its `source_order` position. The
+upstream part of `/v2/{name}/tags/list` is the elected winner's tags only (not merged
+with another upstream's); local copies are still listed. A cached fallback-chain copy
+may live under any chain upstream's namespace, and its recorded origin is preferred.
 
 ### Known Limitations
 - Max 2-level image path: `org/image:tag` works, `org/sub/path/image:tag` returns 404
@@ -265,23 +310,23 @@ under any chain upstream's namespace, and its recorded origin is preferred.
 | Audit (`bulk` npm7 / `audits/quick` npm6) | Full | Proxy repos: forwarded to upstream verbatim; internal-namespace names stripped/refused; anonymous-read eligible. Proxied packages only (no local advisory DB). (#597) |
 | Upstream proxy | Full | Configurable TTL |
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_NPM_PROXY` | `https://registry.npmjs.org` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_NPM_PROXY_AUTH` | — | `user:pass`, HTTP Basic, for the legacy single upstream |
-| `proxies` | — (config.toml only) | — | Ordered upstreams, each a URL or `{ url, scopes, auth, auth_bearer_env }`; non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_NPM_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | — (config.toml only) | — | Ordered upstreams, each a URL or `{ url, scopes, auth, auth_bearer_env, name, ignore_version, explicit }`; non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_NPM_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The `versions` object keys of the upstream packument
 (`GET {upstream}/{package}`).
 
 **Scope routing comes first.** A package in a scope owned by a `proxies` entry is
-asked of that entry only, in either mode; it is never ranked and never falls back to
-another upstream. Only an entry without `scopes` serves packages outside the
-configured scopes, and only several such unscoped entries take part in the ranking.
+restricted to that owner (plus the local source as its ordering and package rules
+allow); it is never sent to another upstream. Only an entry without `scopes` serves
+packages outside the configured scopes, and only several such unscoped entries take
+part in the ranking.
 The existing `npm.proxies` validation also refuses at startup a bad scope, a URL
 that is not http(s), a scope owned twice, setting both `auth` and
 `auth_bearer_env`, or an unset/empty `auth_bearer_env`; duplicate URLs, a non-`user:pass`
@@ -300,18 +345,19 @@ that is not http(s), a scope owned twice, setting both `auth` and
 | Multi-proxy fallback | Full | Tries proxies in order |
 | Content-Type by extension | Full | .jar, .pom, .xml, .sha1, .md5 |
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
-| `proxies` | `NORA_MAVEN_PROXIES` | `https://repo1.maven.org/maven2` | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`) |
-| `upstream_selection` | `NORA_MAVEN_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_MAVEN_PROXIES` | `https://repo1.maven.org/maven2` | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`) |
 | `metadata_ttl` | `NORA_MAVEN_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The `<versions>` entries of the artifact's
 `maven-metadata.xml` (`{group}/{artifact}/maven-metadata.xml`). A request path
 that carries no version-bearing metadata takes no part in the ranking (its
-candidates are unknown, so the configured order applies).
+candidates are unknown, so the effective source order applies). A fixed-version
+artifact request does not rank upstream versions: it walks the candidate sources in
+effective source order and fails over from one upstream to the next.
 
 ### Known Limitations
 - `maven-metadata.xml` not auto-generated on publish (must be uploaded explicitly)
@@ -332,14 +378,13 @@ candidates are unknown, so the configured order applies).
 | Owner management | — | Not implemented |
 | Categories/keywords | Partial | Stored but not searchable |
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_CARGO_PROXY` | `https://crates.io` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_CARGO_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_CARGO_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_CARGO_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_CARGO_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_CARGO_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The `vers` field of every entry in the crate's sparse index
@@ -362,21 +407,21 @@ candidates are unknown, so the configured order applies).
 | Yanking | — | Not implemented |
 | Upload signatures (PGP) | — | Not implemented |
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_PYPI_PROXY` | `https://pypi.org/simple/` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_PYPI_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_PYPI_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_PYPI_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_PYPI_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 
 **Version source.** The project's simple index page (PEP 503 HTML or PEP 691 JSON),
-from the versions parsed out of its file names (PEP 440). In `highest_version` the
-simple index comes from the first ranked upstream that answers (not merged with
-another upstream's index; local files are still merged), and a file download walks
-the ranking. The ranking cache lives for 60 s and an empty ranking for 30 s (PyPI
-has no `metadata_ttl`).
+from the versions parsed out of its file names (PEP 440). The simple index comes from
+the first ranked upstream that answers (not merged with another upstream's index;
+local files are still merged). The ranking cache lives for 60 s and an empty ranking
+for 30 s (PyPI has no `metadata_ttl`). A file download does not rank upstream
+versions: it walks the candidate sources in effective source order and the first
+upstream whose index lists the file serves it.
 
 ## Go Module Proxy (GOPROXY)
 
@@ -393,14 +438,13 @@ has no `metadata_ttl`).
 | `$GONOSUMDB` / `$GONOSUMCHECK` | — | Not relevant (client-side) |
 | Upstream proxy | Full | Ordered upstreams, configurable TTL |
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_GO_PROXY` | `https://proxy.golang.org` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_GO_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_GO_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_GO_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_GO_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_GO_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The lines of the module's `@v/list`
@@ -435,14 +479,13 @@ Caching proxy for rubygems.org. Immutable gem/gemspec caching with TTL-based ind
 
 Client: `bundle config mirror.https://rubygems.org http://nora:4000/gems/`
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_GEMS_PROXY` | `https://rubygems.org` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_GEMS_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_GEMS_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_GEMS_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_GEMS_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_GEMS_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The version column of the compact index
@@ -484,8 +527,7 @@ archive is served without asking the upstream.
 |---------|-----|---------|---------|
 | `proxy` | `NORA_TF_PROXY` | `https://registry.terraform.io` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_TF_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_TF_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_TF_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_TF_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `proxy_timeout` | `NORA_TF_PROXY_TIMEOUT` | `30` | Seconds per upstream metadata request with no stored copy |
 | `metadata_ttl` | `NORA_TF_METADATA_TTL` | `300` | Seconds a stored copy is served without asking the upstream |
 | `serve_stale` | `NORA_TF_SERVE_STALE` | `true` | Serve the stored copy when the upstream fails |
@@ -529,14 +571,13 @@ Namespace and collection name validation follows Galaxy spec (`[a-z0-9_]+`).
 
 Client: `ansible-galaxy collection install ns.name -s http://nora:4000/ansible/`
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_ANSIBLE_PROXY` | `https://galaxy.ansible.com` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_ANSIBLE_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_ANSIBLE_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_ANSIBLE_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_ANSIBLE_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_ANSIBLE_METADATA_TTL` | `3600` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The collection versions listing
@@ -560,14 +601,13 @@ Caching proxy for api.nuget.org. Service index URLs are rewritten to point throu
 
 Client: `dotnet nuget add source http://nora:4000/nuget/v3/index.json -n nora`
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_NUGET_PROXY` | `https://api.nuget.org` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_NUGET_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_NUGET_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_NUGET_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_NUGET_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_NUGET_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The `versions` array of the flat-container index
@@ -589,14 +629,13 @@ Caching proxy for pub.dev. Package archives are immutably cached with SHA256 ver
 
 Client: `export PUB_HOSTED_URL=http://nora:4000/pub && dart pub get`
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_PUB_PROXY` | `https://pub.dev` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_PUB_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_PUB_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_PUB_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_PUB_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_PUB_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The `versions[].version` entries of the package document
@@ -623,14 +662,13 @@ Caching proxy for ConanCenter (center2.conan.io). Recipe and package files are i
 
 Client: `conan remote add nora http://nora:4000/conan`
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_CONAN_PROXY` | `https://center2.conan.io` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_CONAN_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_CONAN_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_CONAN_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_CONAN_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_CONAN_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** The package's recipe versions in the Conan search answer
@@ -647,19 +685,21 @@ primary/filelists/other.xml.gz). Package headers are parsed server-side — no
 
 Pull-through proxy repositories: map a repo name to one or more upstream yum repos, in
 priority order (`[rpm.proxies] fedora = "https://…/Everything/x86_64/os"`, or an array
-`fedora = ["https://a", { url = "https://b", auth = "user:pass" }]`). A proxied repo is
+`fedora = ["https://a", { url = "https://b", auth = "user:pass" }]`). rpm is grouped by
+repository: it has no `local` source, `source_order` or `package_sources` rules, and its
+upstream entries accept `name` and `ignore_version` (an anchor fixed at its written
+position); `explicit` is accepted on the entry but has no effect without rules. A proxied repo is
 read-only (writes → 409); upstream metadata (repodata/, including the
 upstream's signatures) is served verbatim within `rpm.metadata_ttl` seconds
 (default 300), packages are cached forever, and a stale cache is served with
 `x-nora-stale: true` when the upstream is down. `nora mirror rpm --repo
 <name>` pre-fetches every package for fully offline (air-gapped) clients.
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
-| `[rpm.proxies]` | `NORA_RPM_PROXIES` | — | `repo = "url"`, `{ url, auth }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `fedora=https://a;https://b\|user:pass` |
-| `upstream_selection` | `NORA_RPM_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `[rpm.proxies]` | `NORA_RPM_PROXIES` | — | `repo = "url"`, `{ url, auth, name, ignore_version, explicit }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `fedora=https://a;https://b\|user:pass` |
 | `metadata_ttl` | `NORA_RPM_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** Not a package version: a request path names an exact package
@@ -754,7 +794,10 @@ paragraphs are parsed server-side from the .deb
 
 Pull-through proxy repositories: map a repo name to one or more upstream apt repos, in
 priority order (`[deb.proxies] debian = "https://deb.debian.org/debian"`, or an array
-`debian = ["https://a", { url = "https://b", auth = "user:pass" }]`). A proxied repo is
+`debian = ["https://a", { url = "https://b", auth = "user:pass" }]`). deb is grouped by
+repository: it has no `local` source, `source_order` or `package_sources` rules, and its
+upstream entries accept `name` and `ignore_version` (an anchor fixed at its written
+position); `explicit` is accepted on the entry but has no effect without rules. A proxied repo is
 read-only (writes → 409); upstream indexes (dists/, including the upstream's
 InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 (default 300), packages are cached forever, and a stale cache is served with
@@ -762,12 +805,11 @@ InRelease/Release.gpg) are served verbatim within `deb.metadata_ttl` seconds
 <name> --dist <dist>` pre-fetches every package for fully offline
 (air-gapped) clients.
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
-| `[deb.proxies]` | `NORA_DEB_PROXIES` | — | `repo = "url"`, `{ url, auth }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `debian=https://a;https://b\|user:pass` |
-| `upstream_selection` | `NORA_DEB_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `[deb.proxies]` | `NORA_DEB_PROXIES` | — | `repo = "url"`, `{ url, auth, name, ignore_version, explicit }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `debian=https://a;https://b\|user:pass` |
 | `metadata_ttl` | `NORA_DEB_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** Not a package version: a request path names an exact file, so the
@@ -873,21 +915,20 @@ the package index uses TTL-based caching.
 | Distribution download (`authors/id/*`) | Full | Immutable cache |
 | Distribution publish | — | Proxy-only (read) |
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_CPAN_PROXY` | `https://www.cpan.org` | Legacy single upstream; used only when `proxies` is empty |
 | `proxy_auth` | `NORA_CPAN_PROXY_AUTH` | — | `user:pass`, HTTP Basic |
-| `proxies` | `NORA_CPAN_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
-| `upstream_selection` | `NORA_CPAN_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_CPAN_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy`/`proxy_auth` |
 | `metadata_ttl` | `NORA_CPAN_METADATA_TTL` | `300` | Metadata freshness and ranking-cache TTL (a non-positive value caches no ranking) |
 
 **Version source.** CPAN has no usable version list: the package index
 (`02packages.details.txt.gz`) is served as a gzipped raw document and is not parsed
-for ranking. In `highest_version` every candidate's version is therefore unknown, so
-candidates keep the configured order and fall back along it; the ranking cache (with
-`metadata_ttl`) can hold only that unknown-version ranking.
+for ranking (a candidate is probed for existence). Every candidate's version is
+therefore unknown, so candidates keep the effective source order and fall back along
+it; the ranking cache (with `metadata_ttl`) can hold only that unknown-version ranking.
 
 The web UI groups cached releases by parsing archive filenames with a local
 adaptation of `CPAN::DistnameInfo`. It supports modern `Dist-1.23` names and
@@ -916,7 +957,7 @@ under a minimum release age, a young release (one with only a git source include
 | Feature | Status | Notes |
 |---------|--------|-------|
 | Repository root (`/composer/packages.json`) | Full | Generated by NORA: `metadata-url` and the `security-advisories` `api-url` name NORA. With no upstream configured it also lists the hosted packages (`available-packages`) |
-| Package metadata (`p2/{vendor}/{package}.json`, `…~dev.json`) | Full | Tagged versions and branch versions in separate files, as Composer asks for them; `Last-Modified` and `ETag` describe the document NORA serves (dated no earlier than the configuration that shapes it, so a restart or a curation reload makes clients fetch it once more); a matching `If-Modified-Since` or `If-None-Match` answers 304; with several upstreams in `order` mode, a 404 only when every one said so (502 when one failed) |
+| Package metadata (`p2/{vendor}/{package}.json`, `…~dev.json`) | Full | Tagged versions and branch versions in separate files, as Composer asks for them; `Last-Modified` and `ETag` describe the document NORA serves (dated no earlier than the configuration that shapes it, so a restart or a curation reload makes clients fetch it once more); a matching `If-Modified-Since` or `If-None-Match` answers 304; with several upstreams, a 404 only when every one said so (502 when one failed) |
 | Archive download (`dists/{vendor}/{package}/{version}/{reference}.{type}`) | Full | Hosted or cached; `Range` supported (206) |
 | Security advisories (`GET`/`POST /composer/api/security-advisories/`) | Full | `composer audit`: forwarded to the upstream's advisories API (Packagist: `packagist.org/api/security-advisories/`); a hosted or internal name is never forwarded; at most 1000 distinct names per query (413 above; Composer sends 500 at a time); an upstream whose `packages.json` cannot be read, or is not a repository root, answers 502, never an empty result, as does one that offers advisories in its metadata only (no `api-url`); a query looks up only the names it asks about, whatever the registry holds; anonymous-read eligible, as `npm audit` is |
 | Publish (`PUT /composer/packages/upload/{vendor}/{package}/{version}`) | Full | The zip is the request body; versions are immutable (409); a 201 means the version is listed — when the listing cannot be stored the upload fails (500) and can be retried; when the store cannot confirm whether it was stored, 503 and the version is kept (a retry may get 409) |
@@ -958,8 +999,7 @@ Configuration, `[composer]` / `NORA_COMPOSER_*`:
 | `enabled` | `NORA_COMPOSER_ENABLED` | `false` | Opt-in; `all` includes it |
 | `proxy` | `NORA_COMPOSER_PROXY` | `https://repo.packagist.org` | Upstream Composer repository; empty serves hosted packages only |
 | `proxy_auth` | `NORA_COMPOSER_PROXY_AUTH` | — | `user:pass`, HTTP Basic, sent only to that upstream's origin |
-| `proxies` | `NORA_COMPOSER_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); replaces `proxy`; in `order` mode the first that has a package serves it, `highest_version` ranks them (see below) |
-| `upstream_selection` | `NORA_COMPOSER_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_COMPOSER_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); replaces `proxy`; the source ranking picks the upstream whose package document lists the highest version (see below) |
 | `proxy_timeout` | `NORA_COMPOSER_PROXY_TIMEOUT` | `30` | Seconds |
 | `metadata_ttl` | `NORA_COMPOSER_METADATA_TTL` | `300` | Seconds a cached upstream document is served before it is revalidated |
 | `serve_stale` | `NORA_COMPOSER_SERVE_STALE` | `true` | Serve the cached document when the upstream fails |
@@ -969,12 +1009,12 @@ Configuration, `[composer]` / `NORA_COMPOSER_*`:
 
 ### Proxy cache and freshness
 
-- **Version source and selection.** A candidate's version is the highest `version` its
+- **Version source.** A candidate's version is the highest `version` its
   package document (`p2/{vendor}/{package}.json`) lists; the probe reads that
-  document at the upstream's `metadata-url` (or `{upstream}/p2/…` without one). In
-  `highest_version` the `p2` document comes from the ranked upstream that answers
-  (not merged across upstreams), an archive download follows the ranking, and the
-  ranking cache follows `metadata_ttl` (a non-positive value caches no ranking).
+  document at the upstream's `metadata-url` (or `{upstream}/p2/…` without one). The
+  `p2` document comes from the ranked upstream that answers (not merged across
+  upstreams), an archive download follows the ranking, and the ranking cache follows
+  `metadata_ttl` (a non-positive value caches no ranking).
 - NORA reads each upstream's `metadata-url` and advisories `api-url` from its `packages.json` (kept for
   `metadata_ttl`); without a `metadata-url` it asks `{upstream}/p2/%package%.json`.
 - A package's `p2` document is cached as the upstream sent it and served with every `dist.url`
@@ -1045,25 +1085,23 @@ against a fixture Hub in the live Hub's shapes, and with 2.1.1 against huggingfa
 file, an LFS file of a Xet-backed repo, a legacy repo id (`gpt2`), revisions `refs/pr/N` and a
 commit, every request through NORA.
 
-### Upstreams and selection
+### Upstreams and sources
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
 | `proxy` | `NORA_HF_PROXY` | `https://huggingface.co` | Legacy single upstream; used only when `proxies` is empty; empty disables the upstream |
-| `proxies` | `NORA_HF_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy` |
-| `upstream_selection` | `NORA_HF_UPSTREAM_SELECTION` | `order` | `order` or `highest_version` |
+| `proxies` | `NORA_HF_PROXIES` | — | Ordered upstreams, each a URL or `{ url, auth, name, ignore_version, explicit }` (variable: `url\|user:pass,url2`); non-empty replaces `proxy` |
 
 **No upstream credentials.** The `auth` of an `hf.proxies` entry is ignored: the Hub
 proxy serves public repositories only and sends no credential to any upstream (nor a
 client's token or cookie). The field is still parsed and validated like any other
 `proxies` list, but configuring a credential there has no effect.
 
-**Version source.** There is no version list: in `highest_version` each candidate is
-probed for the repository's existence with `HEAD {upstream}/api/models/{repo}`. An
-existing repository (2xx or a redirect) ranks as unknown; a 404 or a failed probe is
-excluded. All existing candidates are unknown, so they keep the configured order and
-fall back along it. The ranking cache lives for 60 s and an empty ranking for 30 s
-(HF has no `metadata_ttl`).
+**Version source.** There is no version list: each candidate is probed for the
+repository's existence with `HEAD {upstream}/api/models/{repo}`. An existing repository
+(2xx or a redirect) ranks as unknown; a 404 or a failed probe is excluded. All existing
+candidates are unknown, so they keep the effective source order and fall back along it.
+The ranking cache lives for 60 s and an empty ranking for 30 s (HF has no `metadata_ttl`).
 
 ### Proxy cache and freshness
 

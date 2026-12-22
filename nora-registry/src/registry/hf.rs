@@ -35,8 +35,9 @@ use crate::registry::{
     circuit_open_response, nora_base_url, record_origin, ProxyError, TempFileGuard,
 };
 use crate::registry_type::RegistryType;
+use crate::sources::candidates_for_config;
 use crate::storage::Storage;
-use crate::upstream_select::{rank_upstreams, ProbeOutcome, UpstreamSelection};
+use crate::upstream_select::{rank_candidates, ProbeOutcome, RankCandidate};
 use crate::validation::validate_storage_key;
 use crate::AppState;
 use axum::body::Bytes;
@@ -174,7 +175,7 @@ pub fn routes() -> Router<AppState> {
 /// `GET /hf/api/models/{...}`: forwarded as the client encoded it, answered without Xet.
 async fn models_api(State(state): State<AppState>, uri: Uri) -> Response {
     let upstreams = hf_upstreams(&state);
-    if upstreams.is_empty() {
+    if !hf_has_usable_upstreams(&upstreams) {
         return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
     }
     let rest = uri
@@ -182,7 +183,10 @@ async fn models_api(State(state): State<AppState>, uri: Uri) -> Response {
         .strip_prefix("/hf/api/models/")
         .unwrap_or_default();
     // Validate the path before any upstream is asked.
-    match models_api_upstream(&upstreams[0], rest, uri.query()) {
+    let Some(first_upstream) = upstreams.iter().find(|up| !up.is_empty()) else {
+        return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
+    };
+    match models_api_upstream(first_upstream, rest, uri.query()) {
         Ok(_) => {}
         Err(Refusal::XetRoute) => {
             // NORA never advertises Xet, so a token request means Xet metadata reached the
@@ -202,6 +206,9 @@ async fn models_api(State(state): State<AppState>, uri: Uri) -> Response {
         Ok(ranked) => ranked,
         Err(_) => return error_response(StatusCode::BAD_GATEWAY, UPSTREAM_FAILED),
     };
+    if ranked.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
+    }
     let timeout = Duration::from_secs(state.config.hf.proxy_timeout);
     let mut miss = HfMiss::default();
     for index in ranked {
@@ -297,7 +304,7 @@ async fn files(
         }
     };
     let upstreams = hf_upstreams(&state);
-    if upstreams.is_empty() {
+    if !hf_has_usable_upstreams(&upstreams) {
         return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
     }
     let repo = percent_encoding::percent_decode_str(file.repo)
@@ -320,6 +327,9 @@ async fn files(
         Ok(ranked) => ranked,
         Err(_) => return error_response(StatusCode::BAD_GATEWAY, FILE_UPSTREAM_FAILED),
     };
+    if ranked.is_empty() {
+        return error_response(StatusCode::NOT_FOUND, NO_UPSTREAM);
+    }
     let ordered_bases: Vec<&String> = ranked
         .iter()
         .filter_map(|index| upstreams.get(*index))
@@ -362,10 +372,6 @@ async fn files(
     // decide one twice (each decision is counted, and audit logs each).
     let mut admitted = Vec::new();
     let cache_repo = (method == Method::GET).then_some(repo.as_str());
-    let record_provenance = state
-        .config
-        .upstream_selection_of(RegistryType::HuggingFace)
-        == UpstreamSelection::HighestVersion;
     let stall = Duration::from_secs(state.config.hf.proxy_timeout);
     let mut miss = HfMiss::default();
     for upstream in &ordered_bases {
@@ -433,7 +439,7 @@ async fn files(
                         .log(AuditEntry::new("proxy_fetch", "proxy", "", "hf", ""));
                     // A range is part of a file: passed through, never stored.
                     if status == StatusCode::OK && range.is_none() {
-                        let origin = record_provenance.then_some(upstream.as_str());
+                        let origin = Some(upstream.as_str());
                         fill = plan_fill_with_origin(&state, &repo, &meta, body.as_ref(), origin)
                             .await;
                     }
@@ -1736,8 +1742,8 @@ async fn datasets() -> Response {
     error_response(StatusCode::NOT_IMPLEMENTED, DATASETS_NOT_IMPLEMENTED)
 }
 
-/// The configured upstreams in precedence order, without trailing slashes; empty entries are
-/// dropped. An empty list means NORA contacts no one.
+/// The configured upstreams in written order, without trailing slashes (indices match the
+/// format's effective upstream list). Blank entries are never contacted.
 fn hf_upstreams(state: &AppState) -> Vec<String> {
     state
         .config
@@ -1745,8 +1751,12 @@ fn hf_upstreams(state: &AppState) -> Vec<String> {
         .upstreams()
         .into_iter()
         .map(|entry| entry.url().trim_end_matches('/').to_string())
-        .filter(|url| !url.is_empty())
         .collect()
+}
+
+/// Whether at least one configured upstream has a non-blank URL.
+fn hf_has_usable_upstreams(upstreams: &[String]) -> bool {
+    upstreams.iter().any(|url| !url.trim().is_empty())
 }
 
 /// A recorded upstream refusal for a request that tried several upstreams.
@@ -1870,26 +1880,70 @@ async fn probe_repo_exists(
     }
 }
 
-/// The configured upstream indices in fetch order for `coordinate` (a repository). In `order`
-/// mode, and with at most one upstream, this asks no upstream and returns the written order.
+/// The candidate upstream indices in fetch order for `coordinate` (a repository) under the
+/// anchored source model. Returns indices into `upstreams`; empty means no candidate remains.
 async fn rank_hf_upstreams(
     state: &AppState,
     coordinate: &str,
     probe_repo: &str,
     upstreams: &[String],
 ) -> Result<Vec<usize>, crate::upstream_client::UpstreamError> {
-    let urls: Vec<&str> = upstreams.iter().map(String::as_str).collect();
+    let sources = candidates_for_config(&state.config, RegistryType::HuggingFace, coordinate);
+    let candidate_indices: Vec<Option<usize>> = sources
+        .iter()
+        .map(|source| {
+            source.upstream_index.filter(|&index| {
+                upstreams
+                    .get(index)
+                    .is_some_and(|url| !url.trim().is_empty())
+            })
+        })
+        .collect();
+    let present: Vec<usize> = candidate_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, index)| index.map(|_| i))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    if present.len() == 1 {
+        // One candidate: skip the repository probe; the fetch itself reports its outcome.
+        return Ok(present
+            .iter()
+            .filter_map(|&i| candidate_indices[i])
+            .collect());
+    }
+    let cand_urls: Vec<Option<String>> = candidate_indices
+        .iter()
+        .map(|index| index.map(|i| upstreams[i].clone()))
+        .collect();
+    let cands: Vec<RankCandidate<'_>> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| RankCandidate {
+            name: &source.name,
+            url: cand_urls[i].as_deref(),
+            anchor: source.ignore_version || source.local,
+        })
+        .collect();
     let ttl = hf_rank_ttl();
     let negative_ttl = ttl.min(Duration::from_secs(30));
-    let ranked = rank_upstreams(
+    let ranked = rank_candidates(
         state,
         RegistryType::HuggingFace,
         coordinate,
-        &urls,
+        &cands,
+        false,
         ttl,
         negative_ttl,
         |index, _url| {
-            let base = upstreams.get(index).cloned();
+            let base = candidate_indices
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|raw| upstreams.get(raw))
+                .cloned();
             let repo = probe_repo.to_string();
             async move {
                 let Some(base) = base else {
@@ -1900,10 +1954,11 @@ async fn rank_hf_upstreams(
         },
     )
     .await?;
-    if ranked.is_empty() {
-        return Ok((0..upstreams.len()).collect());
-    }
-    Ok(ranked)
+    let selected = if ranked.is_empty() { present } else { ranked };
+    Ok(selected
+        .into_iter()
+        .filter_map(|candidate| candidate_indices.get(candidate).copied().flatten())
+        .collect())
 }
 
 /// The repository part of a models API path as the client encoded it: the first one or two
@@ -6063,16 +6118,38 @@ mod tests {
             .collect()
     }
 
-    fn hf_proxies_ctx(urls: Vec<String>, highest: bool) -> TestContext {
+    fn hf_proxies_ctx(urls: Vec<String>, _highest: bool) -> TestContext {
         create_test_context_with_config(move |cfg| {
             cfg.hf.enabled = true;
             cfg.hf.proxy = None;
             cfg.hf.proxies = hf_proxy_entries(urls);
-            cfg.hf.upstream_selection = if highest {
-                UpstreamSelection::HighestVersion
-            } else {
-                UpstreamSelection::Order
-            };
+        })
+    }
+
+    fn hf_named(
+        server: &MockServer,
+        name: &str,
+        ignore_version: bool,
+        explicit: bool,
+    ) -> crate::config::ProxyEntry {
+        crate::config::ProxyEntry::Full(crate::config::Proxy {
+            url: server.uri(),
+            name: Some(name.to_string()),
+            ignore_version,
+            explicit,
+            ..Default::default()
+        })
+    }
+
+    fn hf_ctx_with_proxies(
+        entries: Vec<crate::config::ProxyEntry>,
+        rules: Vec<crate::config::PackageSourceRule>,
+    ) -> TestContext {
+        create_test_context_with_config(move |cfg| {
+            cfg.hf.enabled = true;
+            cfg.hf.proxy = None;
+            cfg.hf.proxies = entries;
+            cfg.hf.package_sources = rules;
         })
     }
 
@@ -6244,20 +6321,144 @@ mod tests {
     /// `order` mode asks no probe and serves the first upstream; only a failed first upstream
     /// falls back, along the written order.
     #[tokio::test]
-    async fn hf_order_mode_makes_no_probe_and_falls_back_in_written_order() {
+    async fn hf_ignore_version_sources_keep_written_order() {
         let (a, b) = (MockServer::start().await, MockServer::start().await);
+        mount_hf_probe(&a, "org/model", 200).await;
+        mount_hf_probe(&b, "org/model", 200).await;
         mount_hf_metadata(&a, "org/model", 404, json!({})).await;
         mount_hf_metadata(&b, "org/model", 200, json!({"marker": "b-order-fallback"})).await;
-        let (a_url, b_url) = (a.uri(), b.uri());
-        let ctx = hf_proxies_ctx(vec![a_url, b_url], false);
+        let ctx = hf_ctx_with_proxies(
+            vec![
+                hf_named(&a, "alpha", true, false),
+                hf_named(&b, "beta", true, false),
+            ],
+            Vec::new(),
+        );
         let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains("b-order-fallback"));
+        // Both anchors are probed for availability, then the written order tries a first.
         for server in [&a, &b] {
             let requests = server.received_requests().await.unwrap();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests.iter().filter(|r| r.method == "HEAD").count(), 1);
+            assert_eq!(requests.iter().filter(|r| r.method == "GET").count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn hf_package_sources_limits_probing_and_serving() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a, &b] {
+            mount_hf_probe(server, "org/model", 200).await;
+        }
+        mount_hf_metadata(&a, "org/model", 200, json!({"marker": "a"})).await;
+        mount_hf_metadata(&b, "org/model", 200, json!({"marker": "b"})).await;
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "org/model".to_string(),
+            sources: vec!["beta".to_string()],
+        }];
+        let ctx = hf_ctx_with_proxies(
+            vec![
+                hf_named(&a, "alpha", false, false),
+                hf_named(&b, "beta", false, false),
+            ],
+            rules,
+        );
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains(r#""b""#));
+        assert!(a.received_requests().await.unwrap_or_default().is_empty());
+        assert!(!b.received_requests().await.unwrap_or_default().is_empty());
+
+        let (a2, b2) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a2, &b2] {
+            mount_hf_probe(server, "org/model", 200).await;
+            mount_hf_metadata(server, "org/model", 200, json!({"marker": "x"})).await;
+        }
+        let local_only = vec![crate::config::PackageSourceRule {
+            pattern: "org/*".to_string(),
+            sources: vec!["local".to_string()],
+        }];
+        let ctx = hf_ctx_with_proxies(
+            vec![
+                hf_named(&a2, "alpha", false, false),
+                hf_named(&b2, "beta", false, false),
+            ],
+            local_only,
+        );
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+        assert!(b2.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hf_explicit_source_only_asked_when_named() {
+        let (a, b) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a, &b] {
+            mount_hf_probe(server, "org/model", 200).await;
+        }
+        mount_hf_metadata(&a, "org/model", 200, json!({"marker": "a"})).await;
+        mount_hf_metadata(&b, "org/model", 200, json!({"marker": "b"})).await;
+        let ctx = hf_ctx_with_proxies(
+            vec![
+                hf_named(&a, "alpha", false, false),
+                hf_named(&b, "private", false, true),
+            ],
+            Vec::new(),
+        );
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains(r#""a""#));
+        assert!(b.received_requests().await.unwrap_or_default().is_empty());
+
+        let (a2, b2) = (MockServer::start().await, MockServer::start().await);
+        for server in [&a2, &b2] {
+            mount_hf_probe(server, "org/model", 200).await;
+        }
+        mount_hf_metadata(&a2, "org/model", 200, json!({"marker": "a"})).await;
+        mount_hf_metadata(&b2, "org/model", 200, json!({"marker": "b"})).await;
+        let rules = vec![crate::config::PackageSourceRule {
+            pattern: "org/*".to_string(),
+            sources: vec!["private".to_string()],
+        }];
+        let ctx = hf_ctx_with_proxies(
+            vec![
+                hf_named(&a2, "alpha", false, false),
+                hf_named(&b2, "private", false, true),
+            ],
+            rules,
+        );
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains(r#""b""#));
+        assert!(a2.received_requests().await.unwrap_or_default().is_empty());
+        assert!(!b2.received_requests().await.unwrap_or_default().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hf_ignore_version_anchor_stays_fixed_when_earlier_source_is_missing() {
+        let (a, b, c) = (
+            MockServer::start().await,
+            MockServer::start().await,
+            MockServer::start().await,
+        );
+        mount_hf_probe(&a, "org/model", 404).await;
+        mount_hf_probe(&b, "org/model", 200).await;
+        mount_hf_probe(&c, "org/model", 200).await;
+        mount_hf_metadata(&b, "org/model", 200, json!({"marker": "anchor"})).await;
+        mount_hf_metadata(&c, "org/model", 200, json!({"marker": "gamma"})).await;
+        let ctx = hf_ctx_with_proxies(
+            vec![
+                hf_named(&a, "alpha", false, false),
+                hf_named(&b, "beta", true, false),
+                hf_named(&c, "gamma", false, false),
+            ],
+            Vec::new(),
+        );
+        let resp = send(&ctx.app, Method::GET, "/hf/api/models/org/model", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body_bytes(resp).await).contains(r#""anchor""#));
     }
 
     /// Hugging Face stays public-only: no credential configured on an upstream entry and no
@@ -6278,13 +6479,14 @@ mod tests {
                 crate::config::ProxyEntry::Full(crate::config::Proxy {
                     url: a_url.clone(),
                     auth: Some(ProtectedString::from("user:a")),
+                    ..Default::default()
                 }),
                 crate::config::ProxyEntry::Full(crate::config::Proxy {
                     url: b_url.clone(),
                     auth: Some(ProtectedString::from("user:b")),
+                    ..Default::default()
                 }),
             ];
-            cfg.hf.upstream_selection = UpstreamSelection::HighestVersion;
         });
         let resp = send_with_headers(
             &ctx.app,

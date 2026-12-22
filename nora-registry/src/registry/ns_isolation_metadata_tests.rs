@@ -635,6 +635,7 @@ async fn docker_internal_manifest_miss_get_404_not_403() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
     });
     // A tag that does not exist yet in a hosted internal namespace (docker push pre-flight).
@@ -670,6 +671,7 @@ async fn docker_internal_manifest_miss_head_404_not_403() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
     });
     // The HEAD probe docker issues before pushing a new tag — 403 here is fatal to the client.
@@ -699,6 +701,7 @@ async fn docker_internal_referrers_tag_miss_head_404() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
     });
     // OCI referrers fallback tag (sha256-<digest>) for a hosted image with no attestations:
@@ -729,6 +732,7 @@ async fn docker_internal_blob_miss_get_404_and_head_agrees() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
     });
     let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
@@ -955,6 +959,7 @@ async fn an_internal_name_never_reaches_a_recording_upstream_dates_included() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            ..Default::default()
         }];
     });
     // Terraform metadata cached before the namespace became internal still names an upstream
