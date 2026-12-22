@@ -203,6 +203,10 @@ pub fn routes() -> Router<AppState> {
                 .route(
                     "/api/ui/upstreams/{format}/rules/{index}/delete",
                     post(settings::upstreams_rule_delete),
+                )
+                .route(
+                    "/api/ui/upstreams/{format}/rules/{index}/update",
+                    post(settings::upstreams_rule_update),
                 ),
         )
         // Static assets (embedded)

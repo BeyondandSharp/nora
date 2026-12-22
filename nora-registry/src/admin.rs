@@ -14,7 +14,7 @@ use axum::{
     extract::{rejection::JsonRejection, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -60,7 +60,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/admin/upstreams/{format}/rules/{index}",
-            delete(admin_remove_package_rule),
+            put(admin_update_package_rule).delete(admin_remove_package_rule),
         )
         .route(
             "/api/v1/admin/upstreams/{format}/{index}",
@@ -617,6 +617,28 @@ async fn admin_remove_package_rule(
     Ok(Json(applied))
 }
 
+async fn admin_update_package_rule(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((format_raw, index_raw)): Path<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<settings::Applied>, SettingsError> {
+    let format = parse_format(&format_raw)?;
+    let index = parse_index(&index_raw)?;
+    let body = json_body(body)?;
+    let object = body_object(&body)?;
+    let (pattern, sources) = body_rule(object)?;
+    let applied = settings::update_package_rule(&state, format, index, &pattern, &sources).await?;
+    state.audit.log(AuditEntry::new(
+        "package_rule_update",
+        &user.0,
+        "",
+        format.as_str(),
+        &format!("index={index}"),
+    ));
+    Ok(Json(applied))
+}
+
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)]
 mod tests {
@@ -1029,9 +1051,19 @@ mod tests {
                 "{}",
             ),
             (
+                Method::PUT,
+                "/api/v1/admin/upstreams/notaformat/rules/0",
+                "{}",
+            ),
+            (
                 Method::DELETE,
                 "/api/v1/admin/upstreams/npm/rules/notanumber",
                 "",
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/upstreams/npm/rules/notanumber",
+                "{}",
             ),
         ] {
             let resp = send_with_headers(
@@ -1157,6 +1189,37 @@ mod tests {
             vec!["local", "alpha"]
         );
 
+        let resp = json_request(
+            Method::PUT,
+            "/api/v1/admin/upstreams/cargo/rules/0",
+            r#"{"pattern":"bar/*","sources":["local"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(saved.cargo.package_sources.len(), 1);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "bar/*");
+        assert_eq!(saved.cargo.package_sources[0].sources, vec!["local"]);
+
+        let resp = json_request(
+            Method::PUT,
+            "/api/v1/admin/upstreams/cargo/rules/9",
+            r#"{"pattern":"*","sources":["local"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = json_request(
+            Method::PUT,
+            "/api/v1/admin/upstreams/cargo/rules/0",
+            r#"{"pattern":"x/*","sources":["ghost"]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
+            .expect("saved config");
+        assert_eq!(saved.cargo.package_sources[0].pattern, "bar/*");
+
         let resp = json_request(Method::DELETE, "/api/v1/admin/upstreams/cargo/rules/0", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let saved = crate::config::Config::try_load_from(Some(path.display().to_string()))
@@ -1220,6 +1283,11 @@ mod tests {
             (
                 Method::POST,
                 "/api/v1/admin/upstreams/cargo/rules",
+                r#"{"pattern":"*","sources":["local"]}"#,
+            ),
+            (
+                Method::PUT,
+                "/api/v1/admin/upstreams/cargo/rules/0",
                 r#"{"pattern":"*","sources":["local"]}"#,
             ),
             (Method::DELETE, "/api/v1/admin/upstreams/cargo/rules/0", ""),

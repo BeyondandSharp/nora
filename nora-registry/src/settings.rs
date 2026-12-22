@@ -4203,23 +4203,7 @@ pub(crate) async fn add_package_rule(
     ensure_rule_format(format)?;
     let _guard = write_lock();
     reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
-    let pattern = pattern.trim().to_string();
-    let sources: Vec<String> = sources.iter().map(|name| name.trim().to_string()).collect();
-    if pattern.is_empty() {
-        return Err(SettingsError::Invalid(vec![
-            "pattern must not be empty".to_string()
-        ]));
-    }
-    if sources.is_empty() {
-        return Err(SettingsError::Invalid(vec![
-            "sources must not be empty".to_string()
-        ]));
-    }
-    if sources.iter().any(String::is_empty) {
-        return Err(SettingsError::Invalid(vec![
-            "sources must not contain empty source names".to_string(),
-        ]));
-    }
+    let (pattern, sources) = normalize_rule_inputs(pattern, sources)?;
     let (path, existing, mut doc) = read_for_upstream_write(format)?;
     let Some(table_key) = format_table_key(format) else {
         return Err(unsupported_upstreams(format));
@@ -4249,6 +4233,128 @@ pub(crate) async fn add_package_rule(
         let mut rules = package_sources_of(&old_cfg, format).to_vec();
         rules.push(PackageSourceRule { pattern, sources });
         write_package_rules(&mut doc, format, &rules)?;
+    }
+    finish_upstream_write(&path, &existing, &doc)
+}
+
+fn normalize_rule_inputs(
+    pattern: &str,
+    sources: &[String],
+) -> Result<(String, Vec<String>), SettingsError> {
+    let pattern = pattern.trim().to_string();
+    let sources: Vec<String> = sources.iter().map(|name| name.trim().to_string()).collect();
+    if pattern.is_empty() {
+        return Err(SettingsError::Invalid(vec![
+            "pattern must not be empty".to_string()
+        ]));
+    }
+    if sources.is_empty() {
+        return Err(SettingsError::Invalid(vec![
+            "sources must not be empty".to_string()
+        ]));
+    }
+    if sources.iter().any(String::is_empty) {
+        return Err(SettingsError::Invalid(vec![
+            "sources must not contain empty source names".to_string(),
+        ]));
+    }
+    Ok((pattern, sources))
+}
+
+fn set_inline_rule_value(inline: &mut InlineTable, key: &str, value: TomlValue) {
+    if let Some(existing) = inline.get_mut(key) {
+        let decor = existing.decor().clone();
+        let mut new_value = value;
+        *new_value.decor_mut() = decor;
+        *existing = new_value;
+    } else {
+        inline.insert(key.to_string(), value);
+    }
+}
+
+/// Replace the package_sources rule at `index` with `pattern` and `sources`, keeping
+/// comments, layout and any unknown keys of the surrounding configuration and rule entries.
+pub(crate) async fn update_package_rule(
+    state: &AppState,
+    format: RegistryType,
+    index: usize,
+    pattern: &str,
+    sources: &[String],
+) -> Result<Applied, SettingsError> {
+    let _ = state;
+    ensure_rule_format(format)?;
+    let _guard = write_lock();
+    reject_env_override(upstream_list_key(format), proxies_env_vars(format))?;
+    let (pattern, sources) = normalize_rule_inputs(pattern, sources)?;
+    let (path, existing, mut doc) = read_for_upstream_write(format)?;
+    let old_cfg = parse_config_from_doc(&doc)?;
+    let len = package_sources_of(&old_cfg, format).len();
+    if index >= len {
+        return Err(SettingsError::NotFound(format!(
+            "package rule index {index} is out of range (there are {len} rules)"
+        )));
+    }
+    let Some(table_key) = format_table_key(format) else {
+        return Err(unsupported_upstreams(format));
+    };
+    {
+        let Some(table) = doc
+            .as_table_mut()
+            .get_mut(table_key)
+            .and_then(|item| match item {
+                Item::Table(table) => Some(table),
+                _ => None,
+            })
+        else {
+            return Err(SettingsError::NotFound(format!(
+                "package rule index {index} is out of range (there are {len} rules)"
+            )));
+        };
+        let Some(item) = table.get_mut("package_sources") else {
+            return Err(SettingsError::NotFound(format!(
+                "package rule index {index} is out of range (there are {len} rules)"
+            )));
+        };
+        match item {
+            Item::ArrayOfTables(tables) => {
+                if index >= tables.len() {
+                    return Err(SettingsError::NotFound(format!(
+                        "package rule index {index} is out of range (there are {} rules)",
+                        tables.len()
+                    )));
+                }
+                if let Some(rule) = tables.get_mut(index) {
+                    set_table_entry(rule, "pattern", Item::Value(TomlValue::from(pattern)));
+                    set_table_entry(rule, "sources", Item::Value(string_array(&sources)));
+                }
+            }
+            Item::Value(TomlValue::Array(array)) => {
+                if index >= array.len() {
+                    return Err(SettingsError::NotFound(format!(
+                        "package rule index {index} is out of range (there are {} rules)",
+                        array.len()
+                    )));
+                }
+                if let Some(slot) = array.get_mut(index) {
+                    match slot {
+                        TomlValue::InlineTable(inline) => {
+                            set_inline_rule_value(inline, "pattern", TomlValue::from(pattern));
+                            set_inline_rule_value(inline, "sources", string_array(&sources));
+                        }
+                        _ => {
+                            return Err(SettingsError::Invalid(vec![
+                                "package_sources entry is not a valid rule".to_string(),
+                            ]));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(SettingsError::Invalid(vec![
+                    "package_sources in the configuration file is not a list".to_string(),
+                ]));
+            }
+        }
     }
     finish_upstream_write(&path, &existing, &doc)
 }
@@ -4784,6 +4890,20 @@ mod tests {
         let err = add_package_rule(&ctx.state, RegistryType::Cargo, "*", &["local".to_string()])
             .await
             .expect_err("env override");
+        assert!(matches!(
+            err,
+            SettingsError::EnvOverridden { ref key, ref env }
+                if key == "cargo.proxies" && env == "NORA_CARGO_PROXIES"
+        ));
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            0,
+            "*",
+            &["local".to_string()],
+        )
+        .await
+        .expect_err("env override");
         assert!(matches!(
             err,
             SettingsError::EnvOverridden { ref key, ref env }
@@ -6566,6 +6686,33 @@ mod tests {
         assert_eq!(view.rules[1].index, 1);
         assert_eq!(view.rules[1].pattern, "*");
 
+        // Updating an existing array-of-tables rule rewrites it in place and keeps comments.
+        let applied = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            0,
+            "updated/*",
+            &["local".to_string()],
+        )
+        .await
+        .expect("update array-of-tables rule");
+        assert!(applied.restart_required);
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.package_sources.len(), 2);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "updated/*");
+        assert_eq!(saved.cargo.package_sources[0].sources, vec!["local"]);
+        assert_eq!(saved.cargo.package_sources[1].pattern, "*");
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains("# rules comment"), "{written}");
+        assert_eq!(
+            written.matches("[[cargo.package_sources]]").count(),
+            2,
+            "{written}"
+        );
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.rules[0].pattern, "updated/*");
+        assert_eq!(view.rules[0].sources, vec!["local"]);
+
         remove_package_rule(&ctx.state, RegistryType::Cargo, 0)
             .await
             .expect("remove rule");
@@ -6617,6 +6764,136 @@ mod tests {
             .await
             .expect_err("rpm has no rules");
         assert_eq!(err.status(), 422);
+
+        let before = fs::read_to_string(&path).expect("read");
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            5,
+            "x/*",
+            &["local".to_string()],
+        )
+        .await
+        .expect_err("update out of range");
+        assert_eq!(err.status(), 404);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            0,
+            "   ",
+            &["local".to_string()],
+        )
+        .await
+        .expect_err("update empty pattern");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            0,
+            "x/*",
+            &["ghost".to_string()],
+        )
+        .await
+        .expect_err("update unknown source");
+        assert_eq!(err.status(), 422);
+        assert!(
+            err.errors()
+                .iter()
+                .any(|error| error.contains("unknown source name")),
+            "{:?}",
+            err.errors()
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = update_package_rule(&ctx.state, RegistryType::Cargo, 0, "x/*", &[])
+            .await
+            .expect_err("update empty sources");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Rpm,
+            0,
+            "*",
+            &["local".to_string()],
+        )
+        .await
+        .expect_err("rpm has no rules");
+        assert_eq!(err.status(), 422);
+    }
+
+    #[tokio::test]
+    async fn update_package_rule_handles_inline_arrays_and_preserves_file() {
+        let _lock = crate::test_env::env_lock();
+        let _strict = EnvGuard::unset("NORA_CONFIG_STRICT");
+        let content = [
+            "# inline rules comment",
+            "[cargo]",
+            "# keep key comment",
+            "legacy_note = \"keep me\"",
+            "proxies = [\"https://a.example\"]",
+            "package_sources = [",
+            "  # first inline rule",
+            "  { pattern = \"foo/*\", sources = [\"local\"] },",
+            "  { pattern = \"bar/*\", sources = [\"a.example\"] },",
+            "]",
+        ]
+        .join("\n");
+        let (_dir, path) = config_dir(&content);
+        let _path_env = EnvGuard::set("NORA_CONFIG_PATH", &path_string(&path));
+        let ctx = context_for_file(&path);
+        let applied = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            0,
+            "foo/**",
+            &["local".to_string(), "a.example".to_string()],
+        )
+        .await
+        .expect("update inline rule");
+        assert!(applied.restart_required);
+        let saved = saved_config(&path);
+        assert_eq!(saved.cargo.package_sources.len(), 2);
+        assert_eq!(saved.cargo.package_sources[0].pattern, "foo/**");
+        assert_eq!(
+            saved.cargo.package_sources[0].sources,
+            vec!["local", "a.example"]
+        );
+        assert_eq!(saved.cargo.package_sources[1].pattern, "bar/*");
+        let written = fs::read_to_string(&path).expect("read");
+        assert!(written.contains("# inline rules comment"), "{written}");
+        assert!(written.contains("# keep key comment"), "{written}");
+        assert!(written.contains("legacy_note = \"keep me\""), "{written}");
+        assert!(written.contains("# first inline rule"), "{written}");
+        assert!(written.contains("package_sources = ["), "{written}");
+        assert!(!written.contains("[[cargo.package_sources]]"), "{written}");
+        let view = upstreams_view(&ctx.state, RegistryType::Cargo).expect("view");
+        assert_eq!(view.rules[0].pattern, "foo/**");
+        assert_eq!(view.rules[0].sources, vec!["local", "a.example"]);
+
+        let before = fs::read_to_string(&path).expect("read");
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            2,
+            "x/*",
+            &["local".to_string()],
+        )
+        .await
+        .expect_err("inline out of range");
+        assert_eq!(err.status(), 404);
+        let err = update_package_rule(
+            &ctx.state,
+            RegistryType::Cargo,
+            1,
+            "x/*",
+            &["ghost".to_string()],
+        )
+        .await
+        .expect_err("inline unknown source");
+        assert_eq!(err.status(), 422);
+        assert_eq!(fs::read_to_string(&path).expect("read"), before);
     }
 
     #[tokio::test]

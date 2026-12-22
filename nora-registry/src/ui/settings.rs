@@ -913,6 +913,45 @@ pub(super) async fn upstreams_rule_add(
     panel_after_result(&state, rt, lang, result)
 }
 
+/// POST /api/ui/upstreams/{format}/rules/{index}/update — replace one package-source rule.
+pub(super) async fn upstreams_rule_update(
+    State(state): State<AppState>,
+    Path((format, index)): Path<(String, usize)>,
+    Query(query): Query<UiSettingsQuery>,
+    headers: HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
+    body: Bytes,
+) -> Response {
+    let pairs = parse_form_pairs(&body);
+    let lang = submit_lang(&pairs, &query, &headers);
+    if let Some(resp) = admin_error(&state, role.as_ref(), lang) {
+        return resp;
+    }
+    let Some(rt) = RegistryType::from_str_opt(&format) else {
+        return format_not_found(&format, lang);
+    };
+    let map = pairs_to_map(&pairs);
+    let pattern = form_last(&map, "pattern")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if pattern.is_empty() {
+        let msg = get_translations(lang)
+            .settings_err_invalid_field
+            .replace("{key}", "pattern");
+        return panel_with_error(&state, rt, lang, &msg, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let sources = collect_name_list(&pairs, "sources");
+    if sources.is_empty() {
+        let msg = get_translations(lang)
+            .settings_err_invalid_field
+            .replace("{key}", "sources");
+        return panel_with_error(&state, rt, lang, &msg, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let result = settings::update_package_rule(&state, rt, index, &pattern, &sources).await;
+    panel_after_result(&state, rt, lang, result)
+}
+
 /// POST /api/ui/upstreams/{format}/rules/{index}/delete — remove one package-source rule.
 pub(super) async fn upstreams_rule_delete(
     State(state): State<AppState>,
@@ -1697,14 +1736,22 @@ fn render_entry_extra(extra: &Value) -> String {
     }
 }
 
+fn compact_badge(class: &str, text: &str) -> String {
+    format!(
+        r##"<span class="px-1.5 py-0.5 text-[10px] leading-none font-medium rounded border {}">{}</span>"##,
+        class,
+        html_escape(text)
+    )
+}
+
 fn credential_badge(has_credentials: bool, t: &Translations) -> String {
     if has_credentials {
-        badge(
+        compact_badge(
             "text-green-400 bg-green-900/30 border-green-800",
             t.upstream_has_credentials,
         )
     } else {
-        badge(
+        compact_badge(
             "text-slate-400 bg-slate-800 border-slate-600",
             t.upstream_no_credentials,
         )
@@ -1714,13 +1761,13 @@ fn credential_badge(has_credentials: bool, t: &Translations) -> String {
 fn flag_badges(ignore_version: bool, explicit: bool, t: &Translations) -> String {
     let mut out = String::new();
     if ignore_version {
-        out.push_str(&badge(
+        out.push_str(&compact_badge(
             "text-sky-400 bg-sky-900/30 border-sky-800",
             t.upstream_ignore_version,
         ));
     }
     if explicit {
-        out.push_str(&badge(
+        out.push_str(&compact_badge(
             "text-purple-400 bg-purple-900/30 border-purple-800",
             t.upstream_explicit,
         ));
@@ -1734,6 +1781,11 @@ fn is_repo_format(format: &str) -> bool {
         Some(RegistryType::Rpm | RegistryType::Deb)
     )
 }
+
+const EDIT_BUTTON_CLASS: &str = "px-2 py-1 text-xs font-medium text-slate-200 hover:text-white bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded";
+const PRIMARY_BUTTON_CLASS: &str = "px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors";
+const ADD_BUTTON_CLASS: &str = "px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors";
+const SECONDARY_BUTTON_CLASS: &str = "px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-medium rounded-lg transition-colors";
 
 fn source_order_button(
     format: &str,
@@ -1791,40 +1843,96 @@ fn source_delete_button(format: &str, index: usize, lang: Lang, t: &Translations
     )
 }
 
-#[derive(Clone, Copy)]
-struct UpstreamEdit<'a> {
-    format: &'a str,
-    group: Option<&'a str>,
-    index: usize,
-    name: &'a str,
-    ignore_version: bool,
-    explicit: bool,
+fn modal_shell(id: &str, title: &str, close_label: &str, body: &str) -> String {
+    format!(
+        r##"<div id="{id}" class="upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4" data-upstream-modal role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="{id}-title">
+            <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-[#1e293b] border border-slate-600 rounded-lg shadow-lg p-4 md:p-6">
+                <div class="mb-3 flex items-center justify-between gap-2">
+                    <h3 id="{id}-title" class="text-base font-semibold text-slate-200">{title}</h3>
+                    <button type="button" data-close-modal aria-label="{close}" title="{close}" class="px-2 py-1 text-sm leading-none text-slate-400 hover:text-white hover:bg-slate-700 rounded">&times;</button>
+                </div>
+                {body}
+            </div>
+        </div>"##,
+        id = html_escape(id),
+        title = html_escape(title),
+        close = html_escape(close_label),
+        body = body,
+    )
 }
 
-fn render_edit_details(edit: &UpstreamEdit<'_>, lang: Lang, t: &Translations) -> String {
-    let UpstreamEdit {
-        format,
-        group,
-        index,
-        name,
-        ignore_version,
-        explicit,
-    } = *edit;
-    let url = panel_action_url(format, &format!("/{index}/update"), group, lang);
-    let group_input = group
-        .map(|group| {
-            format!(
-                r##"<input type="hidden" name="group" value="{}">"##,
-                html_escape(group)
-            )
-        })
-        .unwrap_or_default();
-    let checked_ignore = if ignore_version { " checked" } else { "" };
-    let checked_explicit = if explicit { " checked" } else { "" };
+fn modal_open_button(modal_id: &str, label: &str, class: &str) -> String {
     format!(
-        r##"<details class="mt-2">
-            <summary class="inline-flex cursor-pointer items-center gap-1 px-2 py-1 text-xs font-medium text-slate-300 hover:text-white bg-slate-700 hover:bg-slate-600 border border-slate-600 rounded">{edit}</summary>
-            <form hx-post="{url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="mt-2 grid gap-3 md:grid-cols-2 bg-slate-900/50 border border-slate-700 rounded-lg p-3">
+        r##"<button type="button" data-open-modal="{}" class="{}">{}</button>"##,
+        html_escape(modal_id),
+        class,
+        html_escape(label)
+    )
+}
+
+fn render_source_info(url: Option<&str>, extra: &Value, t: &Translations) -> String {
+    let url_text = match url {
+        Some(url) => html_escape(url),
+        None => "—".to_string(),
+    };
+    let extra_html = render_entry_extra(extra);
+    let extra_block = if extra_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r##"<div class="mt-1"><div class="text-[11px] text-slate-500">{}</div>{}</div>"##,
+            html_escape(t.upstream_extra),
+            extra_html
+        )
+    };
+    format!(
+        r##"<div class="mb-3 rounded-lg border border-slate-700 bg-slate-900/50 p-3 text-xs text-slate-400">
+            <div><span class="text-slate-500">{url_label}:</span> <span class="font-mono break-all text-slate-300">{url_text}</span></div>
+            {extra_block}
+        </div>"##,
+        url_label = html_escape(t.upstream_url),
+        url_text = url_text,
+        extra_block = extra_block,
+    )
+}
+
+struct SourceEditModal<'a> {
+    modal_id: &'a str,
+    format: &'a str,
+    group: Option<&'a str>,
+    index: Option<usize>,
+    name: &'a str,
+    url: Option<&'a str>,
+    extra: &'a Value,
+    ignore_version: bool,
+    explicit: bool,
+    footer_actions: &'a str,
+}
+
+fn render_source_edit_modal(modal: &SourceEditModal<'_>, lang: Lang, t: &Translations) -> String {
+    let fmt = html_escape(modal.format);
+    let info = render_source_info(modal.url, modal.extra, t);
+    let footer_actions = format!(
+        r##"<div class="flex flex-wrap items-center gap-1">{}</div>"##,
+        modal.footer_actions
+    );
+    let body = if let Some(index) = modal.index {
+        let update_url =
+            panel_action_url(modal.format, &format!("/{index}/update"), modal.group, lang);
+        let group_input = modal
+            .group
+            .map(|group| {
+                format!(
+                    r##"<input type="hidden" name="group" value="{}">"##,
+                    html_escape(group)
+                )
+            })
+            .unwrap_or_default();
+        let checked_ignore = if modal.ignore_version { " checked" } else { "" };
+        let checked_explicit = if modal.explicit { " checked" } else { "" };
+        format!(
+            r##"{info}
+            <form hx-post="{update_url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
                 <input type="hidden" name="lang" value="{lang}">
                 {group_input}
                 <div>
@@ -1835,40 +1943,70 @@ fn render_edit_details(edit: &UpstreamEdit<'_>, lang: Lang, t: &Translations) ->
                     <label class="block text-xs font-medium text-slate-400 mb-1">{auth_label}</label>
                     <input type="password" name="auth" value="" placeholder="{auth_placeholder}" autocomplete="new-password" class="w-full px-3 py-2 bg-slate-800 border border-slate-600 text-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 placeholder-slate-500">
                 </div>
-                <div class="flex flex-wrap items-center gap-4 md:col-span-2">
+                <div class="flex flex-wrap items-center gap-4">
                     <input type="hidden" name="ignore_version" value="false">
                     <label class="inline-flex items-center gap-2 text-sm text-slate-300"><input type="checkbox" name="ignore_version" value="true"{checked_ignore} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{ignore_label}</span></label>
                     <input type="hidden" name="explicit" value="false">
                     <label class="inline-flex items-center gap-2 text-sm text-slate-300"><input type="checkbox" name="explicit" value="true"{checked_explicit} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{explicit_label}</span></label>
                 </div>
-                <div class="flex items-center gap-2 md:col-span-2">
-                    <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors">{save}</button>
-                    <button type="button" onclick="this.closest('details').open=false" class="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-medium rounded-lg transition-colors">{cancel}</button>
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                    <button type="submit" class="{primary}">{save}</button>
+                    <button type="button" data-close-modal class="{secondary}">{cancel}</button>
                 </div>
             </form>
-        </details>"##,
-        edit = html_escape(t.upstream_edit),
-        url = html_escape(&url),
-        fmt = html_escape(format),
-        lang = lang.code(),
-        group_input = group_input,
-        name_label = html_escape(t.upstream_name),
-        name = html_escape(name),
-        auth_label = html_escape(t.upstream_auth),
-        auth_placeholder = html_escape(t.upstream_auth_placeholder),
-        checked_ignore = checked_ignore,
-        ignore_label = html_escape(t.upstream_ignore_version),
-        checked_explicit = checked_explicit,
-        explicit_label = html_escape(t.upstream_explicit),
-        save = html_escape(t.upstream_save),
-        cancel = html_escape(t.upstream_cancel),
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-700 pt-3">{footer_actions}</div>"##,
+            info = info,
+            update_url = html_escape(&update_url),
+            fmt = fmt,
+            lang = lang.code(),
+            group_input = group_input,
+            name_label = html_escape(t.upstream_name),
+            name = html_escape(modal.name),
+            auth_label = html_escape(t.upstream_auth),
+            auth_placeholder = html_escape(t.upstream_auth_placeholder),
+            checked_ignore = checked_ignore,
+            ignore_label = html_escape(t.upstream_ignore_version),
+            checked_explicit = checked_explicit,
+            explicit_label = html_escape(t.upstream_explicit),
+            primary = PRIMARY_BUTTON_CLASS,
+            save = html_escape(t.upstream_save),
+            secondary = SECONDARY_BUTTON_CLASS,
+            cancel = html_escape(t.upstream_cancel),
+            footer_actions = footer_actions,
+        )
+    } else {
+        let local_badge = compact_badge(
+            "text-cyan-400 bg-cyan-900/30 border-cyan-800",
+            t.upstream_local,
+        );
+        format!(
+            r##"{info}
+            <p class="mb-3 flex flex-wrap items-center gap-2 text-sm text-slate-300"><span class="font-semibold">{name}</span>{local_badge}</p>
+            <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-700 pt-3">
+                {footer_actions}
+                <button type="button" data-close-modal class="{secondary}">{cancel}</button>
+            </div>"##,
+            info = info,
+            name = html_escape(modal.name),
+            local_badge = local_badge,
+            footer_actions = footer_actions,
+            secondary = SECONDARY_BUTTON_CLASS,
+            cancel = html_escape(t.upstream_cancel),
+        )
+    };
+    modal_shell(
+        modal.modal_id,
+        t.upstream_edit_title,
+        t.upstream_close,
+        &body,
     )
 }
 
-fn render_add_form(
+fn render_add_modal(
     view: &UpstreamsView,
     format: &str,
     group: Option<&str>,
+    modal_id: &str,
     lang: Lang,
     t: &Translations,
 ) -> String {
@@ -1892,30 +2030,190 @@ fn render_add_form(
             )
         })
         .unwrap_or_default();
-    let heading = match group {
-        Some(group) => format!("{} — {}", t.upstream_add, group),
-        None => t.upstream_add.to_string(),
-    };
-    format!(
-        r##"<div class="upstream-add-form mt-4 pt-4 border-t border-slate-700">
-            <h3 class="text-sm font-semibold text-slate-300 mb-3">{heading}</h3>
-            <form hx-post="/api/ui/upstreams/{fmt}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
-                <input type="hidden" name="lang" value="{lang}">
-                {group_input}
-                {fields}
-                <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">{submit}</button>
-            </form>
-        </div>"##,
-        heading = html_escape(&heading),
+    let group_info = group
+        .map(|group| {
+            format!(
+                r##"<p class="mb-3 text-xs text-slate-400"><span class="text-slate-500">{}:</span> <span class="font-mono text-slate-300">{}</span></p>"##,
+                html_escape(t.upstream_group),
+                html_escape(group)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        r##"<form hx-post="/api/ui/upstreams/{fmt}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
+            <input type="hidden" name="lang" value="{lang}">
+            {group_input}
+            {group_info}
+            {fields}
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+                <button type="submit" class="{primary}">{submit}</button>
+                <button type="button" data-close-modal class="{secondary}">{cancel}</button>
+            </div>
+        </form>"##,
         fmt = html_escape(format),
         lang = lang.code(),
         group_input = group_input,
+        group_info = group_info,
         fields = fields,
+        primary = PRIMARY_BUTTON_CLASS,
         submit = html_escape(t.add_upstream),
+        secondary = SECONDARY_BUTTON_CLASS,
+        cancel = html_escape(t.upstream_cancel),
+    );
+    modal_shell(modal_id, t.upstream_add_title, t.upstream_close, &body)
+}
+
+fn render_rule_fields(
+    source_names: &[String],
+    pattern: &str,
+    selected_sources: &[String],
+    id_prefix: &str,
+    t: &Translations,
+) -> String {
+    let id = html_escape(id_prefix);
+    let mut html = format!(
+        r##"<div>
+            <label class="block text-xs font-medium text-slate-400 mb-1" for="{id}-pattern">{pattern_label}</label>
+            <input type="text" id="{id}-pattern" name="pattern" value="{pattern}" required class="w-full px-3 py-2 bg-slate-800 border border-slate-600 text-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+        </div>
+        <fieldset>
+            <legend class="text-xs font-medium text-slate-400 mb-1">{sources_label}</legend>
+            <div class="flex flex-wrap gap-x-4 gap-y-2">"##,
+        pattern_label = html_escape(t.upstream_rule_pattern),
+        pattern = html_escape(pattern),
+        sources_label = html_escape(t.upstream_rule_sources),
+    );
+    for name in source_names {
+        let checked = if selected_sources.iter().any(|selected| selected == name) {
+            " checked"
+        } else {
+            ""
+        };
+        let local_extra = if name == "local" {
+            format!(
+                r##"<span class="text-xs text-slate-500">({})</span>"##,
+                html_escape(t.upstream_local)
+            )
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            html,
+            r##"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300"><input type="checkbox" name="sources" value="{value}"{checked} class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{label}</span>{extra}</label>"##,
+            value = html_escape(name),
+            checked = checked,
+            label = html_escape(name),
+            extra = local_extra,
+        );
+    }
+    let _ = write!(
+        html,
+        r##"</div>
+        </fieldset>"##
+    );
+    html
+}
+
+fn render_rule_add_modal(view: &UpstreamsView, lang: Lang, t: &Translations) -> String {
+    let fmt = html_escape(&view.format);
+    let modal_id = format!("upstream-rule-add-modal-{}", view.format);
+    let id_prefix = format!("upstream-rule-add-pattern-{}", view.format);
+    let fields = render_rule_fields(&view.source_names, "", &[], &id_prefix, t);
+    let body = format!(
+        r##"<form hx-post="/api/ui/upstreams/{fmt}/rules" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
+            <input type="hidden" name="lang" value="{lang}">
+            {fields}
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+                <button type="submit" class="{primary}">{add_rule}</button>
+                <button type="button" data-close-modal class="{secondary}">{cancel}</button>
+            </div>
+        </form>"##,
+        fmt = fmt,
+        lang = lang.code(),
+        fields = fields,
+        primary = PRIMARY_BUTTON_CLASS,
+        add_rule = html_escape(t.upstream_rule_add),
+        secondary = SECONDARY_BUTTON_CLASS,
+        cancel = html_escape(t.upstream_cancel),
+    );
+    modal_shell(
+        &modal_id,
+        t.upstream_rule_add_title,
+        t.upstream_close,
+        &body,
     )
 }
 
-fn render_rules_section(view: &UpstreamsView, lang: Lang, t: &Translations) -> String {
+fn render_rule_edit_modal(
+    view: &UpstreamsView,
+    rule: &crate::settings::PackageRuleView,
+    lang: Lang,
+    t: &Translations,
+) -> String {
+    let fmt = html_escape(&view.format);
+    let modal_id = format!("upstream-rule-edit-modal-{}-{}", view.format, rule.index);
+    let id_prefix = format!("upstream-rule-edit-pattern-{}-{}", view.format, rule.index);
+    let update_url = panel_action_url(
+        &view.format,
+        &format!("/rules/{}/update", rule.index),
+        None,
+        lang,
+    );
+    let delete_url = panel_action_url(
+        &view.format,
+        &format!("/rules/{}/delete", rule.index),
+        None,
+        lang,
+    );
+    let fields = render_rule_fields(
+        &view.source_names,
+        &rule.pattern,
+        &rule.sources,
+        &id_prefix,
+        t,
+    );
+    let body = format!(
+        r##"<form hx-post="{update_url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="space-y-3">
+            <input type="hidden" name="lang" value="{lang}">
+            {fields}
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+                <button type="submit" class="{primary}">{save}</button>
+                <button type="button" data-close-modal class="{secondary}">{cancel}</button>
+            </div>
+        </form>
+        <div class="mt-3 flex flex-wrap items-center justify-end gap-2 border-t border-slate-700 pt-3">
+            <form hx-post="{delete_url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" hx-confirm="{confirm}" class="inline">
+                <input type="hidden" name="lang" value="{lang}">
+                <button type="submit" class="{danger}">{remove}</button>
+            </form>
+        </div>"##,
+        update_url = html_escape(&update_url),
+        delete_url = html_escape(&delete_url),
+        fmt = fmt,
+        lang = lang.code(),
+        fields = fields,
+        primary = PRIMARY_BUTTON_CLASS,
+        save = html_escape(t.upstream_save),
+        secondary = SECONDARY_BUTTON_CLASS,
+        cancel = html_escape(t.upstream_cancel),
+        confirm = html_escape(t.upstream_rule_delete_confirm),
+        danger = "px-2 py-1 text-xs font-medium text-red-400 hover:text-red-300 bg-red-900/20 hover:bg-red-900/40 border border-red-800 rounded",
+        remove = html_escape(t.upstream_remove),
+    );
+    modal_shell(
+        &modal_id,
+        t.upstream_rule_edit_title,
+        t.upstream_close,
+        &body,
+    )
+}
+
+fn render_rules_section(
+    view: &UpstreamsView,
+    lang: Lang,
+    t: &Translations,
+    modals: &mut String,
+) -> String {
     let fmt = html_escape(&view.format);
     let mut html = String::new();
     let _ = write!(
@@ -1936,91 +2234,91 @@ fn render_rules_section(view: &UpstreamsView, lang: Lang, t: &Translations) -> S
     } else {
         html.push_str(r##"<div class="space-y-2 mb-3">"##);
         for rule in &view.rules {
-            let delete = if view.overridden {
+            let edit_button = if view.overridden {
                 String::new()
             } else {
-                let url = panel_action_url(
-                    &view.format,
-                    &format!("/rules/{}/delete", rule.index),
-                    None,
-                    lang,
-                );
-                format!(
-                    r##"<form hx-post="{url}" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" hx-confirm="{confirm}" class="inline">
-                        <input type="hidden" name="lang" value="{lang}">
-                        <button type="submit" class="px-2 py-1 text-xs font-medium text-red-400 hover:text-red-300 bg-red-900/20 hover:bg-red-900/40 border border-red-800 rounded">{remove}</button>
-                    </form>"##,
-                    url = html_escape(&url),
-                    fmt = fmt,
-                    confirm = html_escape(t.upstream_rule_delete_confirm),
-                    lang = lang.code(),
-                    remove = html_escape(t.upstream_remove),
-                )
+                let modal_id = format!("upstream-rule-edit-modal-{}-{}", view.format, rule.index);
+                modals.push_str(&render_rule_edit_modal(view, rule, lang, t));
+                modal_open_button(&modal_id, t.upstream_edit, EDIT_BUTTON_CLASS)
             };
+            let sources = html_escape(&rule.sources.join(", "));
+            let pattern = html_escape(&rule.pattern);
             let _ = write!(
                 html,
-                r##"<div class="upstream-rule flex flex-col md:flex-row md:items-center md:justify-between gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-rule-index="{index}">
-                    <div class="min-w-0 flex flex-wrap items-center gap-2 text-sm">
-                        <code class="text-slate-200 break-all">{pattern}</code>
-                        <span class="text-slate-500">→</span>
-                        <span class="font-mono text-slate-300 break-all">{sources}</span>
+                r##"<div class="upstream-rule flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-rule-index="{index}">
+                    <div class="flex min-w-0 flex-1 items-center gap-2">
+                        <code class="min-w-0 truncate text-sm text-slate-200" title="{pattern}">{pattern}</code>
+                        <span class="shrink-0 text-slate-500">→</span>
+                        <span class="min-w-0 truncate font-mono text-xs text-slate-300" title="{sources}">{sources}</span>
                     </div>
-                    <div class="flex flex-wrap items-center gap-1">{delete}</div>
+                    <div class="flex shrink-0 items-center gap-1">{edit_button}</div>
                 </div>"##,
                 index = rule.index,
-                pattern = html_escape(&rule.pattern),
-                sources = html_escape(&rule.sources.join(", ")),
-                delete = delete,
+                pattern = pattern,
+                sources = sources,
+                edit_button = edit_button,
             );
         }
         html.push_str("</div>");
     }
     if !view.overridden {
+        let modal_id = format!("upstream-rule-add-modal-{}", view.format);
+        modals.push_str(&render_rule_add_modal(view, lang, t));
         let _ = write!(
             html,
-            r##"<form hx-post="/api/ui/upstreams/{fmt}/rules" hx-target="#upstream-panel-{fmt}" hx-swap="outerHTML" class="mt-4 space-y-3">
-                <input type="hidden" name="lang" value="{lang}">
-                <div>
-                    <label class="block text-xs font-medium text-slate-400 mb-1" for="upstream-rule-pattern-{fmt}">{pattern_label}</label>
-                    <input type="text" id="upstream-rule-pattern-{fmt}" name="pattern" required class="w-full max-w-md px-3 py-2 bg-slate-800 border border-slate-600 text-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-                </div>
-                <fieldset>
-                    <legend class="text-xs font-medium text-slate-400 mb-1">{sources_label}</legend>
-                    <div class="flex flex-wrap gap-x-4 gap-y-2">"##,
-            fmt = fmt,
-            lang = lang.code(),
-            pattern_label = html_escape(t.upstream_rule_pattern),
-            sources_label = html_escape(t.upstream_rule_sources),
-        );
-        for name in &view.source_names {
-            let local_extra = if name == "local" {
-                format!(
-                    r##"<span class="text-xs text-slate-500">({})</span>"##,
-                    html_escape(t.upstream_local)
-                )
-            } else {
-                String::new()
-            };
-            let _ = write!(
-                html,
-                r##"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300"><input type="checkbox" name="sources" value="{value}" class="h-4 w-4 rounded border-slate-600 bg-slate-800 text-blue-600 focus:ring-blue-500"><span>{label}</span>{extra}</label>"##,
-                value = html_escape(name),
-                label = html_escape(name),
-                extra = local_extra,
-            );
-        }
-        let _ = write!(
-            html,
-            r##"</div>
-                </fieldset>
-                <button type="submit" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors">{add_rule}</button>
-            </form>"##,
-            add_rule = html_escape(t.upstream_rule_add),
+            r##"<div class="mt-3 flex items-center justify-end">
+                {}
+            </div>"##,
+            modal_open_button(&modal_id, t.upstream_rule_add, ADD_BUTTON_CLASS)
         );
     }
     html.push_str("</div>");
     html
 }
+
+const UPSTREAM_MODAL_SCRIPT: &str = r##"<script>
+(function () {
+    if (window.noraUpstreamModalBound) { return; }
+    window.noraUpstreamModalBound = true;
+    function closeModal(modal) {
+        if (!modal) { return; }
+        modal.classList.add('hidden');
+        modal.setAttribute('aria-hidden', 'true');
+    }
+    function openModal(id) {
+        var modal = id ? document.getElementById(id) : null;
+        if (!modal) { return; }
+        modal.classList.remove('hidden');
+        modal.setAttribute('aria-hidden', 'false');
+    }
+    document.addEventListener('click', function (evt) {
+        var target = evt.target;
+        if (!target || !target.closest) { return; }
+        var opener = target.closest('[data-open-modal]');
+        if (opener) {
+            evt.preventDefault();
+            openModal(opener.getAttribute('data-open-modal'));
+            return;
+        }
+        var closer = target.closest('[data-close-modal]');
+        if (closer) {
+            evt.preventDefault();
+            closeModal(closer.closest('[data-upstream-modal]'));
+            return;
+        }
+        if (target.matches && target.matches('[data-upstream-modal]')) {
+            closeModal(target);
+        }
+    });
+    document.addEventListener('keydown', function (evt) {
+        if (evt.key !== 'Escape') { return; }
+        var modals = document.querySelectorAll('[data-upstream-modal]:not(.hidden)');
+        for (var i = 0; i < modals.length; i++) {
+            closeModal(modals[i]);
+        }
+    });
+})();
+</script>"##;
 
 fn render_upstream_panel(
     view: &UpstreamsView,
@@ -2049,6 +2347,7 @@ fn render_upstream_panel(
         String::new()
     };
     let mut html = String::new();
+    let mut modals = String::new();
     let _ = write!(
         html,
         r##"<div id="upstream-panel-{fmt}" class="upstream-panel mb-6 bg-[#1e293b] rounded-lg border border-slate-700 p-4 md:p-6" data-format="{fmt}">
@@ -2095,8 +2394,24 @@ fn render_upstream_panel(
                 r##"<p class="text-sm text-slate-500 mb-3">{}</p>"##,
                 html_escape(t.upstream_no_entries)
             );
+            if !view.overridden {
+                let modal_id = format!("upstream-add-modal-{}", view.format);
+                let _ = write!(
+                    html,
+                    r##"<div class="mt-2 mb-3 flex items-center justify-end">{}</div>"##,
+                    modal_open_button(&modal_id, t.add_upstream, ADD_BUTTON_CLASS)
+                );
+                modals.push_str(&render_add_modal(
+                    view,
+                    &view.format,
+                    None,
+                    &modal_id,
+                    lang,
+                    t,
+                ));
+            }
         }
-        for group in &view.groups {
+        for (group_idx, group) in view.groups.iter().enumerate() {
             if let Some(name) = &group.name {
                 let _ = write!(
                     html,
@@ -2116,72 +2431,75 @@ fn render_upstream_panel(
                 for (pos, entry) in group.entries.iter().enumerate() {
                     let credential = credential_badge(entry.auth.is_some(), t);
                     let flags = flag_badges(entry.ignore_version, entry.explicit, t);
-                    let extra = render_entry_extra(&entry.extra);
-                    let actions = if view.overridden {
+                    let edit_button = if view.overridden {
                         String::new()
                     } else {
-                        render_entry_actions(
+                        let modal_id = format!(
+                            "upstream-edit-modal-{}-g{}-{}",
+                            view.format, group_idx, entry.index
+                        );
+                        let footer_actions = render_entry_actions(
                             view,
                             group.name.as_deref(),
                             &indices,
                             pos,
                             entry.index,
                             lang,
-                        )
-                    };
-                    let edit = if view.overridden {
-                        String::new()
-                    } else {
-                        render_edit_details(
-                            &UpstreamEdit {
+                        );
+                        modals.push_str(&render_source_edit_modal(
+                            &SourceEditModal {
+                                modal_id: &modal_id,
                                 format: &view.format,
                                 group: group.name.as_deref(),
-                                index: entry.index,
+                                index: Some(entry.index),
                                 name: &entry.name,
+                                url: Some(&entry.url),
+                                extra: &entry.extra,
                                 ignore_version: entry.ignore_version,
                                 explicit: entry.explicit,
+                                footer_actions: &footer_actions,
                             },
                             lang,
                             t,
-                        )
+                        ));
+                        modal_open_button(&modal_id, t.upstream_edit, EDIT_BUTTON_CLASS)
                     };
                     let _ = write!(
                         html,
-                        r##"<div class="upstream-entry flex flex-col gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-index="{index}" data-source-name="{name}">
-                            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
-                                <div class="min-w-0">
-                                    <div class="font-semibold text-sm text-slate-200 break-all">{name}</div>
-                                    <div class="font-mono text-xs text-slate-400 break-all mt-0.5">{url}</div>
-                                    <div class="mt-1 flex flex-wrap items-center gap-2">{credential}{flags}{extra}</div>
-                                </div>
-                                <div class="flex flex-wrap items-center gap-1">{actions}</div>
+                        r##"<div class="upstream-entry flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-index="{index}" data-source-name="{name}">
+                            <div class="flex min-w-0 flex-1 items-center gap-2">
+                                <span class="shrink-0 text-sm font-semibold text-slate-200">{name}</span>
+                                <span class="min-w-0 truncate font-mono text-xs text-slate-400" title="{url}">{url}</span>
+                                <span class="flex shrink-0 items-center gap-1">{credential}{flags}</span>
                             </div>
-                            {edit}
+                            <div class="flex shrink-0 items-center gap-1">{edit_button}</div>
                         </div>"##,
                         index = entry.index,
                         name = html_escape(&entry.name),
                         url = html_escape(&entry.url),
                         credential = credential,
                         flags = flags,
-                        extra = extra,
-                        actions = actions,
-                        edit = edit,
+                        edit_button = edit_button,
                     );
                 }
                 html.push_str("</div>");
             }
             if !view.overridden {
-                html.push_str(&render_add_form(
+                let modal_id = format!("upstream-add-modal-{}-g{}", view.format, group_idx);
+                let _ = write!(
+                    html,
+                    r##"<div class="mt-2 mb-3 flex items-center justify-end">{}</div>"##,
+                    modal_open_button(&modal_id, t.add_upstream, ADD_BUTTON_CLASS)
+                );
+                modals.push_str(&render_add_modal(
                     view,
                     &view.format,
                     group.name.as_deref(),
+                    &modal_id,
                     lang,
                     t,
                 ));
             }
-        }
-        if view.groups.is_empty() && !view.overridden {
-            html.push_str(&render_add_form(view, &view.format, None, lang, t));
         }
     } else {
         if view.sources.is_empty() {
@@ -2204,7 +2522,7 @@ fn render_upstream_panel(
             html.push_str(r##"<div class="space-y-2 mb-3">"##);
             for (pos, source) in view.sources.iter().enumerate() {
                 let local_badge = if source.local {
-                    badge(
+                    compact_badge(
                         "text-cyan-400 bg-cyan-900/30 border-cyan-800",
                         t.upstream_local,
                     )
@@ -2213,20 +2531,25 @@ fn render_upstream_panel(
                 };
                 let url_html = match (&source.url, source.local) {
                     (Some(url), false) => format!(
-                        r##"<div class="font-mono text-xs text-slate-400 break-all mt-0.5">{}</div>"##,
-                        html_escape(url)
+                        r##"<span class="min-w-0 truncate font-mono text-xs text-slate-400" title="{url}">{url}</span>"##,
+                        url = html_escape(url)
                     ),
                     _ => format!(
-                        r##"<div class="font-mono text-xs text-slate-500 break-all mt-0.5" title="{}">—</div>"##,
-                        html_escape(t.upstream_local)
+                        r##"<span class="min-w-0 truncate font-mono text-xs text-slate-500" title="{local}">—</span>"##,
+                        local = html_escape(t.upstream_local)
                     ),
                 };
                 let credential = credential_badge(source.auth.is_some(), t);
                 let flags = flag_badges(source.ignore_version, source.explicit, t);
-                let extra = render_entry_extra(&source.extra);
-                let mut actions = String::new();
-                if !view.overridden {
-                    actions.push_str(&source_order_button(
+                let edit_button = if view.overridden {
+                    String::new()
+                } else {
+                    let modal_id = match source.upstream_index {
+                        Some(index) => format!("upstream-edit-modal-{}-{}", view.format, index),
+                        None => format!("upstream-edit-modal-{}-local", view.format),
+                    };
+                    let mut footer_actions = String::new();
+                    footer_actions.push_str(&source_order_button(
                         &view.format,
                         &names,
                         pos,
@@ -2234,7 +2557,7 @@ fn render_upstream_panel(
                         pos == 0,
                         lang,
                     ));
-                    actions.push_str(&source_order_button(
+                    footer_actions.push_str(&source_order_button(
                         &view.format,
                         &names,
                         pos,
@@ -2243,42 +2566,41 @@ fn render_upstream_panel(
                         lang,
                     ));
                     if let Some(index) = source.upstream_index {
-                        actions.push_str(&source_delete_button(&view.format, index, lang, t));
+                        footer_actions.push_str(&source_delete_button(
+                            &view.format,
+                            index,
+                            lang,
+                            t,
+                        ));
                     }
-                }
-                let edit = if view.overridden {
-                    String::new()
-                } else if let Some(index) = source.upstream_index {
-                    render_edit_details(
-                        &UpstreamEdit {
+                    modals.push_str(&render_source_edit_modal(
+                        &SourceEditModal {
+                            modal_id: &modal_id,
                             format: &view.format,
                             group: None,
-                            index,
+                            index: source.upstream_index,
                             name: &source.name,
+                            url: source.url.as_deref(),
+                            extra: &source.extra,
                             ignore_version: source.ignore_version,
                             explicit: source.explicit,
+                            footer_actions: &footer_actions,
                         },
                         lang,
                         t,
-                    )
-                } else {
-                    String::new()
+                    ));
+                    modal_open_button(&modal_id, t.upstream_edit, EDIT_BUTTON_CLASS)
                 };
                 let _ = write!(
                     html,
-                    r##"<div class="upstream-entry source-entry flex flex-col gap-2 bg-slate-800/60 border border-slate-700 rounded-lg p-3" data-source-name="{name}" data-local="{local}">
-                        <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
-                            <div class="min-w-0">
-                                <div class="flex flex-wrap items-center gap-2">
-                                    <span class="font-semibold text-sm text-slate-200 break-all">{name}</span>
-                                    {local_badge}
-                                </div>
-                                {url_html}
-                                <div class="mt-1 flex flex-wrap items-center gap-2">{credential}{flags}{extra}</div>
-                            </div>
-                            <div class="flex flex-wrap items-center gap-1">{actions}</div>
+                    r##"<div class="upstream-entry source-entry flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-source-name="{name}" data-local="{local}">
+                        <div class="flex min-w-0 flex-1 items-center gap-2">
+                            <span class="shrink-0 text-sm font-semibold text-slate-200">{name}</span>
+                            {local_badge}
+                            {url_html}
+                            <span class="flex shrink-0 items-center gap-1">{credential}{flags}</span>
                         </div>
-                        {edit}
+                        <div class="flex shrink-0 items-center gap-1">{edit_button}</div>
                     </div>"##,
                     name = html_escape(&source.name),
                     local = source.local,
@@ -2286,17 +2608,32 @@ fn render_upstream_panel(
                     url_html = url_html,
                     credential = credential,
                     flags = flags,
-                    extra = extra,
-                    actions = actions,
-                    edit = edit,
+                    edit_button = edit_button,
                 );
             }
             html.push_str("</div>");
         }
         if !view.overridden {
-            html.push_str(&render_add_form(view, &view.format, None, lang, t));
+            let modal_id = format!("upstream-add-modal-{}", view.format);
+            let _ = write!(
+                html,
+                r##"<div class="mt-2 mb-3 flex items-center justify-end">{}</div>"##,
+                modal_open_button(&modal_id, t.add_upstream, ADD_BUTTON_CLASS)
+            );
+            modals.push_str(&render_add_modal(
+                view,
+                &view.format,
+                None,
+                &modal_id,
+                lang,
+                t,
+            ));
         }
-        html.push_str(&render_rules_section(view, lang, t));
+        html.push_str(&render_rules_section(view, lang, t, &mut modals));
+    }
+    html.push_str(&modals);
+    if !view.overridden {
+        html.push_str(UPSTREAM_MODAL_SCRIPT);
     }
     let _ = write!(
         html,
@@ -2596,6 +2933,20 @@ mod tests {
                 html.contains(&format!("/api/ui/upstreams/{format}")),
                 "{format}: missing panel endpoint"
             );
+            assert!(
+                html.contains(
+                    "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+                ),
+                "{format}: missing hidden add modal"
+            );
+            assert!(
+                html.contains(r#"data-open-modal="upstream-add-modal-"#),
+                "{format}: add button does not open its modal"
+            );
+            assert!(
+                html.contains("flex items-center justify-between gap-2 px-3 py-1.5"),
+                "{format}: source/rule rows are not compact single-line rows"
+            );
             let (source_name, url) = match format {
                 "docker" => ("docker-src", "https://docker.example/"),
                 "maven" => ("maven-src", "https://maven.example/"),
@@ -2647,6 +2998,10 @@ mod tests {
         assert!(
             !html.contains("data-source-name="),
             "raw has no source list"
+        );
+        assert!(
+            !html.contains("data-open-modal"),
+            "raw has no upstream modal button"
         );
     }
 
@@ -2738,37 +3093,231 @@ mod tests {
             .collect()
     }
 
+    fn modal_slice<'a>(html: &'a str, modal_id: &str) -> &'a str {
+        let marker = format!(r#"<div id="{modal_id}""#);
+        let start = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("modal {modal_id} missing from panel: {html}"));
+        let after = start + marker.len();
+        let end = html[after..]
+            .find(r#"<div id="upstream-"#)
+            .or_else(|| html[after..].find("<script>"))
+            .map(|offset| after + offset)
+            .unwrap_or(html.len());
+        &html[start..end]
+    }
+
+    fn source_row<'a>(panel: &'a str, name: &str) -> &'a str {
+        let attr = format!(r#"data-source-name="{name}""#);
+        let pos = panel
+            .find(&attr)
+            .unwrap_or_else(|| panic!("source {name} missing from panel: {panel}"));
+        let start = panel[..pos].rfind("<div ").expect("source row div");
+        let after = pos + attr.len();
+        let mut end = panel.len();
+        for needle in [
+            r#"class="upstream-entry"#,
+            r#"data-source-name=""#,
+            r#"class="mt-2 mb-3"#,
+            r#"class="upstream-rules"#,
+            r#"<div id="upstream-"#,
+            "<script>",
+        ] {
+            if let Some(offset) = panel[after..].find(needle) {
+                end = end.min(after + offset);
+            }
+        }
+        &panel[start..end]
+    }
+
+    fn rule_row(panel: &str, index: usize) -> &str {
+        let attr = format!(r#"data-rule-index="{index}""#);
+        let pos = panel
+            .find(&attr)
+            .unwrap_or_else(|| panic!("rule {index} missing from panel: {panel}"));
+        let start = panel[..pos].rfind("<div ").expect("rule row div");
+        let after = pos + attr.len();
+        let mut end = panel.len();
+        for needle in [
+            r#"data-rule-index=""#,
+            r#"class="mt-3 flex"#,
+            r#"class="upstream-rules"#,
+            r#"<div id="upstream-"#,
+            "<script>",
+        ] {
+            if let Some(offset) = panel[after..].find(needle) {
+                end = end.min(after + offset);
+            }
+        }
+        &panel[start..end]
+    }
+
     #[tokio::test]
-    async fn upstream_panel_adds_edits_moves_deletes_and_manages_rules() {
+    async fn upstream_panel_lists_are_compact_with_modals_for_edit_and_add() {
         let _lock = crate::test_env::env_lock();
         let file = config_file(
-            "[npm]\n[[npm.proxies]]\nurl = \"https://a.example/npm\"\nname = \"alpha\"\n[[npm.proxies]]\nurl = \"https://b.example/npm\"\nname = \"beta\"\n",
+            "[npm]\n[[npm.proxies]]\nurl = \"https://a.example/npm\"\nname = \"alpha\"\nscopes = [\"@alpha\"]\n[[npm.proxies]]\nurl = \"https://b.example/npm\"\nname = \"beta\"\n",
         );
         let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
         let ctx = create_test_context_with_config(|_| {});
 
         let (status, panel) = get(&ctx, "/api/ui/upstreams/npm?lang=en").await;
         assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(
+            !panel.contains("<details") && !panel.contains("upstream-add-form"),
+            "inline edit/add forms are gone: {panel}"
+        );
         let names = ["local", "alpha", "beta"];
         let positions = source_positions(&panel, &names);
         assert!(
             positions.windows(2).all(|pair| pair[0] < pair[1]),
             "initial source order: {positions:?}\n{panel}"
         );
+        assert!(panel.contains("Local hosting"));
+        assert!(panel.contains(r#"data-source-name="local""#));
+
+        let local_row = source_row(&panel, "local");
         assert!(
-            panel.contains(r#"data-source-name="local""#)
-                && panel.contains("Local hosting")
-                && panel.contains("No credentials"),
-            "local row is rendered with its label and credential badge"
+            local_row.contains("flex items-center justify-between gap-2 px-3 py-1.5"),
+            "local row is compact single-line: {local_row}"
         );
-        let local_start = panel.find(r#"data-source-name="local""#).unwrap();
-        let next_row = panel[local_start + 1..]
-            .find(r#"class="upstream-entry source-entry"#)
-            .map(|offset| local_start + 1 + offset)
-            .unwrap_or(panel.len());
-        let local_row = &panel[local_start..next_row];
-        assert!(!local_row.contains("/delete"), "local row has no delete");
-        assert!(!local_row.contains("/update"), "local row has no edit");
+        assert!(
+            local_row.contains(r#"data-open-modal="upstream-edit-modal-npm-local""#),
+            "local edit button opens the local modal: {local_row}"
+        );
+        assert_eq!(
+            local_row.matches("<button").count(),
+            1,
+            "local row has only the edit button: {local_row}"
+        );
+        assert!(local_row.contains(">Edit</button>"));
+        assert!(!local_row.contains("<form"), "no inline form: {local_row}");
+        assert!(
+            !local_row.contains("/sources/order")
+                && !local_row.contains("/delete")
+                && !local_row.contains("/update"),
+            "move/delete/edit forms are not inline: {local_row}"
+        );
+
+        let alpha_row = source_row(&panel, "alpha");
+        assert!(
+            alpha_row.contains("flex items-center justify-between gap-2 px-3 py-1.5"),
+            "alpha row is compact single-line: {alpha_row}"
+        );
+        assert!(
+            alpha_row.contains("truncate"),
+            "URL is truncated: {alpha_row}"
+        );
+        assert!(
+            alpha_row.contains(r#"title="https://a.example/npm""#),
+            "URL keeps the full value in title: {alpha_row}"
+        );
+        assert!(alpha_row.contains("https://a.example/npm"));
+        assert!(alpha_row.contains("No credentials"));
+        assert_eq!(
+            alpha_row.matches("<button").count(),
+            1,
+            "alpha row has only the edit button: {alpha_row}"
+        );
+        assert_eq!(alpha_row.matches(">Edit</button>").count(), 1);
+        assert!(!alpha_row.contains("<form"), "no inline form: {alpha_row}");
+        assert!(
+            !alpha_row.contains("/sources/order")
+                && !alpha_row.contains("/delete")
+                && !alpha_row.contains("/update")
+                && !alpha_row.contains(r#"name="name""#),
+            "no inline controls or edit form in row: {alpha_row}"
+        );
+        let beta_row = source_row(&panel, "beta");
+        assert_eq!(
+            beta_row.matches("<button").count(),
+            1,
+            "beta row has only the edit button: {beta_row}"
+        );
+        assert!(!beta_row.contains("<form"));
+
+        let local_modal = modal_slice(&panel, "upstream-edit-modal-npm-local");
+        assert!(
+            local_modal.contains(
+                "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            ),
+            "local modal is a hidden overlay: {local_modal}"
+        );
+        assert!(local_modal.contains("data-upstream-modal"));
+        assert!(local_modal.contains("data-close-modal"));
+        assert!(local_modal.contains("max-w-lg max-h-[90vh] overflow-y-auto"));
+        assert!(local_modal.contains("/sources/order"));
+        assert!(
+            local_modal.contains(r#"name="names" value="alpha,local,beta""#),
+            "local move submits the complete names order: {local_modal}"
+        );
+        assert!(
+            !local_modal.contains("/delete"),
+            "local modal has no delete"
+        );
+        assert!(
+            !local_modal.contains("/update"),
+            "local modal has no edit form"
+        );
+        assert!(
+            !local_modal.contains(r#"name="name""#),
+            "local has no name form"
+        );
+        assert!(
+            !local_modal.contains(r#"name="auth""#),
+            "local has no auth form"
+        );
+        assert!(local_modal.contains("Move up") && local_modal.contains("Move down"));
+        assert!(local_modal.contains("Local hosting"));
+
+        let alpha_modal = modal_slice(&panel, "upstream-edit-modal-npm-0");
+        assert!(
+            alpha_modal.contains(
+                "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            ),
+            "edit modal is a hidden overlay: {alpha_modal}"
+        );
+        assert!(alpha_modal.contains("data-upstream-modal"));
+        assert!(alpha_modal.contains("data-close-modal"));
+        assert!(alpha_modal.contains("max-w-lg max-h-[90vh] overflow-y-auto"));
+        for field in [
+            r#"name="name" value="alpha""#,
+            r#"type="password" name="auth""#,
+            r#"name="ignore_version""#,
+            r#"name="explicit""#,
+        ] {
+            assert!(
+                alpha_modal.contains(field),
+                "edit modal missing {field}: {alpha_modal}"
+            );
+        }
+        assert!(alpha_modal.contains("/api/ui/upstreams/npm/0/update"));
+        assert!(alpha_modal.contains("/api/ui/upstreams/npm/0/delete"));
+        assert!(alpha_modal.contains("/sources/order"));
+        assert!(alpha_modal.contains("Move up"));
+        assert!(alpha_modal.contains("Move down"));
+        assert!(alpha_modal.contains("Delete"));
+        assert!(alpha_modal.contains("Save"));
+        assert!(alpha_modal.contains("Cancel"));
+        assert!(alpha_modal.contains("Edit upstream source"));
+        assert!(alpha_modal.contains("https://a.example/npm"));
+        assert!(
+            alpha_modal.contains("@alpha"),
+            "format extra shown read-only"
+        );
+
+        assert!(
+            panel.contains(r#"data-open-modal="upstream-add-modal-npm""#),
+            "add button below the source list opens the add modal: {panel}"
+        );
+        let add_modal = modal_slice(&panel, "upstream-add-modal-npm");
+        assert!(
+            add_modal.contains(
+                "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            ),
+            "add modal is a hidden overlay: {add_modal}"
+        );
+        assert!(add_modal.contains("Add upstream source"));
         for field in [
             r#"name="url""#,
             r#"name="name""#,
@@ -2780,25 +3329,67 @@ mod tests {
             r#"type="password""#,
         ] {
             assert!(
-                panel.contains(field),
-                "add form is missing {field}: {panel}"
+                add_modal.contains(field),
+                "add modal missing {field}: {add_modal}"
             );
         }
+        assert_eq!(
+            panel.matches(r#"name="url""#).count(),
+            1,
+            "the add form exists only inside the hidden modal"
+        );
+        assert!(add_modal.contains("/api/ui/upstreams/npm"));
+        assert!(add_modal.contains("Add Upstream"));
+        assert!(add_modal.contains("Cancel"));
+
+        assert!(panel.contains(r#"data-open-modal="upstream-rule-add-modal-npm""#));
+        let rule_add_modal = modal_slice(&panel, "upstream-rule-add-modal-npm");
         assert!(
-            panel.contains(r#"name="sources" value="local""#),
-            "rule source checkboxes include local: {panel}"
+            rule_add_modal.contains(
+                "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            ),
+            "rule add modal is a hidden overlay: {rule_add_modal}"
+        );
+        assert!(rule_add_modal.contains("Add package rule"));
+        assert!(rule_add_modal.contains(r#"name="pattern""#));
+        assert!(rule_add_modal.contains(r#"name="sources" value="local""#));
+        assert!(rule_add_modal.contains(r#"name="sources" value="alpha""#));
+        assert!(rule_add_modal.contains(r#"name="sources" value="beta""#));
+        assert!(rule_add_modal.contains("/api/ui/upstreams/npm/rules"));
+        assert!(rule_add_modal.contains("Add rule"));
+
+        for needle in [
+            "noraUpstreamModalBound",
+            "data-open-modal",
+            "data-close-modal",
+            "data-upstream-modal",
+            "addEventListener('click'",
+            "closeModal",
+            "aria-hidden",
+        ] {
+            assert!(panel.contains(needle), "modal script missing {needle}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_panel_adds_edits_moves_deletes_and_manages_rules() {
+        let _lock = crate::test_env::env_lock();
+        let file = config_file(
+            "[npm]\n[[npm.proxies]]\nurl = \"https://a.example/npm\"\nname = \"alpha\"\n[[npm.proxies]]\nurl = \"https://b.example/npm\"\nname = \"beta\"\n",
+        );
+        let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
+        let ctx = create_test_context_with_config(|_| {});
+
+        let (status, panel) = get(&ctx, "/api/ui/upstreams/npm?lang=en").await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(
+            panel.contains(r#"data-open-modal="upstream-add-modal-npm""#),
+            "add upstream button opens a modal"
         );
         assert!(
-            panel.contains(r#"name="sources" value="alpha""#)
-                && panel.contains(r#"name="sources" value="beta""#),
-            "rule source checkboxes include every source name"
+            panel.contains(r#"data-open-modal="upstream-rule-add-modal-npm""#),
+            "add rule button opens a modal"
         );
-        assert!(panel.contains("Package source rules"), "rules section");
-        assert!(
-            panel.contains("first match wins") && panel.contains("non-explicit"),
-            "rules explanation"
-        );
-        assert!(panel.contains("Add rule"), "add rule button");
 
         // Add with optional name, credential and both boolean flags.
         let (status, panel) = request(
@@ -2901,10 +3492,10 @@ mod tests {
             ),
             "source_order written"
         );
+        let local_modal = modal_slice(&panel, "upstream-edit-modal-npm-local");
         assert!(
-            panel.contains("names=alpha-renamed,gamma,local,beta")
-                || panel.contains("value=\"alpha-renamed,gamma,local,beta\""),
-            "order buttons carry the complete names list: {panel}"
+            local_modal.contains(r#"name="names" value="alpha-renamed,gamma,beta,local""#),
+            "modal move buttons carry the complete names list: {local_modal}"
         );
 
         // Delete the added upstream (index 2, written order alpha/gamma/beta).
@@ -2935,6 +3526,45 @@ mod tests {
         assert!(panel.contains(r#"data-rule-index="0""#));
         assert!(panel.contains("acme/*"), "rule pattern shown");
         assert!(panel.contains("local, alpha-renamed"), "rule sources shown");
+        let rule = rule_row(&panel, 0);
+        assert!(
+            rule.contains("flex items-center justify-between gap-2 px-3 py-1.5"),
+            "rule row is compact single-line: {rule}"
+        );
+        assert!(rule.contains("truncate"), "rule row truncates: {rule}");
+        assert_eq!(
+            rule.matches("<button").count(),
+            1,
+            "rule row has only the edit button: {rule}"
+        );
+        assert!(rule.contains(">Edit</button>"));
+        assert!(
+            !rule.contains("<form"),
+            "rule row has no inline form: {rule}"
+        );
+        assert!(
+            !rule.contains("/delete"),
+            "rule delete is in the modal: {rule}"
+        );
+        let rule_modal = modal_slice(&panel, "upstream-rule-edit-modal-npm-0");
+        assert!(
+            rule_modal.contains(
+                "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            ),
+            "rule edit modal is a hidden overlay: {rule_modal}"
+        );
+        assert!(rule_modal.contains(r#"name="pattern" value="acme/*""#));
+        assert!(rule_modal.contains(r#"name="sources" value="local" checked"#));
+        assert!(rule_modal.contains(r#"name="sources" value="alpha-renamed" checked"#));
+        assert!(rule_modal.contains(r#"name="sources" value="beta""#));
+        assert!(!rule_modal.contains(r#"name="sources" value="beta" checked"#));
+        assert!(rule_modal.contains("/api/ui/upstreams/npm/rules/0/update"));
+        assert!(rule_modal.contains("/api/ui/upstreams/npm/rules/0/delete"));
+        assert!(rule_modal.contains("Delete"));
+        assert!(rule_modal.contains("Save"));
+        assert!(rule_modal.contains("Cancel"));
+        assert!(rule_modal.contains("Edit package rule"));
+        assert!(panel.contains(r#"data-open-modal="upstream-rule-add-modal-npm""#));
         let cfg = parse_config(&file.path);
         assert_eq!(cfg.npm.package_sources.len(), 1);
         assert_eq!(cfg.npm.package_sources[0].pattern, "acme/*");
@@ -2942,6 +3572,33 @@ mod tests {
             cfg.npm.package_sources[0].sources,
             vec!["local".to_string(), "alpha-renamed".to_string()]
         );
+
+        // Edit the rule through the new update endpoint.
+        let (status, panel) = request(
+            &ctx,
+            Method::POST,
+            "/api/ui/upstreams/npm/rules/0/update",
+            None,
+            "lang=en&pattern=other%2F*&sources=alpha-renamed&sources=local",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{panel}");
+        assert!(panel.contains("other/*"), "updated pattern shown");
+        assert!(
+            panel.contains("alpha-renamed, local"),
+            "updated sources shown"
+        );
+        let cfg = parse_config(&file.path);
+        assert_eq!(cfg.npm.package_sources.len(), 1);
+        assert_eq!(cfg.npm.package_sources[0].pattern, "other/*");
+        assert_eq!(
+            cfg.npm.package_sources[0].sources,
+            vec!["alpha-renamed".to_string(), "local".to_string()]
+        );
+        let rule_modal = modal_slice(&panel, "upstream-rule-edit-modal-npm-0");
+        assert!(rule_modal.contains(r#"name="pattern" value="other/*""#));
+        assert!(rule_modal.contains(r#"name="sources" value="alpha-renamed" checked"#));
+        assert!(rule_modal.contains(r#"name="sources" value="local" checked"#));
 
         let (status, panel) = request(
             &ctx,
@@ -2953,7 +3610,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{panel}");
         assert!(!panel.contains(r#"data-rule-index="0""#));
-        assert!(panel.contains("Add rule"), "rule form stays available");
+        assert!(
+            panel.contains("Add rule"),
+            "rule add button stays available"
+        );
         let cfg = parse_config(&file.path);
         assert!(cfg.npm.package_sources.is_empty(), "rule deleted");
     }
@@ -2968,11 +3628,44 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{panel}");
         assert!(panel.contains("fedora"), "group heading");
         assert!(panel.contains("https://a.example/fedora"));
+        let row = source_row(&panel, "a.example");
         assert!(
-            panel.contains(r#"<input type="hidden" name="group" value="fedora">"#),
-            "group add form carries the hidden group field: {panel}"
+            row.contains("flex items-center justify-between gap-2 px-3 py-1.5"),
+            "group row is compact single-line: {row}"
         );
-        assert!(panel.contains("Add Upstream"), "group add button");
+        assert!(row.contains("truncate"));
+        assert_eq!(
+            row.matches("<button").count(),
+            1,
+            "group row has only the edit button: {row}"
+        );
+        assert!(row.contains(">Edit</button>"));
+        assert!(!row.contains("<form"), "no inline form in group row: {row}");
+        assert!(!row.contains("/order") && !row.contains("/delete") && !row.contains("/update"));
+        let edit_modal = modal_slice(&panel, "upstream-edit-modal-rpm-g0-0");
+        assert!(
+            edit_modal.contains(
+                "upstream-modal hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            ),
+            "group edit modal is a hidden overlay: {edit_modal}"
+        );
+        assert!(edit_modal.contains("/api/ui/upstreams/rpm/0/update?group=fedora"));
+        assert!(edit_modal.contains("/api/ui/upstreams/rpm/0/delete?group=fedora"));
+        assert!(edit_modal.contains("/api/ui/upstreams/rpm/order?group=fedora"));
+        assert!(edit_modal.contains("Move up"));
+        assert!(edit_modal.contains("Move down"));
+        assert!(edit_modal.contains("Delete"));
+        assert!(
+            panel.contains(r#"data-open-modal="upstream-add-modal-rpm-g0""#),
+            "per-group add button opens its modal: {panel}"
+        );
+        let add_modal = modal_slice(&panel, "upstream-add-modal-rpm-g0");
+        assert!(
+            add_modal.contains(r#"<input type="hidden" name="group" value="fedora">"#),
+            "group add modal carries the hidden group field: {add_modal}"
+        );
+        assert!(add_modal.contains(r#"name="url""#));
+        assert!(add_modal.contains("Add upstream source"));
         assert!(
             !panel.contains("Package source rules"),
             "rpm has no package rules section"
@@ -3076,6 +3769,14 @@ mod tests {
         assert!(
             !panel.contains("/sources/order"),
             "no reorder control when read-only"
+        );
+        assert!(
+            !panel.contains("<form") && !panel.contains("<button"),
+            "no forms or buttons when read-only: {panel}"
+        );
+        assert!(
+            !panel.contains("data-upstream-modal"),
+            "no modals when read-only"
         );
         let (status, panel) = request(
             &ctx,
@@ -3200,6 +3901,18 @@ mod tests {
                 _ => Lang::En,
             };
             let t = get_translations(parsed);
+            assert!(
+                panel.contains(t.upstream_edit_title),
+                "{lang}: edit modal title"
+            );
+            assert!(
+                panel.contains(t.upstream_add_title),
+                "{lang}: add modal title"
+            );
+            assert!(
+                panel.contains(t.upstream_rule_add_title),
+                "{lang}: rule add modal title"
+            );
             assert_eq!(t.upstream_local, tr_local, "{lang}: local translation");
             assert_eq!(
                 t.upstream_ignore_version, tr_ignore,
@@ -3216,6 +3929,46 @@ mod tests {
                 t.upstream_order_sources, tr_order,
                 "{lang}: order sources translation"
             );
+        }
+        let modal_texts = [
+            (
+                Lang::En,
+                "Edit upstream source",
+                "Add upstream source",
+                "Edit package rule",
+                "Add package rule",
+                "Close",
+            ),
+            (
+                Lang::Ru,
+                "Редактировать источник upstream",
+                "Добавить источник upstream",
+                "Редактировать правило источников пакетов",
+                "Добавить правило источников пакетов",
+                "Закрыть",
+            ),
+            (
+                Lang::Zh,
+                "编辑上游源",
+                "添加上游源",
+                "编辑包源规则",
+                "添加包源规则",
+                "关闭",
+            ),
+        ];
+        for (lang, edit_title, add_title, rule_edit_title, rule_add_title, close) in modal_texts {
+            let t = get_translations(lang);
+            assert_eq!(t.upstream_edit_title, edit_title, "{lang:?}: edit title");
+            assert_eq!(t.upstream_add_title, add_title, "{lang:?}: add title");
+            assert_eq!(
+                t.upstream_rule_edit_title, rule_edit_title,
+                "{lang:?}: rule edit title"
+            );
+            assert_eq!(
+                t.upstream_rule_add_title, rule_add_title,
+                "{lang:?}: rule add title"
+            );
+            assert_eq!(t.upstream_close, close, "{lang:?}: close label");
         }
     }
 
@@ -3409,8 +4162,22 @@ mod tests {
             r".bg-cyan-900\/30",
             ".border-cyan-800",
             ".cursor-pointer",
-            r".md\:grid-cols-2",
-            r".md\:col-span-2",
+            r".bg-black\/60",
+            r".max-h-\[90vh\]",
+            ".overflow-y-auto",
+            ".w-full",
+            ".max-w-lg",
+            ".shrink-0",
+            ".flex-1",
+            ".truncate",
+            ".text-base",
+            r".text-\[10px\]",
+            ".leading-none",
+            r".px-1\.5",
+            r".py-1\.5",
+            ".pt-3",
+            ".mt-3",
+            ".space-y-1",
         ];
         for selector in required {
             assert!(css.contains(selector), "tailwind.css is missing {selector}");
