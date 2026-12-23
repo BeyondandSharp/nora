@@ -3395,7 +3395,7 @@ mod registry_pages {
             "metadata is not a package row"
         );
         assert!(
-            detail.contains("/apk/alpine/v3.22/main/x86_64/") && detail.contains("sudo apk update"),
+            detail.contains("/apk/alpine/v3.22/main") && detail.contains("sudo apk update"),
             "apk client hint"
         );
     }

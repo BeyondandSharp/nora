@@ -66,8 +66,12 @@ effect without rules.
 
 ## Client setup
 
+`apk` appends the architecture directory (`x86_64`, `aarch64`, ...) itself, so the
+repository line stops at the component; writing the architecture into it makes
+`apk` request `…/x86_64/x86_64/APKINDEX.tar.gz` and the update fails.
+
 ```bash
-echo 'http://nora:4000/apk/alpine/v3.22/main/x86_64/' >> /etc/apk/repositories
+echo 'http://nora:4000/apk/alpine/v3.22/main' >> /etc/apk/repositories
 apk update
 apk add <package>
 ```

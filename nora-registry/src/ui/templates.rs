@@ -1357,7 +1357,7 @@ pub fn render_package_detail(
             base_url, name, name
         ),
         Some(RegistryType::Apk) => format!(
-            "echo '{}/apk/{}/v3.22/main/x86_64/' | sudo tee -a /etc/apk/repositories && sudo apk update",
+            "echo '{}/apk/{}/v3.22/main' | sudo tee -a /etc/apk/repositories && sudo apk update",
             base_url, name
         ),
         Some(RegistryType::Cpan) => {
