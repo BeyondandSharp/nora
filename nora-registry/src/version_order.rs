@@ -49,6 +49,7 @@ pub(crate) fn compare(registry: RegistryType, a: &str, b: &str) -> Option<Orderi
         }
         RegistryType::Rpm => cmp_rpm_evr(a, b),
         RegistryType::Deb => cmp_deb(a, b),
+        RegistryType::Apk => cmp_apk(a, b),
         RegistryType::Cpan => cmp_cpan(a, b),
         RegistryType::Composer => {
             let a = crate::registry::composer::normalize_version(a)?;
@@ -897,6 +898,190 @@ fn cmp_deb(a: &str, b: &str) -> Option<Ordering> {
 }
 
 // ============================================================================
+// Alpine APK versions
+// ============================================================================
+
+/// One token of an Alpine APK upstream version. Ordering at a token position is a total
+/// order: negative suffixes (`_alpha`..`_rc`) sort before the end of the version (a
+/// pre-release), the end itself sorts as a zero number, then positive numbers, letters, and
+/// positive suffixes (`_cvs`..`_p`) sort last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApkToken {
+    Suffix(i32),
+    Number(String),
+    Letter(char),
+}
+
+struct ApkVersion {
+    epoch: String,
+    tokens: Vec<ApkToken>,
+    revision: String,
+}
+
+/// Alpine's version suffixes, lowest to highest around the release: pre-releases sort below
+/// the bare version, post-release tags above it.
+const APK_SUFFIXES: &[(&str, i32)] = &[
+    ("alpha", -4),
+    ("beta", -3),
+    ("pre", -2),
+    ("rc", -1),
+    ("cvs", 1),
+    ("svn", 2),
+    ("git", 3),
+    ("hg", 4),
+    ("p", 5),
+];
+
+fn parse_apk_version(input: &str) -> Option<ApkVersion> {
+    let text = input.trim();
+    if text.is_empty() || !text.is_ascii() {
+        return None;
+    }
+    let (epoch, rest) = match text.split_once(':') {
+        Some((epoch, rest)) => {
+            if !all_digits(epoch) || rest.contains(':') {
+                return None;
+            }
+            (epoch, rest)
+        }
+        None => ("0", text),
+    };
+    let (upstream, revision) = match rest.split_once('-') {
+        Some((upstream, rev)) => {
+            if upstream.contains('-') {
+                return None;
+            }
+            let number = rev.strip_prefix('r')?;
+            if upstream.is_empty() || !all_digits(number) {
+                return None;
+            }
+            (upstream, number)
+        }
+        None => (rest, "0"),
+    };
+    let bytes = upstream.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte.is_ascii_digit() {
+            let start = at;
+            while at < bytes.len() && bytes[at].is_ascii_digit() {
+                at += 1;
+            }
+            tokens.push(ApkToken::Number(upstream[start..at].to_string()));
+        } else if byte == b'.' {
+            if at == 0
+                || at + 1 >= bytes.len()
+                || bytes[at + 1] == b'.'
+                || bytes[at + 1] == b'_'
+                || bytes[at - 1] == b'_'
+            {
+                return None;
+            }
+            at += 1;
+        } else if byte == b'_' {
+            if at == 0 || at + 1 >= bytes.len() || bytes[at - 1] == b'.' {
+                return None;
+            }
+            let rest = &upstream[at + 1..];
+            let (name, rank) = APK_SUFFIXES
+                .iter()
+                .find(|(name, _)| rest.starts_with(name))?;
+            let end = at + 1 + name.len();
+            if end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                return None;
+            }
+            tokens.push(ApkToken::Suffix(*rank));
+            at = end;
+        } else if byte.is_ascii_alphabetic() {
+            tokens.push(ApkToken::Letter(byte as char));
+            at += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(ApkVersion {
+        epoch: epoch.to_string(),
+        tokens,
+        revision: revision.to_string(),
+    })
+}
+
+fn apk_token_class(token: &ApkToken) -> u8 {
+    match token {
+        ApkToken::Suffix(rank) if *rank < 0 => 0,
+        ApkToken::Number(value) if value.bytes().all(|b| b == b'0') => 1,
+        ApkToken::Number(_) => 2,
+        ApkToken::Letter(_) => 3,
+        ApkToken::Suffix(_) => 4,
+    }
+}
+
+fn cmp_apk_token(a: &ApkToken, b: &ApkToken) -> Ordering {
+    let (class_a, class_b) = (apk_token_class(a), apk_token_class(b));
+    if class_a != class_b {
+        return class_a.cmp(&class_b);
+    }
+    match (a, b) {
+        (ApkToken::Suffix(x), ApkToken::Suffix(y)) => x.cmp(y),
+        (ApkToken::Number(x), ApkToken::Number(y)) => cmp_digits(x, y),
+        (ApkToken::Letter(x), ApkToken::Letter(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
+/// How a token compares with the end of a version (a missing token, class 1).
+fn cmp_apk_token_to_missing(token: &ApkToken) -> Ordering {
+    match apk_token_class(token) {
+        0 => Ordering::Less,
+        1 => Ordering::Equal,
+        _ => Ordering::Greater,
+    }
+}
+
+fn cmp_apk_tokens(a: &[ApkToken], b: &[ApkToken]) -> Ordering {
+    let mut at = 0;
+    loop {
+        match (a.get(at), b.get(at)) {
+            (None, None) => return Ordering::Equal,
+            (Some(x), None) => {
+                let ordering = cmp_apk_token_to_missing(x);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (None, Some(y)) => {
+                let ordering = cmp_apk_token_to_missing(y).reverse();
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let ordering = cmp_apk_token(x, y);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+        at += 1;
+    }
+}
+
+fn cmp_apk(a: &str, b: &str) -> Option<Ordering> {
+    let a = parse_apk_version(a)?;
+    let b = parse_apk_version(b)?;
+    Some(
+        cmp_digits(&a.epoch, &b.epoch)
+            .then_with(|| cmp_apk_tokens(&a.tokens, &b.tokens))
+            .then_with(|| cmp_digits(&a.revision, &b.revision)),
+    )
+}
+
+// ============================================================================
 // CPAN decimal versions
 // ============================================================================
 
@@ -1097,6 +1282,24 @@ mod tests {
             (RegistryType::Deb, "1.0+git", "1.0", Some(Greater)),
             (RegistryType::Deb, "1.0a", "1.0", Some(Greater)),
             (RegistryType::Deb, "abc", "1.0", None),
+            (RegistryType::Apk, "1.36.1-r0", "1.36.1-r29", Some(Less)),
+            (RegistryType::Apk, "1.36.1-r29", "1.36.2-r0", Some(Less)),
+            (RegistryType::Apk, "1.0_alpha1", "1.0_beta1", Some(Less)),
+            (RegistryType::Apk, "1.0_beta1", "1.0_pre1", Some(Less)),
+            (RegistryType::Apk, "1.0_pre1", "1.0_rc1", Some(Less)),
+            (RegistryType::Apk, "1.0_rc1", "1.0", Some(Less)),
+            (RegistryType::Apk, "1.0", "1.0_cvs1", Some(Less)),
+            (RegistryType::Apk, "1.0_cvs1", "1.0_svn1", Some(Less)),
+            (RegistryType::Apk, "1.0_svn1", "1.0_git1", Some(Less)),
+            (RegistryType::Apk, "1.0_git1", "1.0_hg1", Some(Less)),
+            (RegistryType::Apk, "1.0_hg1", "1.0_p1", Some(Less)),
+            (RegistryType::Apk, "1.0_p1", "1.0_p2", Some(Less)),
+            (RegistryType::Apk, "1.0", "1.0-r0", Some(Equal)),
+            (RegistryType::Apk, "1.0", "1.0.0", Some(Equal)),
+            (RegistryType::Apk, "1:1.0", "2.0", Some(Greater)),
+            (RegistryType::Apk, "1.10", "1.9", Some(Greater)),
+            (RegistryType::Apk, "1.0_alpha", "1.0_alpha1", Some(Less)),
+            (RegistryType::Apk, "abc", "1.0", None),
             (RegistryType::Cpan, "1.10", "1.9", Some(Less)),
             (RegistryType::Cpan, "1.2", "1.20", Some(Equal)),
             (RegistryType::Cpan, "1.0", "1", Some(Equal)),
@@ -1159,6 +1362,15 @@ mod tests {
             (RegistryType::Deb, "abc"),
             (RegistryType::Deb, "1.0-"),
             (RegistryType::Deb, ":1.0"),
+            (RegistryType::Apk, "abc"),
+            (RegistryType::Apk, "1.0-"),
+            (RegistryType::Apk, "1.0-r"),
+            (RegistryType::Apk, "1.0-rx"),
+            (RegistryType::Apk, ":1.0"),
+            (RegistryType::Apk, "1:2.0:3"),
+            (RegistryType::Apk, "1..0"),
+            (RegistryType::Apk, "1.0_unknown"),
+            (RegistryType::Apk, "v1.0"),
             (RegistryType::Cpan, "abc"),
             (RegistryType::Cpan, "1.2_3_4"),
             (RegistryType::Cpan, "1_2"),
@@ -1201,6 +1413,11 @@ mod tests {
                 Some("1:0.1"),
             ),
             (RegistryType::Deb, &["1.0~rc1", "1.0", "2.0"], Some("2.0")),
+            (
+                RegistryType::Apk,
+                &["1.0_alpha1", "1.36.1-r29", "1.0_p1", "1.36.1-r0"],
+                Some("1.36.1-r29"),
+            ),
             (RegistryType::Cpan, &["1.9", "1.10", "1.2"], Some("1.9")),
             (RegistryType::Cargo, &[], None),
             (RegistryType::Cargo, &["not", "1.0"], None),
@@ -1308,6 +1525,25 @@ mod tests {
             ],
             RegistryType::Deb => vec![
                 "1.0~rc1", "1.0", "1.0-0", "1.0-1", "1.0-2", "1.0+git", "1.0a", "1:0.1", "2.0",
+            ],
+            RegistryType::Apk => vec![
+                "0.9",
+                "1.0_alpha1",
+                "1.0_beta2",
+                "1.0_pre1",
+                "1.0_rc1",
+                "1.0",
+                "1.0_cvs1",
+                "1.0_svn1",
+                "1.0_git20240101",
+                "1.0_hg1",
+                "1.0_p1",
+                "1.0_p2",
+                "1.0.1",
+                "1.0-r0",
+                "1.0-r1",
+                "1.36.1-r29",
+                "1:0.1",
             ],
             RegistryType::Cpan => vec![
                 "1", "1.0", "1.2", "1.2.3", "1.2.3.4", "v1.2.3", "1.02", "1.9", "1.10",
@@ -1458,6 +1694,10 @@ mod repo_generation_tests {
 
     #[test]
     fn repo_generation_is_only_defined_for_rpm_and_deb() {
+        // APK is repository-routed with exact-file requests, but its index has no repository
+        // generation (no revision/date): its upstreams stay in configured order. It belongs on
+        // the no-generation side with every other format.
+        assert_eq!(compare_repo_generation(RegistryType::Apk, "1", "2"), None);
         for registry in RegistryType::all() {
             if matches!(registry, RegistryType::Rpm | RegistryType::Deb) {
                 continue;

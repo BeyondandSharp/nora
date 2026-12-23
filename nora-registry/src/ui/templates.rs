@@ -277,7 +277,9 @@ pub fn render_registry_list_paginated(
 
     let version_label = match RegistryType::from_str_opt(registry_type) {
         Some(RegistryType::Docker) => t.tags,
-        Some(RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb) => t.items,
+        Some(RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk) => {
+            t.items
+        }
         _ => t.versions,
     };
 
@@ -1354,6 +1356,10 @@ pub fn render_package_detail(
             "echo 'deb [trusted=yes] {}/deb/{} ./' | sudo tee /etc/apt/sources.list.d/nora-{}.list && sudo apt-get update",
             base_url, name, name
         ),
+        Some(RegistryType::Apk) => format!(
+            "echo '{}/apk/{}/v3.22/main/x86_64/' | sudo tee -a /etc/apk/repositories && sudo apk update",
+            base_url, name
+        ),
         Some(RegistryType::Cpan) => {
             let distribution = name.rsplit('/').next().unwrap_or(name);
             let package_name = distribution.replace('-', "::");
@@ -1530,7 +1536,10 @@ if (copyBtn) {{ copyBtn.addEventListener('click', function() {{
         metadata_panel = metadata_panel,
         versions_label = if matches!(rt, Some(RegistryType::Raw | RegistryType::HuggingFace)) {
             _t.files
-        } else if matches!(rt, Some(RegistryType::Rpm | RegistryType::Deb)) {
+        } else if matches!(
+            rt,
+            Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk)
+        ) {
             _t.items
         } else {
             _t.versions
@@ -1543,7 +1552,10 @@ if (copyBtn) {{ copyBtn.addEventListener('click', function() {{
         } else if rt == Some(RegistryType::HuggingFace) {
             // Hugging Face files are cached by content, named by their digest.
             _t.digest
-        } else if matches!(rt, Some(RegistryType::Rpm | RegistryType::Deb)) {
+        } else if matches!(
+            rt,
+            Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk)
+        ) {
             _t.items
         } else {
             _t.versions
@@ -2065,6 +2077,7 @@ fn get_registry_icon(registry_type: &str) -> &'static str {
         Some(RegistryType::Conan) => icons::CONAN,
         Some(RegistryType::Rpm) => icons::RPM,
         Some(RegistryType::Deb) => icons::DEB,
+        Some(RegistryType::Apk) => icons::APK,
         Some(RegistryType::Cpan) => icons::CPAN,
         Some(RegistryType::Composer) => icons::COMPOSER,
         Some(RegistryType::HuggingFace) => icons::HF,
@@ -2091,6 +2104,7 @@ fn get_registry_title(registry_type: &str) -> &'static str {
         Some(RegistryType::Conan) => "Conan (C/C++)",
         Some(RegistryType::Rpm) => "RPM (yum/dnf)",
         Some(RegistryType::Deb) => "Debian (APT)",
+        Some(RegistryType::Apk) => "Alpine (APK)",
         Some(RegistryType::Cpan) => "CPAN",
         Some(RegistryType::Composer) => "Composer (PHP)",
         Some(RegistryType::HuggingFace) => "Hugging Face Hub",

@@ -1,6 +1,6 @@
 # NORA
 
-**One binary, eighteen package formats, no database.** NORA is a self-hosted artifact registry and pull-through cache for Docker, Maven, npm, PyPI, Cargo, Go and more, with supply-chain controls built in.
+**One binary, nineteen package formats, no database.** NORA is a self-hosted artifact registry and pull-through cache for Docker, Maven, npm, PyPI, Cargo, Go and more, with supply-chain controls built in.
 
 [![Release](https://img.shields.io/github/v/release/getnora-io/nora)](https://github.com/getnora-io/nora/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -25,7 +25,7 @@ Open [http://localhost:4000/ui/](http://localhost:4000/ui/): the registry is rea
 ## Why NORA
 
 - **Small and quick to start.** A static binary of about 31 MB with no database and no runtime to install; it answers in under a second and idles at about 20 MB of memory ([BENCHMARKS.md](BENCHMARKS.md)).
-- **Eighteen formats, hosted and proxied.** One registry for containers, language packages, OS packages and Hugging Face models, on local disk, S3-compatible storage or Google Cloud Storage.
+- **Nineteen formats, hosted and proxied.** One registry for containers, language packages, OS packages and Hugging Face models, on local disk, S3-compatible storage or Google Cloud Storage.
 - **What you publish stays yours.** A package, crate or image published to NORA is never replaced by an upstream package of the same name. Curation — allowlist, blocklist, minimum release age, quarantine of new versions, internal namespaces — decides what reaches your builds.
 - **Ready to operate.** A web UI in English, Russian and Chinese — browsing, API tokens with read, write and admin roles, and an admin settings page that also edits every format's upstream sources — keyless publishing from GitHub Actions and GitLab CI with OIDC, rate limits, an audit log and Prometheus metrics.
 - **Works without the internet.** `nora mirror` prefetches what your lockfiles name for air-gapped networks, `nora import` moves an Artifactory or Nexus repository in, and `nora backup` / `nora restore` keep a copy.
@@ -51,9 +51,10 @@ Open [http://localhost:4000/ui/](http://localhost:4000/ui/): the registry is rea
 | Composer (PHP) | ✅ | ✅ |
 | RPM (yum, dnf) | opt-in | ✅ |
 | Debian / APT | opt-in | ✅ |
+| Alpine / APK | opt-in | — |
 | Hugging Face Hub | opt-in | — |
 
-Opt-in: the Hugging Face proxy (`NORA_HF_ENABLED=true`) and RPM/Debian pull-through (`[rpm.proxies]`, `[deb.proxies]`). Default upstreams, protocol coverage and client notes for each format: [COMPAT.md](COMPAT.md).
+Opt-in: the Hugging Face proxy (`NORA_HF_ENABLED=true`), RPM/Debian pull-through (`[rpm.proxies]`, `[deb.proxies]`) and the Alpine APK proxy (`NORA_APK_ENABLED=true` / `[apk] enabled = true` with `[apk.proxies]`). Default upstreams, protocol coverage and client notes for each format: [COMPAT.md](COMPAT.md).
 
 ## Install
 

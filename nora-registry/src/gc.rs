@@ -373,7 +373,7 @@ pub async fn run_gc(
         );
     }
 
-    // Proxy-cache eviction (#866): size-based LRU for rpm/deb/hf proxy-cached
+    // Proxy-cache eviction (#866): size-based LRU for rpm/deb/apk/hf proxy-cached
     // files that have no sidecar and are not indexes.
     let proxy_cache_eviction =
         evict_proxy_cache(storage, publish_locks, proxy_cache_max_bytes, dry_run).await;
@@ -398,6 +398,7 @@ pub async fn run_gc(
         "conan/",
         "rpm/",
         "deb/",
+        "apk/",
         "cpan/",
         "composer/",
     ] {
@@ -1312,7 +1313,7 @@ pub struct ProxyCacheEviction {
     /// Bytes freed by eviction.
     pub bytes_freed: u64,
     /// Why nothing was evicted, when the phase did not run: off (`max_bytes = 0`), or one of
-    /// its listings failed — the least-recently-used order over rpm/, deb/ and hf/ is one order,
+    /// its listings failed — the least-recently-used order over rpm/, deb/, apk/ and hf/ is one order,
     /// and with part of it unknown nothing is evicted.
     pub skipped: Option<PhaseSkip>,
 }
@@ -1338,12 +1339,13 @@ fn is_index_file(key: &str) -> bool {
             | "Release"
             | "Release.gpg"
             | "InRelease"
+            | "APKINDEX.tar.gz"
     )
 }
 
-/// Evict proxy-cached artifacts (rpm/deb/hf) when total size exceeds `max_bytes`.
+/// Evict proxy-cached artifacts (rpm/deb/apk/hf) when total size exceeds `max_bytes`.
 ///
-/// Proxy-cached files = files under `rpm/` or `deb/` that:
+/// Proxy-cached files = files under `rpm/`, `deb/` or `apk/` that:
 /// - have NO corresponding `.nora-meta/` sidecar (hosted packages have one)
 /// - are NOT themselves under `.nora-meta/`
 /// - are NOT index files (repodata/, Packages, Release, etc.)
@@ -1369,7 +1371,7 @@ async fn evict_proxy_cache(
     let mut proxy_files: Vec<(String, u64, u64)> = Vec::new(); // (key, size, mtime)
     let mut sidecar_covered: HashSet<String> = HashSet::new();
 
-    for prefix in ["rpm/", "deb/", "hf/"] {
+    for prefix in ["rpm/", "deb/", "apk/", "hf/"] {
         let entries = match storage.list_with_meta(prefix).await {
             Ok(e) => e,
             Err(e) => {

@@ -25,7 +25,7 @@ use crate::AppState;
     info(
         title = "Nora",
         version = "1.4.15",
-        description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, CPAN, and Composer",
+        description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, Alpine/APK, CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")
     ),
@@ -51,6 +51,7 @@ use crate::AppState;
         (name = "conan", description = "Conan V2 Registry Proxy API (C/C++)"),
         (name = "rpm", description = "RPM (yum/dnf) Hosted & Pull-Through Repository API"),
         (name = "deb", description = "Debian (APT) Hosted & Pull-Through Repository API"),
+        (name = "apk", description = "Alpine (APK) Read-Only Pull-Through Proxy API (opt-in: NORA_APK_ENABLED=true)"),
         (name = "cpan", description = "CPAN (Perl Archive) Proxy API"),
         (name = "composer", description = "Composer (PHP) Registry API"),
         (name = "hf", description = "Hugging Face Hub Pull-Through Proxy API (opt-in: NORA_HF_ENABLED=true)"),
@@ -139,6 +140,9 @@ use crate::AppState;
         crate::openapi::deb_delete,
         crate::openapi::deb_pubkey,
         crate::openapi::deb_reindex,
+        // Alpine (APK)
+        crate::openapi::apk_download,
+        crate::openapi::apk_head,
         // CPAN
         crate::openapi::cpan_index,
         crate::openapi::cpan_download,
@@ -1395,6 +1399,49 @@ pub async fn deb_pubkey() {}
     )
 )]
 pub async fn deb_reindex() {}
+
+// -------------------- Alpine (APK) --------------------
+
+/// Download an APK repository index or package (read-only pull-through proxy)
+#[utoipa::path(
+    get,
+    path = "/apk/{repo}/{path}",
+    tag = "apk",
+    params(
+        ("repo" = String, Path, description = "Repository name from [apk.proxies]"),
+        ("path" = String, Path, description = "Repository path under the upstream root, e.g. v3.22/main/x86_64/APKINDEX.tar.gz or v3.22/main/x86_64/busybox-1.36.1-r29.apk")
+    ),
+    responses(
+        (status = 200, description = "File bytes passed through unchanged. .apk packages are cached forever; metadata such as APKINDEX.tar.gz is fresh within apk.metadata_ttl, then revalidated", content_type = "application/octet-stream"),
+        (status = 400, description = "Invalid repository name or path"),
+        (status = 403, description = "Refused by curation (digest quarantine of [curation.apk], .apk packages only)"),
+        (status = 404, description = "Repository not configured or file not found"),
+        (status = 413, description = "Package exceeds apk.max_file_size"),
+        (status = 429, description = "Rate limit exceeded, or the upstream rate limit when apk.upstream_429_retryable is true (Retry-After header)"),
+        (status = 502, description = "Upstream unavailable, refused credentials, or an egress guard refusal"),
+        (status = 503, description = "Upstream circuit breaker open")
+    )
+)]
+pub async fn apk_download() {}
+
+/// Check whether a cached APK repository file exists and its size
+#[utoipa::path(
+    head,
+    path = "/apk/{repo}/{path}",
+    tag = "apk",
+    params(
+        ("repo" = String, Path, description = "Repository name from [apk.proxies]"),
+        ("path" = String, Path, description = "Repository path under the upstream root")
+    ),
+    responses(
+        (status = 200, description = "Cached file exists; Content-Length header contains its size"),
+        (status = 400, description = "Invalid repository name or path"),
+        (status = 403, description = "Refused by curation (digest quarantine of [curation.apk], .apk packages only)"),
+        (status = 404, description = "Repository not configured or file not cached"),
+        (status = 413, description = "Package exceeds apk.max_file_size")
+    )
+)]
+pub async fn apk_head() {}
 
 // -------------------- CPAN --------------------
 

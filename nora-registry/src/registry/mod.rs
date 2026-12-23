@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), deny(clippy::disallowed_types))]
 
 pub(crate) mod ansible;
+pub(crate) mod apk;
 pub(crate) mod cargo_registry;
 pub(crate) mod composer;
 mod conan;
@@ -33,6 +34,7 @@ mod head_decision_tests;
 mod ns_isolation_metadata_tests;
 
 pub use ansible::routes as ansible_routes;
+pub use apk::routes as apk_routes;
 pub(crate) use cargo_registry::canonical_crate_name;
 pub use cargo_registry::rebuild_crate_name_records as rebuild_cargo_name_records;
 pub use cargo_registry::routes as cargo_routes;
@@ -1178,23 +1180,25 @@ pub(crate) fn rpm_upstream_path_ok(path: &str) -> bool {
     path_bytes_within(path, b"-_+~:^")
 }
 
-/// The digest quarantine of a proxied rpm/deb repository: its own override, else the global one.
+/// The digest quarantine of a proxied rpm/deb/apk repository: its own override, else the global one.
 pub(crate) fn repo_quarantine_policy(
     state: &AppState,
     registry: &'static str,
 ) -> (crate::digest_quarantine::QuarantineMode, i64) {
     let scoped = match registry {
-        "rpm" => &state.config.curation.rpm,
-        _ => &state.config.curation.deb,
+        "rpm" => Some(&state.config.curation.rpm),
+        "deb" => Some(&state.config.curation.deb),
+        "apk" => Some(&state.config.curation.apk),
+        _ => None,
     };
     let global = &state.config.curation;
-    crate::digest_quarantine::resolve_global(
-        scoped.quarantine.as_ref().or(global.quarantine.as_ref()),
-        scoped
-            .quarantine_ttl
-            .as_deref()
-            .or(global.quarantine_ttl.as_deref()),
-    )
+    let quarantine = scoped
+        .and_then(|s| s.quarantine.as_ref())
+        .or(global.quarantine.as_ref());
+    let quarantine_ttl = scoped
+        .and_then(|s| s.quarantine_ttl.as_deref())
+        .or(global.quarantine_ttl.as_deref());
+    crate::digest_quarantine::resolve_global(quarantine, quarantine_ttl)
 }
 
 /// The quarantine gate on a package of a proxied rpm/deb repository with the SHA-256 `sha256`.
@@ -5134,7 +5138,12 @@ mod release_date_read {
                 "{rt}: global rule"
             );
         }
-        let refused = [RegistryType::Rpm, RegistryType::Deb, RegistryType::Cpan];
+        let refused = [
+            RegistryType::Rpm,
+            RegistryType::Deb,
+            RegistryType::Apk,
+            RegistryType::Cpan,
+        ];
         for &target in RegistryType::all() {
             let ctx = start();
             if ctx
@@ -5196,6 +5205,7 @@ mod curation_label_whitelist {
             RegistryType::Ansible,
             include_str!("ansible.rs"),
         ),
+        ("apk.rs", RegistryType::Apk, include_str!("apk.rs")),
         (
             "cargo_registry.rs",
             RegistryType::Cargo,

@@ -451,6 +451,7 @@ fn is_repo_index_key(registry: RegistryType, repo: &str, key: &str) -> bool {
                     .any(|suffix| rest.ends_with(suffix))
                 || rest.contains("/by-hash/")
         }
+        RegistryType::Apk => rest == "APKINDEX.tar.gz" || rest.ends_with("/APKINDEX.tar.gz"),
         _ => false,
     }
 }

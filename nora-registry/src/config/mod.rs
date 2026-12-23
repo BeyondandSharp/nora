@@ -416,6 +416,8 @@ pub struct Config {
     #[serde(default)]
     pub deb: DebConfig,
     #[serde(default)]
+    pub apk: ApkConfig,
+    #[serde(default)]
     pub cpan: CpanConfig,
     #[serde(default)]
     pub composer: ComposerConfig,
@@ -475,6 +477,7 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
         RegistryType::Conan => "NORA_CONAN_ENABLED",
         RegistryType::Rpm => "NORA_RPM_ENABLED",
         RegistryType::Deb => "NORA_DEB_ENABLED",
+        RegistryType::Apk => "NORA_APK_ENABLED",
         RegistryType::Cpan => "NORA_CPAN_ENABLED",
         RegistryType::Composer => "NORA_COMPOSER_ENABLED",
         RegistryType::HuggingFace => "NORA_HF_ENABLED",
@@ -484,7 +487,7 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
 /// The release-date check of `rt`'s downloads, as each handler calls curation.
 pub(crate) fn release_date_check(rt: RegistryType) -> ReleaseDateCheck {
     match rt {
-        RegistryType::Rpm | RegistryType::Deb => ReleaseDateCheck::NoNameOrDate,
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk => ReleaseDateCheck::NoNameOrDate,
         // registry/cpan.rs passes no publish date; a Hub commit has none NORA reads.
         RegistryType::Cpan | RegistryType::HuggingFace => ReleaseDateCheck::NoDate,
         RegistryType::Docker
@@ -662,6 +665,7 @@ impl Config {
                 RegistryType::Conan => self.conan.enabled = on,
                 RegistryType::Rpm => self.rpm.enabled = on,
                 RegistryType::Deb => self.deb.enabled = on,
+                RegistryType::Apk => self.apk.enabled = on,
                 RegistryType::Cpan => self.cpan.enabled = on,
                 RegistryType::Composer => self.composer.enabled = on,
                 RegistryType::HuggingFace => self.hf.enabled = on,
@@ -716,6 +720,9 @@ impl Config {
         }
         if self.deb.enabled {
             set.insert(RegistryType::Deb);
+        }
+        if self.apk.enabled {
+            set.insert(RegistryType::Apk);
         }
         if self.cpan.enabled {
             set.insert(RegistryType::Cpan);
@@ -779,6 +786,7 @@ impl Config {
             RegistryType::Conan => self.conan.enabled && !self.conan.upstreams().is_empty(),
             RegistryType::Rpm => self.rpm.enabled && !self.rpm.upstreams().is_empty(),
             RegistryType::Deb => self.deb.enabled && !self.deb.upstreams().is_empty(),
+            RegistryType::Apk => self.apk.enabled && !self.apk.upstreams().is_empty(),
             RegistryType::Cpan => self.cpan.enabled && !self.cpan.upstreams().is_empty(),
             RegistryType::Composer => {
                 self.composer.enabled && !self.composer.upstreams().is_empty()
@@ -819,6 +827,7 @@ impl Config {
             RegistryType::Conan => self.curation.conan.quarantine.as_ref(),
             RegistryType::Rpm => self.curation.rpm.quarantine.as_ref(),
             RegistryType::Deb => self.curation.deb.quarantine.as_ref(),
+            RegistryType::Apk => self.curation.apk.quarantine.as_ref(),
             // Raw is hosted-only: no curation override, no quarantine gate in
             // its handlers (quarantine gates proxy downloads).
             RegistryType::Raw => return QuarantineMode::Off,
@@ -1042,6 +1051,7 @@ impl Config {
         for (format, env_var, entry_list) in [
             ("rpm", "NORA_RPM_PROXIES", &self.rpm.proxies),
             ("deb", "NORA_DEB_PROXIES", &self.deb.proxies),
+            ("apk", "NORA_APK_PROXIES", &self.apk.proxies),
         ] {
             if std::env::var(env_var).is_ok() {
                 continue;
@@ -1170,6 +1180,12 @@ impl Config {
                 .collect(),
             RegistryType::Deb => self
                 .deb
+                .upstreams()
+                .iter()
+                .map(|u| u.url.to_string())
+                .collect(),
+            RegistryType::Apk => self
+                .apk
                 .upstreams()
                 .iter()
                 .map(|u| u.url.to_string())
@@ -1758,6 +1774,7 @@ impl Config {
             self.conan.proxies_problems(),
             self.rpm.proxies_problems(),
             self.deb.proxies_problems(),
+            self.apk.proxies_problems(),
             self.cpan.proxies_problems(),
             self.hf.proxies_problems(),
         ] {
@@ -2013,6 +2030,7 @@ impl Config {
         self.conan.apply_env_overrides();
         self.rpm.apply_env_overrides();
         self.deb.apply_env_overrides();
+        self.apk.apply_env_overrides();
         self.cpan.apply_env_overrides();
         self.composer.apply_env_overrides();
         self.hf.apply_env_overrides();
@@ -3204,6 +3222,7 @@ proxies = [
         assert_serde_default_eq_default::<ConanConfig>("conan");
         assert_serde_default_eq_default::<RpmConfig>("rpm");
         assert_serde_default_eq_default::<DebConfig>("deb");
+        assert_serde_default_eq_default::<ApkConfig>("apk");
         assert_serde_default_eq_default::<CpanConfig>("cpan");
         assert_serde_default_eq_default::<ComposerConfig>("composer");
         assert_serde_default_eq_default::<HfConfig>("hf");
@@ -3505,7 +3524,12 @@ proxies = [
         }
         assert_eq!(
             maps,
-            ["circuit_breaker.overrides", "deb.proxies", "rpm.proxies"],
+            [
+                "apk.proxies",
+                "circuit_breaker.overrides",
+                "deb.proxies",
+                "rpm.proxies"
+            ],
             "only name-keyed maps may refuse a typo key; a struct here hides its typos"
         );
         assert_eq!(
@@ -5162,6 +5186,7 @@ proxies = [
             &mut config.curation.conan,
             &mut config.curation.rpm,
             &mut config.curation.deb,
+            &mut config.curation.apk,
             &mut config.curation.cpan,
             &mut config.curation.composer,
         ] {
@@ -5280,13 +5305,14 @@ proxies = [
         let _lock = env_lock();
         // rpm and deb downloads are not checked by name or release date: the value
         // could never apply, so startup says so instead of accepting it (#1098).
-        for registry in ["rpm", "deb"] {
+        for registry in ["rpm", "deb", "apk"] {
             let mut config = npm_hosted_only();
             config.curation.quarantine = Some(QuarantineMode::Enforce);
             let value = Some("3d".to_string());
             match registry {
                 "rpm" => config.curation.rpm.min_release_age = value,
-                _ => config.curation.deb.min_release_age = value,
+                "deb" => config.curation.deb.min_release_age = value,
+                _ => config.curation.apk.min_release_age = value,
             }
             let (_, errors) = config.validate_with_config_path(None);
             let key = format!("curation.{registry}.min_release_age");
@@ -5378,6 +5404,7 @@ proxies = [
             (RegistryType::Conan, Dated),
             (RegistryType::Rpm, NoNameOrDate),
             (RegistryType::Deb, NoNameOrDate),
+            (RegistryType::Apk, NoNameOrDate),
             (RegistryType::Cpan, NoDate),
             (RegistryType::Composer, Dated),
             (RegistryType::HuggingFace, NoDate),
@@ -5409,6 +5436,7 @@ proxies = [
             (RegistryType::Conan, "[conan]\nenabled = true\nproxy = \"https://center2.conan.io\"\n", none),
             (RegistryType::Rpm, "[rpm]\nenabled = true\n[rpm.proxies]\nfedora = \"https://repo.example.com/fedora\"\n", none),
             (RegistryType::Deb, "[deb]\nenabled = true\n[deb.proxies]\ndebian = \"https://deb.debian.org/debian\"\n", none),
+            (RegistryType::Apk, "[apk]\nenabled = true\n[apk.proxies]\nalpine = \"https://dl-cdn.alpinelinux.org/alpine\"\n", none),
             (RegistryType::Cpan, "[cpan]\nenabled = true\nproxy = \"https://www.cpan.org\"\n", none),
             (RegistryType::Composer, "[composer]\nenabled = true\nproxy = \"https://repo.packagist.org\"\n", |c| c.composer.proxies.clear()),
             (RegistryType::Composer, "[composer]\nenabled = true\nproxies = [\"https://repo.packagist.org\"]\n", |c| c.composer.proxy = None),
@@ -5434,6 +5462,7 @@ proxies = [
             RegistryType::Conan => (c.conan.enabled, c.conan.proxy) = (true, None),
             RegistryType::Rpm => (c.rpm.enabled, c.rpm.proxies) = (true, Default::default()),
             RegistryType::Deb => (c.deb.enabled, c.deb.proxies) = (true, Default::default()),
+            RegistryType::Apk => (c.apk.enabled, c.apk.proxies) = (true, Default::default()),
             RegistryType::Cpan => (c.cpan.enabled, c.cpan.proxy) = (true, None),
             RegistryType::Composer => {
                 (c.composer.enabled, c.composer.proxy, c.composer.proxies) = (true, None, vec![])
@@ -5460,6 +5489,7 @@ proxies = [
             RegistryType::Conan => c.conan.enabled = false,
             RegistryType::Rpm => c.rpm.enabled = false,
             RegistryType::Deb => c.deb.enabled = false,
+            RegistryType::Apk => c.apk.enabled = false,
             RegistryType::Cpan => c.cpan.enabled = false,
             RegistryType::Composer => c.composer.enabled = false,
             RegistryType::Raw => c.raw.enabled = false,
@@ -5521,7 +5551,7 @@ proxies = [
         for (rt, toml, fixup) in proxy_forms() {
             let dated = !matches!(
                 rt,
-                RegistryType::Rpm | RegistryType::Deb | RegistryType::Cpan
+                RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Cpan
             );
             let other = if rt == RegistryType::Docker {
                 "npm"
@@ -5800,7 +5830,7 @@ proxies = [
         let _lock = env_lock();
         // On an enabled rpm or deb proxy with no quarantine, the refusal still gives
         // the reason the value can never apply, not the quarantine one.
-        for registry in ["rpm", "deb"] {
+        for registry in ["rpm", "deb", "apk"] {
             let content = format!(
                 "[{registry}]\nenabled = true\n[{registry}.proxies]\nupstream = \"https://repo.example.com/{registry}\"\n[curation.{registry}]\nmin_release_age = \"3d\"\n"
             );
@@ -5877,6 +5907,7 @@ proxies = [
             RegistryType::Conan => Some("CONAN"),
             RegistryType::Rpm => Some("RPM"),
             RegistryType::Deb => Some("DEB"),
+            RegistryType::Apk => Some("APK"),
             RegistryType::Cpan => Some("CPAN"),
             RegistryType::Composer => Some("COMPOSER"),
             RegistryType::HuggingFace => None,

@@ -1048,6 +1048,7 @@ mod tests {
             "/conan/v2/conans/zlib",
             "/rpm/myrepo/repodata/repomd.xml",
             "/deb/myrepo/Packages",
+            "/apk/myrepo/v3.22/main/x86_64/APKINDEX.tar.gz",
         ] {
             assert!(
                 !is_own_surface(p),

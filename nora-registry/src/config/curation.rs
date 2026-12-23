@@ -139,6 +139,8 @@ pub struct CurationConfig {
     #[serde(default)]
     pub deb: RegistryCurationOverride,
     #[serde(default)]
+    pub apk: RegistryCurationOverride,
+    #[serde(default)]
     pub cpan: RegistryCurationOverride,
     #[serde(default)]
     pub composer: RegistryCurationOverride,
@@ -186,6 +188,7 @@ impl Default for CurationConfig {
             conan: RegistryCurationOverride::default(),
             rpm: RegistryCurationOverride::default(),
             deb: RegistryCurationOverride::default(),
+            apk: RegistryCurationOverride::default(),
             cpan: RegistryCurationOverride::default(),
             composer: RegistryCurationOverride::default(),
         }
@@ -217,6 +220,7 @@ impl CurationConfig {
             RegistryType::Conan => Some(&self.conan),
             RegistryType::Rpm => Some(&self.rpm),
             RegistryType::Deb => Some(&self.deb),
+            RegistryType::Apk => Some(&self.apk),
             RegistryType::Cpan => Some(&self.cpan),
             RegistryType::Composer => Some(&self.composer),
             RegistryType::HuggingFace => None,
@@ -265,6 +269,7 @@ impl CurationConfig {
             conan: _,
             rpm: _,
             deb: _,
+            apk: _,
             cpan: _,
             composer: _,
         } = self;
@@ -320,6 +325,7 @@ impl CurationConfig {
             RegistryType::Conan => Some(&mut self.conan),
             RegistryType::Rpm => Some(&mut self.rpm),
             RegistryType::Deb => Some(&mut self.deb),
+            RegistryType::Apk => Some(&mut self.apk),
             RegistryType::Cpan => Some(&mut self.cpan),
             RegistryType::Composer => Some(&mut self.composer),
             RegistryType::HuggingFace => None,
@@ -396,6 +402,7 @@ impl CurationConfig {
             ("CONAN", &mut self.conan),
             ("RPM", &mut self.rpm),
             ("DEB", &mut self.deb),
+            ("APK", &mut self.apk),
             ("CPAN", &mut self.cpan),
             ("COMPOSER", &mut self.composer),
         ] {

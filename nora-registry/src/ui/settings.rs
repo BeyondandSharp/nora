@@ -1779,7 +1779,7 @@ fn flag_badges(ignore_version: bool, explicit: bool, t: &Translations) -> String
 fn is_repo_format(format: &str) -> bool {
     matches!(
         RegistryType::from_str_opt(format),
-        Some(RegistryType::Rpm | RegistryType::Deb)
+        Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk)
     )
 }
 
@@ -3178,7 +3178,8 @@ mod tests {
              [ansible]\nproxies = [{ url = \"https://ansible.example/\", name = \"ansible-src\" }]\n\
              [cpan]\nproxies = [{ url = \"https://cpan.example/\", name = \"cpan-src\" }]\n\
              [rpm.proxies]\nfedora = { url = \"https://rpm.example/\", name = \"rpm-src\" }\n\
-             [deb.proxies]\ndebian = { url = \"https://deb.example/\", name = \"deb-src\" }\n",
+             [deb.proxies]\ndebian = { url = \"https://deb.example/\", name = \"deb-src\" }\n\
+             [apk.proxies]\nalpine = { url = \"https://apk.example/\", name = \"apk-src\" }\n",
         );
         let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
         let ctx = create_test_context_with_config(|_| {});
@@ -3196,6 +3197,7 @@ mod tests {
             "conan",
             "rpm",
             "deb",
+            "apk",
             "composer",
             "hf",
             "ansible",
@@ -3208,7 +3210,7 @@ mod tests {
                 html.contains(&format!(r#"id="upstream-panel-{format}""#)),
                 "{format}: missing server-rendered upstream panel"
             );
-            let add_label = if matches!(format, "docker" | "rpm" | "deb") {
+            let add_label = if matches!(format, "docker" | "rpm" | "deb" | "apk") {
                 "Add Repository"
             } else {
                 "Add Upstream"
@@ -3217,7 +3219,7 @@ mod tests {
                 html.contains(add_label),
                 "{format}: missing {add_label} button"
             );
-            if matches!(format, "docker" | "rpm" | "deb") {
+            if matches!(format, "docker" | "rpm" | "deb" | "apk") {
                 assert!(
                     html.contains("Add Source"),
                     "{format}: missing Add Source button"
@@ -3255,6 +3257,7 @@ mod tests {
                 "conan" => ("conan-src", "https://conan.example/"),
                 "rpm" => ("rpm-src", "https://rpm.example/"),
                 "deb" => ("deb-src", "https://deb.example/"),
+                "apk" => ("apk-src", "https://apk.example/"),
                 "composer" => ("composer-src", "https://composer.example/"),
                 "hf" => ("hf-src", "https://hf.example/"),
                 "ansible" => ("ansible-src", "https://ansible.example/"),
@@ -3269,9 +3272,15 @@ mod tests {
                 html.contains(url),
                 "{format}: configured source URL missing"
             );
-            if matches!(format, "rpm" | "deb") {
+            if matches!(format, "rpm" | "deb" | "apk") {
+                let repo = match format {
+                    "rpm" => "fedora",
+                    "deb" => "debian",
+                    "apk" => "alpine",
+                    _ => unreachable!(),
+                };
                 assert!(
-                    html.contains(if format == "rpm" { "fedora" } else { "debian" }),
+                    html.contains(repo),
                     "{format}: repository group heading missing"
                 );
             } else {
@@ -4081,11 +4090,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_panel_creates_new_deb_and_rpm_repositories() {
+    async fn upstream_panel_creates_new_deb_rpm_and_apk_repositories() {
         let _lock = crate::test_env::env_lock();
         let file = config_file(
             "[rpm]\n[rpm.proxies]\nfedora = \"https://rpm.example/fedora\"\n\
-             [deb]\n[deb.proxies]\ndebian = \"https://deb.example/debian\"\n",
+             [deb]\n[deb.proxies]\ndebian = \"https://deb.example/debian\"\n\
+             [apk]\n[apk.proxies]\nalpine = \"https://apk.example/alpine\"\n",
         );
         let _env = EnvGuard::install("NORA_CONFIG_PATH", file.path.to_str().unwrap());
         let ctx = create_test_context_with_config(|_| {});
@@ -4107,6 +4117,15 @@ mod tests {
                 "https://ubuntu.example/deb",
                 "https%3A%2F%2Fmirror.example%2Fdeb",
                 "https://mirror.example/deb",
+            ),
+            (
+                "apk",
+                "alpine",
+                "ubuntu",
+                "https%3A%2F%2Fubuntu.example%2Fapk",
+                "https://ubuntu.example/apk",
+                "https%3A%2F%2Fmirror.example%2Fapk",
+                "https://mirror.example/apk",
             ),
         ];
         for (format, existing_repo, new_repo, encoded_url, url, encoded_source_url, source_url) in
@@ -4235,6 +4254,19 @@ mod tests {
                         2
                     );
                     assert!(cfg.deb.proxies.contains_key("kubernetes"));
+                }
+                "apk" => {
+                    assert_eq!(cfg.apk.proxies["alpine"].entries().len(), 1);
+                    assert_eq!(
+                        cfg.apk
+                            .proxies
+                            .get(new_repo)
+                            .expect("new apk repository")
+                            .entries()
+                            .len(),
+                        2
+                    );
+                    assert!(cfg.apk.proxies.contains_key("kubernetes"));
                 }
                 _ => unreachable!(),
             }
@@ -4870,7 +4902,7 @@ mod tests {
                 label: rt.display_name().to_string(),
             });
         }
-        assert_eq!(options.len(), 19, "all formats plus the all option");
+        assert_eq!(options.len(), 20, "all formats plus the all option");
         let field = make_field(
             "registries.enable",
             FieldKind::MultiSelect,
@@ -4887,10 +4919,10 @@ mod tests {
                 r#"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300">"#
             )
             .count(),
-            19,
+            20,
             "every option label stays on one line inside the wrapping row: {html}"
         );
-        assert_eq!(html.matches(r#"type="checkbox""#).count(), 19);
+        assert_eq!(html.matches(r#"type="checkbox""#).count(), 20);
         assert!(
             html.contains(r#"<label class="inline-flex items-center gap-2 whitespace-nowrap text-sm text-slate-300"><input type="checkbox" name="registries.enable" value="all""#),
             "checkbox precedes option text: {html}"

@@ -457,6 +457,7 @@ mod upstream_429_switch_tests {
         assert!(super::NugetConfig::default().upstream_429_retryable);
         assert!(super::DebConfig::default().upstream_429_retryable);
         assert!(super::RpmConfig::default().upstream_429_retryable);
+        assert!(super::ApkConfig::default().upstream_429_retryable);
         for (value, on) in [
             ("false", false),
             ("0", false),
@@ -467,27 +468,38 @@ mod upstream_429_switch_tests {
             std::env::set_var("NORA_NUGET_UPSTREAM_429_RETRYABLE", value);
             std::env::set_var("NORA_DEB_UPSTREAM_429_RETRYABLE", value);
             std::env::set_var("NORA_RPM_UPSTREAM_429_RETRYABLE", value);
+            std::env::set_var("NORA_APK_UPSTREAM_429_RETRYABLE", value);
             let mut nuget = super::NugetConfig::default();
             let mut deb = super::DebConfig::default();
             let mut rpm = super::RpmConfig::default();
+            let mut apk = super::ApkConfig::default();
             nuget.apply_env_overrides();
             deb.apply_env_overrides();
             rpm.apply_env_overrides();
+            apk.apply_env_overrides();
             std::env::remove_var("NORA_NUGET_UPSTREAM_429_RETRYABLE");
             std::env::remove_var("NORA_DEB_UPSTREAM_429_RETRYABLE");
             std::env::remove_var("NORA_RPM_UPSTREAM_429_RETRYABLE");
+            std::env::remove_var("NORA_APK_UPSTREAM_429_RETRYABLE");
             assert_eq!(
                 (
                     nuget.upstream_429_retryable,
                     deb.upstream_429_retryable,
-                    rpm.upstream_429_retryable
+                    rpm.upstream_429_retryable,
+                    apk.upstream_429_retryable
                 ),
-                (on, on, on),
+                (on, on, on, on),
                 "{value}"
             );
         }
         // TOML: on when the key is absent, off when it says `false` — every format.
-        let absent: (super::NugetConfig, super::DebConfig, super::RpmConfig) = (
+        let absent: (
+            super::NugetConfig,
+            super::DebConfig,
+            super::RpmConfig,
+            super::ApkConfig,
+        ) = (
+            toml::from_str("").unwrap(),
             toml::from_str("").unwrap(),
             toml::from_str("").unwrap(),
             toml::from_str("").unwrap(),
@@ -495,8 +507,15 @@ mod upstream_429_switch_tests {
         assert!(absent.0.upstream_429_retryable);
         assert!(absent.1.upstream_429_retryable);
         assert!(absent.2.upstream_429_retryable);
+        assert!(absent.3.upstream_429_retryable);
         let off = "upstream_429_retryable = false";
-        let set: (super::NugetConfig, super::DebConfig, super::RpmConfig) = (
+        let set: (
+            super::NugetConfig,
+            super::DebConfig,
+            super::RpmConfig,
+            super::ApkConfig,
+        ) = (
+            toml::from_str(off).unwrap(),
             toml::from_str(off).unwrap(),
             toml::from_str(off).unwrap(),
             toml::from_str(off).unwrap(),
@@ -504,6 +523,7 @@ mod upstream_429_switch_tests {
         assert!(!set.0.upstream_429_retryable);
         assert!(!set.1.upstream_429_retryable);
         assert!(!set.2.upstream_429_retryable);
+        assert!(!set.3.upstream_429_retryable);
     }
 }
 
@@ -685,6 +705,7 @@ mod proxy_entry_tests {
 }
 
 mod ansible;
+mod apk;
 mod cargo;
 mod composer;
 mod conan;
@@ -704,6 +725,7 @@ mod rpm;
 mod terraform;
 
 pub use self::ansible::AnsibleConfig;
+pub use self::apk::ApkConfig;
 pub use self::cargo::CargoConfig;
 #[allow(unused_imports)]
 pub use self::composer::{ComposerConfig, ComposerProxy, ComposerProxyEntry};

@@ -150,6 +150,8 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/rpm/{name}", get(generic_registry_detail))
         .route("/ui/deb", get(generic_registry_list))
         .route("/ui/deb/{name}", get(generic_registry_detail))
+        .route("/ui/apk", get(generic_registry_list))
+        .route("/ui/apk/{name}", get(generic_registry_detail))
         .route("/ui/cpan", get(cpan_browse_root))
         .route("/ui/cpan/{*path}", get(cpan_browse))
         .route("/ui/composer", get(generic_registry_list))
@@ -789,6 +791,7 @@ async fn generic_registry_list(
         Some(crate::registry_type::RegistryType::Conan) => "Conan (C/C++)",
         Some(crate::registry_type::RegistryType::Rpm) => "RPM (yum/dnf)",
         Some(crate::registry_type::RegistryType::Deb) => "Debian (APT)",
+        Some(crate::registry_type::RegistryType::Apk) => "Alpine (APK)",
         Some(crate::registry_type::RegistryType::Cpan) => "CPAN",
         Some(crate::registry_type::RegistryType::Composer) => "Composer (PHP)",
         Some(crate::registry_type::RegistryType::HuggingFace) => "Hugging Face Hub",
@@ -2880,8 +2883,8 @@ mod mount_points {
         assert!(!html.contains("registry.npmjs.org"), "no address");
     }
 
-    /// Docker and rpm/deb repositories appear as their own rows with repository name,
-    /// client path and the repository's own upstreams; the hidden state is per repository.
+    /// Docker and rpm/deb/apk repositories appear as their own rows with repository
+    /// name, client path and the repository's own upstreams; the hidden state is per repository.
     #[tokio::test]
     async fn repository_formats_show_names_paths_and_upstreams() {
         let configure = |c: &mut crate::config::Config| {
@@ -2913,6 +2916,13 @@ mod mount_points {
                     ),
                 ]),
             );
+            c.apk.enabled = true;
+            c.apk.proxies.insert(
+                "alpine".into(),
+                crate::config::RepoProxyEntry::Simple(
+                    "https://dl-cdn.alpinelinux.org/alpine".into(),
+                ),
+            );
         };
         let hidden = create_test_context_with_config(|c| configure(c));
         let json: serde_json::Value =
@@ -2931,6 +2941,13 @@ mod mount_points {
         assert_eq!(names, vec!["debian", "ubuntu"]);
         assert_eq!(deb[0]["mount_path"], "/deb/debian/");
         assert_eq!(deb[1]["mount_path"], "/deb/ubuntu/");
+        let apk = &mount(&json, "Alpine (APK)")["repositories"];
+        let apk = apk.as_array().expect("apk repositories");
+        let names: Vec<&str> = apk.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, vec!["alpine"]);
+        assert_eq!(apk[0]["mount_path"], "/apk/alpine/");
+        assert_eq!(apk[0]["proxy_hidden"], true);
+        assert_eq!(apk[0]["proxy_upstreams"], serde_json::json!([]));
 
         let shown = create_test_context_with_config(|c| {
             configure(c);
@@ -2959,6 +2976,11 @@ mod mount_points {
                 "http://archive.ubuntu.com/ubuntu"
             ])
         );
+        let apk = &mount(&json, "Alpine (APK)")["repositories"];
+        assert_eq!(
+            apk[0]["proxy_upstreams"],
+            serde_json::json!(["https://dl-cdn.alpinelinux.org/alpine"])
+        );
 
         let html = get(&shown, "/ui/", None).await;
         for needle in [
@@ -2968,6 +2990,8 @@ mod mount_points {
             ">debian</td>",
             ">/deb/debian/</td>",
             ">/deb/ubuntu/</td>",
+            ">alpine</td>",
+            ">/apk/alpine/</td>",
             ">Repository</th>",
         ] {
             assert!(html.contains(needle), "missing {needle}");
@@ -3048,6 +3072,11 @@ mod mount_points {
                 c.deb
                     .proxies
                     .insert("debian".into(), RepoProxyEntry::Simple(url));
+            }
+            RegistryType::Apk => {
+                c.apk
+                    .proxies
+                    .insert("alpine".into(), RepoProxyEntry::Simple(url));
             }
             RegistryType::Cpan => c.cpan.proxy = Some(url),
             RegistryType::Composer => c.composer.proxy = Some(url),
@@ -3327,6 +3356,48 @@ mod registry_pages {
                 "{uri} shows how to download"
             );
         }
+    }
+
+    /// A cached APK repository is listed under its repository name; its page lists the
+    /// cached `.apk` files and shows the apk client hint.
+    #[tokio::test]
+    async fn a_cached_apk_repository_is_listed_and_has_a_page() {
+        let ctx = ctx_enabling(&["apk"]);
+        ctx.state
+            .storage
+            .put("apk/alpine/v3.22/main/x86_64/APKINDEX.tar.gz", b"index")
+            .await
+            .unwrap();
+        ctx.state
+            .storage
+            .put(
+                "apk/alpine/v3.22/main/x86_64/busybox-1.36.1-r29.apk",
+                b"package",
+            )
+            .await
+            .unwrap();
+        ctx.state.repo_index.invalidate("apk");
+
+        let (status, list) = page(&ctx, "/ui/apk").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains("Alpine (APK)"), "the list is titled");
+        assert!(list.contains("/ui/apk/alpine"), "the repository is listed");
+
+        let (status, detail) = page(&ctx, "/ui/apk/alpine").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail.contains("Alpine (APK)"), "the page is titled");
+        assert!(
+            detail.contains("v3.22/main/x86_64/busybox-1.36.1-r29"),
+            "cached .apk file listed"
+        );
+        assert!(
+            !detail.contains("v3.22/main/x86_64/APKINDEX.tar.gz"),
+            "metadata is not a package row"
+        );
+        assert!(
+            detail.contains("/apk/alpine/v3.22/main/x86_64/") && detail.contains("sudo apk update"),
+            "apk client hint"
+        );
     }
 }
 

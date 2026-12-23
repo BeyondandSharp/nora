@@ -65,6 +65,7 @@ registry_types! {
     Conan     => "conan",     "/conan/",     "Conan";
     Rpm       => "rpm",       "/rpm/",       "RPM";
     Deb       => "deb",       "/deb/",       "Debian";
+    Apk       => "apk",       "/apk/",       "Alpine (APK)";
     Cpan      => "cpan",      "/cpan/",      "CPAN";
     Composer  => "composer",  "/composer/",  "Composer";
     HuggingFace => "hf",      "/hf/",        "Hugging Face";
@@ -111,6 +112,7 @@ impl RegistryType {
             "conan" => Some(Self::Conan),
             "rpm" | "yum" | "dnf" => Some(Self::Rpm),
             "deb" | "apt" | "debian" => Some(Self::Deb),
+            "apk" | "alpine" => Some(Self::Apk),
             "cpan" => Some(Self::Cpan),
             "composer" | "packagist" => Some(Self::Composer),
             "hf" | "huggingface" => Some(Self::HuggingFace),

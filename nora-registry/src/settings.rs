@@ -1882,6 +1882,7 @@ fn format_table_key(format: RegistryType) -> Option<&'static str> {
         RegistryType::Conan => Some("conan"),
         RegistryType::Rpm => Some("rpm"),
         RegistryType::Deb => Some("deb"),
+        RegistryType::Apk => Some("apk"),
         RegistryType::Cpan => Some("cpan"),
         RegistryType::Composer => Some("composer"),
         RegistryType::HuggingFace => Some("hf"),
@@ -1895,7 +1896,7 @@ fn flat_kind(format: RegistryType) -> Option<FlatKind> {
         RegistryType::Composer => Some(FlatKind::Composer),
         RegistryType::Npm => Some(FlatKind::Npm),
         RegistryType::Docker => Some(FlatKind::Docker),
-        RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb => None,
+        RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk => None,
         _ => Some(FlatKind::Generic),
     }
 }
@@ -1904,13 +1905,16 @@ fn flat_list_key(format: RegistryType) -> Option<&'static str> {
     match format {
         RegistryType::Raw => None,
         RegistryType::Docker => Some("upstreams"),
-        RegistryType::Rpm | RegistryType::Deb => None,
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk => None,
         _ => Some("proxies"),
     }
 }
 
 fn is_repo_map(format: RegistryType) -> bool {
-    matches!(format, RegistryType::Rpm | RegistryType::Deb)
+    matches!(
+        format,
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk
+    )
 }
 
 fn proxies_env_vars(format: RegistryType) -> &'static [&'static str] {
@@ -1930,6 +1934,7 @@ fn proxies_env_vars(format: RegistryType) -> &'static [&'static str] {
         RegistryType::Conan => &["NORA_CONAN_PROXIES"],
         RegistryType::Rpm => &["NORA_RPM_PROXIES"],
         RegistryType::Deb => &["NORA_DEB_PROXIES"],
+        RegistryType::Apk => &["NORA_APK_PROXIES"],
         RegistryType::Cpan => &["NORA_CPAN_PROXIES"],
         RegistryType::Composer => &["NORA_COMPOSER_PROXIES"],
         RegistryType::HuggingFace => &["NORA_HF_PROXIES"],
@@ -2085,7 +2090,7 @@ fn flat_entries(cfg: &Config, format: RegistryType) -> Vec<EntryData> {
                 ..EntryData::default()
             })
             .collect(),
-        RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb => Vec::new(),
+        RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk => Vec::new(),
     }
 }
 
@@ -2093,6 +2098,7 @@ fn repo_entries(cfg: &Config, format: RegistryType) -> Vec<(String, Vec<EntryDat
     let map = match format {
         RegistryType::Rpm => &cfg.rpm.proxies,
         RegistryType::Deb => &cfg.deb.proxies,
+        RegistryType::Apk => &cfg.apk.proxies,
         _ => return Vec::new(),
     };
     map.iter()
@@ -2269,7 +2275,7 @@ fn package_sources_of(cfg: &Config, format: RegistryType) -> &[PackageSourceRule
         RegistryType::Cpan => &cfg.cpan.package_sources,
         RegistryType::Composer => &cfg.composer.package_sources,
         RegistryType::HuggingFace => &cfg.hf.package_sources,
-        RegistryType::Rpm | RegistryType::Deb | RegistryType::Raw => &[],
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Raw => &[],
     }
 }
 
@@ -2290,7 +2296,7 @@ fn source_order_of(cfg: &Config, format: RegistryType) -> Option<&[String]> {
         RegistryType::Cpan => cfg.cpan.source_order.as_deref(),
         RegistryType::Composer => cfg.composer.source_order.as_deref(),
         RegistryType::HuggingFace => cfg.hf.source_order.as_deref(),
-        RegistryType::Rpm | RegistryType::Deb | RegistryType::Raw => None,
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Raw => None,
     }
 }
 
@@ -6146,7 +6152,7 @@ mod tests {
             .map(RegistryType::as_str)
             .collect();
         assert_eq!(values, expected);
-        assert_eq!(values.len(), 18);
+        assert_eq!(values.len(), 19);
         assert!(!values.contains(&"all"), "{values:?}");
     }
 

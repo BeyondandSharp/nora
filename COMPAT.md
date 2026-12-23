@@ -27,6 +27,7 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Conan (C/C++) | ✅ | ❌ | `center2.conan.io` | proxy only (Conan 2 clients) |
 | RPM (yum/dnf) | ⚠️ | ✅ | — (none by default) | hosted; pull-through via `[rpm.proxies]` / `NORA_RPM_PROXIES` (off by default); auto-generates `repodata/` |
 | Debian/APT | ⚠️ | ✅ | — (none by default) | hosted; pull-through via `[deb.proxies]` / `NORA_DEB_PROXIES` (off by default); flat & structured layouts; auto-generates `Packages`/`Release`/`InRelease` |
+| Alpine/APK | ⚠️ | ❌ | — (none by default) | read-only pull-through via `[apk.proxies]` / `NORA_APK_PROXIES` (off by default, needs `apk.enabled`); `.apk` cached forever, `APKINDEX.tar.gz` by `metadata_ttl`; bytes passed through unchanged |
 | Hugging Face Hub | ✅ | — | `huggingface.co` | opt-in (`NORA_HF_ENABLED=true`, not in `all`); public models; files cached by digest, checked on the way in; never Xet; datasets not served — see COMPAT.md |
 
 > **Helm charts** work via the Docker/OCI endpoint — `helm push`/`pull` with `--plain-http` or behind TLS reverse proxy.
@@ -47,15 +48,15 @@ Every proxy format accepts more than one upstream.
   `NORA_COMPOSER_PROXIES`), Maven (`maven.proxies` / `NORA_MAVEN_PROXIES`), npm
   (`npm.proxies`, config.toml only) and Docker (`docker.upstreams` /
   `NORA_DOCKER_PROXIES`) reuse their existing lists.
-- rpm and deb map each local repo name to an ordered list:
+- rpm, deb and apk map each local repo name to an ordered list:
   `[rpm.proxies] fedora = ["https://a", { url = "https://b", auth = "user:pass" }]`
-  (`[deb.proxies]` likewise). `NORA_RPM_PROXIES` / `NORA_DEB_PROXIES` separate
+  (`[deb.proxies]` and `[apk.proxies]` likewise). `NORA_RPM_PROXIES` / `NORA_DEB_PROXIES` / `NORA_APK_PROXIES` separate
   repos with `,` and the upstreams of one repo with `;`:
   `NORA_RPM_PROXIES="fedora=https://a;https://b|user:pass"`.
 
 ### Sources, names and flags
 
-Every flat format (all proxy formats except rpm, deb and raw) has a set of **sources**:
+Every flat format (all proxy formats except rpm, deb, apk and raw) has a set of **sources**:
 the built-in **`local`** source (NORA's locally hosted copies) and its configured
 upstreams. Each upstream entry (a table in `proxies`/`upstreams`) accepts:
 
@@ -92,10 +93,10 @@ uses every non-explicit source plus `local`. A rule that names only `local` leav
 with no upstream. An empty pattern, an empty `sources` list, a pattern over 256 characters or an
 unknown source name is a configuration error at startup.
 
-**rpm and deb** stay grouped by repository (`[rpm.proxies]`, `[deb.proxies]`): they have no
-`local` source, no `source_order` and no `package_sources` rules. Their upstream entries accept
-`name` and `ignore_version` (an anchor fixed at its written position); `explicit` is accepted on
-the entry but has no effect without rules.
+**rpm, deb and apk** stay grouped by repository (`[rpm.proxies]`, `[deb.proxies]`,
+`[apk.proxies]`): they have no `local` source, no `source_order` and no `package_sources` rules.
+Their upstream entries accept `name` and `ignore_version` (an anchor fixed at its written
+position); `explicit` is accepted on the entry but has no effect without rules.
 
 ### How a request picks a source
 
@@ -125,6 +126,15 @@ the same coordinate share one round of probes (single-flight). The metric
 candidate in source order ranked first; `fallback`: a later candidate ranked first; `none`: no
 candidate or a guard refusal).
 
+**Repository-routed formats.** rpm and deb do not rank candidates by package version either:
+a request path names an exact file, so candidates are ranked by the repository's index
+generation (`revision` of `repodata/repomd.xml` or the `Date` of `InRelease`/`Release`; see
+their sections). APK has no such index generation, so it does not rank at all: the upstreams
+of one repository keep the written order, except that a source recorded for the object
+(`.nora-origins`) — or, when it has none, the source of the repository's most recently served
+`APKINDEX.tar.gz` — is asked first: a package therefore usually follows the upstream that
+served its index.
+
 **Provenance.** A cached object has a sidecar at `.nora-origins/<key>` holding the upstream
 identity and the SHA-256 of the exact stored bytes. Storage keys and their layout are unchanged,
 and no migration is needed: an object cached before this change simply has no sidecar. Cached
@@ -132,10 +142,10 @@ immutable objects are stored once and keep the source recorded when they were st
 cached copy is revalidated or served, its recorded upstream is preferred (asked first while it
 answers), with the ranking taking over on a miss or failure.
 
-**Validation at startup.** In the new fields (`proxies` lists and rpm/deb upstream arrays) an
+**Validation at startup.** In the new fields (`proxies` lists and rpm/deb/apk upstream arrays) an
 empty URL, a URL that is not `http://` or `https://`, a duplicate URL within one list, and an
 `auth` containing control characters are configuration errors. The pre-existing fields (the
-legacy `proxy`/`proxy_auth`, the pypi/composer/maven/docker lists and single rpm/deb entries) only
+legacy `proxy`/`proxy_auth`, the pypi/composer/maven/docker lists and single rpm/deb/apk entries) only
 warn for the same problems, as does an `auth` that is not shaped `user:pass` anywhere; existing
 deployments keep starting. npm's existing `proxies` validation keeps its own startup errors (see
 npm below). Source names, `source_order` and `package_sources` are validated for every format as
@@ -173,9 +183,9 @@ delete, and an Add button below each list (and below the rules) opens the add fo
 dialog. Editing a source sets its `name`, `ignore_version` and `explicit` flags and its
 credential; there is no mode drop-down. The format-specific fields are there too: npm
 `scopes` and `auth_bearer_env`, Docker `prefix`, `namespace`, `namespaces` and
-`metadata_ttl`, and the rpm/deb repository groups. rpm, deb and Docker have an Add
-Repository action at the top of the panel: rpm/deb take a repository name and its first
-source (`/rpm/{repo}/`, `/deb/{repo}/`); Docker groups sources by `prefix` into named
+`metadata_ttl`, and the rpm/deb/apk repository groups. rpm, deb, apk and Docker have an Add
+Repository action at the top of the panel: rpm/deb/apk take a repository name and its first
+source (`/rpm/{repo}/`, `/deb/{repo}/`, `/apk/{repo}/`); Docker groups sources by `prefix` into named
 repositories (each group has its own Add Source, and the sources without a prefix plus
 `local` form the default Docker Hub repository). Upstream edits are written to the
 configuration file and marked restart required.
@@ -922,6 +932,78 @@ echo "deb [signed-by=/etc/apt/keyrings/nora.asc] http://nora:4000/deb/myrepo jam
 
 With signing disabled (`signing.enabled = false`), use `[trusted=yes]`
 instead of `[signed-by=...]`.
+
+## Alpine (APK)
+
+Read-only pull-through proxy for Alpine Linux APK repositories, **opt-in**:
+`NORA_APK_ENABLED=true` (`[apk] enabled = true`). There is no default
+upstream and no hosted publishing — map each local repository name to one or
+more Alpine mirror roots (`[apk.proxies] alpine = "https://dl-cdn.alpinelinux.org/alpine"`,
+or an ordered array `alpine = ["https://a", { url = "https://b", auth = "user:pass" }]`).
+apk is grouped by repository: it has no `local` source, no `source_order` and
+no `package_sources` rules, and its upstream entries accept `name` and
+`ignore_version` (an anchor fixed at its written position); `explicit` is
+accepted on the entry but has no effect without rules. The branch, component
+and architecture are carried by the client path, not by the repository name.
+
+Requests are served under `/apk/{repo}/{path}` and mapped to
+`{upstream}/{path}`. A proxied repo is read-only (write methods refused, as for
+proxied rpm/deb repos). `.apk` packages are cached forever (they are
+immutable); metadata such as `APKINDEX.tar.gz` is fresh for `apk.metadata_ttl`
+seconds (default 300), then revalidated against the upstream. Bytes are passed
+through unchanged: NORA does not rewrite, recompress or re-sign the index, so
+the `.SIGN.RSA.*` signature inside `APKINDEX.tar.gz` is verified by the apk
+client as usual.
+
+**Upstream selection.** Multiple upstreams of one repository keep the written order: APK
+has no index generation (neither `repomd.xml`'s `revision` nor `InRelease`'s `Date`), so it
+does not rank upstreams by version. A source already recorded for an object (`.nora-origins`)
+is asked first; when the object has none, the source of the repository's most recently served
+`APKINDEX.tar.gz` is used. A package therefore usually follows the upstream that served its
+index. See
+[How a request picks a source](#how-a-request-picks-a-source).
+
+### Upstreams and sources
+
+| Setting | Env | Default | Meaning |
+|---------|-----|---------|---------|
+| `[apk.proxies]` | `NORA_APK_PROXIES` | — | `repo = "url"`, `{ url, auth, name, ignore_version, explicit }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `alpine=https://a;https://b\|user:pass` |
+| `max_file_size` | `NORA_APK_MAX_FILE_SIZE` | `1073741824` (1 GiB) | Largest package in bytes; a larger proxied package is answered `413` and not stored |
+| `proxy_timeout` | `NORA_APK_PROXY_TIMEOUT` | `30` | Upstream request timeout in seconds |
+| `metadata_ttl` | `NORA_APK_METADATA_TTL` | `300` | Freshness window for `APKINDEX.tar.gz` and other metadata (a non-positive value revalidates every request) |
+| `upstream_429_retryable` | `NORA_APK_UPSTREAM_429_RETRYABLE` | `true` | An upstream `429` on a miss NORA holds no copy of is answered `429` with `Retry-After`; `false` answers `404` |
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| `APKINDEX.tar.gz` (and its signature files) | Full | Passed through verbatim; fresh within `apk.metadata_ttl`, then revalidated |
+| Package download (`.apk`) | Full | Byte-identical, cached forever |
+| Index signature (`.SIGN.RSA.*`) | — (verified by client) | Passed through unchanged; NORA does not verify, rewrite or re-sign indexes and serves no key |
+| Upstream proxy | Full | Per-repo pull-through via `[apk.proxies]`; digest quarantine via `[curation.apk]` applies to `.apk` packages only (cache hits and misses, and `HEAD` while quarantine is on); metadata such as `APKINDEX.tar.gz` is not quarantined |
+| `Range` requests | — | Not supported (as for the rpm/deb proxies) |
+| Apk publish / delete / reindex | — | Read-only proxy; no hosted publishing |
+| ADB index format (apk3 native) | — | Not covered: only the traditional `APKINDEX.tar.gz` + `.apk` layout is proxied |
+
+**Cache eviction and retention.** Proxy-cached files under `apk/` are part of the
+proxy-cache LRU with rpm, deb and hf (`[gc] proxy_cache_max_bytes`), oldest first;
+`APKINDEX.tar.gz` is treated as an index and is not evicted. APK has no hosted packages, so
+retention rules (`keep_last`, etc.) do not apply to it.
+
+**Limitations (this release):**
+- **No hosted publishing** — upload, delete and reindex are not implemented.
+- **No ADB support** — only the traditional `APKINDEX.tar.gz` + `.apk` repository
+  format is served, not the apk3 native ADB index format.
+- **No signature rewriting** — signatures stay the upstream's; NORA does not
+  generate keys or re-sign indexes.
+- **No `nora mirror apk` prefetch** — offline prefetch is not implemented for
+  this format yet.
+
+Client setup:
+
+```bash
+echo 'http://nora:4000/apk/alpine/v3.22/main/x86_64/' >> /etc/apk/repositories
+apk update
+apk add <package>
+```
 
 ## CPAN
 

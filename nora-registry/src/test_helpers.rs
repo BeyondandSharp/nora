@@ -310,6 +310,7 @@ fn build_context_full(
             enabled: true,
             ..crate::config::DebConfig::default()
         },
+        apk: crate::config::ApkConfig::default(),
         cpan: crate::config::CpanConfig::default(),
         // Off, and no upstream: a test turns it on and names its own.
         composer: crate::config::ComposerConfig {
