@@ -171,6 +171,21 @@ pub struct MountPoint {
     pub proxy_upstreams: Vec<String>,
     /// The registry has upstreams the caller is not shown: `proxy_upstreams` is empty for them.
     pub proxy_hidden: bool,
+    /// Named repositories of a repository-routed format (Docker prefixes, rpm/deb repos).
+    /// Empty for formats whose sources are a single flat list.
+    #[serde(default)]
+    pub repositories: Vec<RepositoryMount>,
+}
+
+/// One repository of a repository-routed format as the dashboard shows it.
+#[derive(Serialize, ToSchema)]
+pub struct RepositoryMount {
+    /// Repository name (`k8s`, `debian`, `Docker Hub` for Docker's default prefix-less group).
+    pub name: String,
+    /// Client path of this repository: `/v2/{prefix}/`, `/deb/{repo}/`, `/rpm/{repo}/`.
+    pub mount_path: String,
+    pub proxy_upstreams: Vec<String>,
+    pub proxy_hidden: bool,
 }
 
 // ============ API Handlers ============
@@ -220,6 +235,102 @@ fn shown_address(url: &str) -> Option<String> {
     crate::url_userinfo::for_dashboard(url).map(std::borrow::Cow::into_owned)
 }
 
+/// The addresses to show for `configured`, and whether any stay hidden: unauthenticated
+/// callers with the setting off see none; an address the parser cannot read stays hidden.
+fn shown_addresses(configured: &[String], show: bool) -> (Vec<String>, bool) {
+    let shown: Vec<String> = if show {
+        configured
+            .iter()
+            .filter_map(|url| shown_address(url))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let hidden = shown.len() < configured.len();
+    (shown, hidden)
+}
+
+/// The repositories of a repository-routed format in display order, with their client
+/// paths and per-repository upstreams. Flat formats have no such rows.
+fn repository_mounts(
+    config: &crate::config::Config,
+    reg: crate::registry_type::RegistryType,
+    show: bool,
+) -> Vec<RepositoryMount> {
+    use crate::registry_type::RegistryType;
+    let base = reg.mount_point();
+    let mount = |name: &str, urls: Vec<String>| {
+        let (proxy_upstreams, proxy_hidden) = shown_addresses(&urls, show);
+        let mount_path = if matches!(reg, RegistryType::Docker) && name == "Docker Hub" {
+            base.to_string()
+        } else {
+            format!("{}{}/", base, name)
+        };
+        RepositoryMount {
+            name: name.to_string(),
+            mount_path,
+            proxy_upstreams,
+            proxy_hidden,
+        }
+    };
+    match reg {
+        RegistryType::Docker => {
+            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+            for upstream in &config.docker.upstreams {
+                let name = upstream
+                    .prefix
+                    .clone()
+                    .unwrap_or_else(|| "Docker Hub".to_string());
+                if let Some((_, urls)) = groups.iter_mut().find(|(group, _)| *group == name) {
+                    urls.push(upstream.url.clone());
+                } else {
+                    groups.push((name, vec![upstream.url.clone()]));
+                }
+            }
+            // Docker Hub (the fallback chain) comes first when it has upstreams.
+            if let Some(position) = groups.iter().position(|(name, _)| name == "Docker Hub") {
+                let hub = groups.remove(position);
+                groups.insert(0, hub);
+            }
+            groups
+                .into_iter()
+                .map(|(name, urls)| mount(&name, urls))
+                .collect()
+        }
+        RegistryType::Deb => config
+            .deb
+            .proxies
+            .iter()
+            .map(|(name, entry)| {
+                mount(
+                    name,
+                    entry
+                        .entries()
+                        .into_iter()
+                        .map(|e| e.url.to_string())
+                        .collect(),
+                )
+            })
+            .collect(),
+        RegistryType::Rpm => config
+            .rpm
+            .proxies
+            .iter()
+            .map(|(name, entry)| {
+                mount(
+                    name,
+                    entry
+                        .entries()
+                        .into_iter()
+                        .map(|e| e.url.to_string())
+                        .collect(),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Build the dashboard JSON payload.
 ///
 /// When `authenticated` is false, `proxy_upstreams` is redacted (empty vec)
@@ -258,21 +369,15 @@ pub async fn build_dashboard_response(state: &AppState, authenticated: bool) -> 
         // A caller NORA does not know sees no address; a known one sees each address the
         // client parser reads, and an address it cannot read stays hidden.
         let show_upstreams = authenticated || state.config.server.dashboard_show_upstreams;
-        let proxy_upstreams: Vec<String> = if show_upstreams {
-            configured
-                .iter()
-                .filter_map(|url| shown_address(url))
-                .collect()
-        } else {
-            vec![]
-        };
-        let proxy_hidden = proxy_upstreams.len() < configured.len();
+        let (proxy_upstreams, proxy_hidden) = shown_addresses(&configured, show_upstreams);
+        let repositories = repository_mounts(&state.config, *reg, show_upstreams);
 
         mount_points.push(MountPoint {
             registry: reg.display_name().to_string(),
             mount_path: reg.mount_point().to_string(),
             proxy_upstreams,
             proxy_hidden,
+            repositories,
         });
     }
 

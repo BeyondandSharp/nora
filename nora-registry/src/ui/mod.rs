@@ -2880,6 +2880,105 @@ mod mount_points {
         assert!(!html.contains("registry.npmjs.org"), "no address");
     }
 
+    /// Docker and rpm/deb repositories appear as their own rows with repository name,
+    /// client path and the repository's own upstreams; the hidden state is per repository.
+    #[tokio::test]
+    async fn repository_formats_show_names_paths_and_upstreams() {
+        let configure = |c: &mut crate::config::Config| {
+            c.docker.enabled = true;
+            c.docker.upstreams = vec![
+                crate::config::DockerUpstream {
+                    url: "https://registry-1.docker.io".into(),
+                    ..Default::default()
+                },
+                crate::config::DockerUpstream {
+                    url: "https://registry.k8s.io".into(),
+                    prefix: Some("k8s".into()),
+                    ..Default::default()
+                },
+            ];
+            c.deb.enabled = true;
+            c.deb.proxies.insert(
+                "debian".into(),
+                crate::config::RepoProxyEntry::Simple("https://deb.debian.org/debian".into()),
+            );
+            c.deb.proxies.insert(
+                "ubuntu".into(),
+                crate::config::RepoProxyEntry::Multiple(vec![
+                    crate::config::RepoProxyEntry::Simple(
+                        "https://mirrors.tuna.tsinghua.edu.cn/ubuntu".into(),
+                    ),
+                    crate::config::RepoProxyEntry::Simple(
+                        "http://archive.ubuntu.com/ubuntu".into(),
+                    ),
+                ]),
+            );
+        };
+        let hidden = create_test_context_with_config(|c| configure(c));
+        let json: serde_json::Value =
+            serde_json::from_str(&get(&hidden, "/api/ui/dashboard", None).await).unwrap();
+        let docker = &mount(&json, "Docker")["repositories"];
+        let docker = docker.as_array().expect("docker repositories");
+        let names: Vec<&str> = docker.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, vec!["Docker Hub", "k8s"]);
+        assert_eq!(docker[0]["mount_path"], "/v2/");
+        assert_eq!(docker[1]["mount_path"], "/v2/k8s/");
+        assert_eq!(docker[0]["proxy_hidden"], true);
+        assert_eq!(docker[0]["proxy_upstreams"], serde_json::json!([]));
+        let deb = &mount(&json, "Debian")["repositories"];
+        let deb = deb.as_array().expect("deb repositories");
+        let names: Vec<&str> = deb.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, vec!["debian", "ubuntu"]);
+        assert_eq!(deb[0]["mount_path"], "/deb/debian/");
+        assert_eq!(deb[1]["mount_path"], "/deb/ubuntu/");
+
+        let shown = create_test_context_with_config(|c| {
+            configure(c);
+            c.server.dashboard_show_upstreams = true;
+        });
+        let json: serde_json::Value =
+            serde_json::from_str(&get(&shown, "/api/ui/dashboard", None).await).unwrap();
+        let docker = &mount(&json, "Docker")["repositories"];
+        assert_eq!(
+            docker[0]["proxy_upstreams"],
+            serde_json::json!(["https://registry-1.docker.io"])
+        );
+        assert_eq!(
+            docker[1]["proxy_upstreams"],
+            serde_json::json!(["https://registry.k8s.io"])
+        );
+        let deb = &mount(&json, "Debian")["repositories"];
+        assert_eq!(
+            deb[0]["proxy_upstreams"],
+            serde_json::json!(["https://deb.debian.org/debian"])
+        );
+        assert_eq!(
+            deb[1]["proxy_upstreams"],
+            serde_json::json!([
+                "https://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+                "http://archive.ubuntu.com/ubuntu"
+            ])
+        );
+
+        let html = get(&shown, "/ui/", None).await;
+        for needle in [
+            ">Docker Hub</td>",
+            ">k8s</td>",
+            ">/v2/k8s/</td>",
+            ">debian</td>",
+            ">/deb/debian/</td>",
+            ">/deb/ubuntu/</td>",
+            ">Repository</th>",
+        ] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        // A flat format keeps its single row and shows a dash for the repository column.
+        assert!(
+            row(&html, "npm").contains(">—</td>"),
+            "flat repository cell"
+        );
+    }
+
     /// Point `reg`'s upstream at `url`; `false` for a format with no upstream. The match is
     /// exhaustive, so a new format has to say here how it proxies.
     #[tokio::test]

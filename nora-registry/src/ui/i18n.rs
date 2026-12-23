@@ -73,6 +73,7 @@ pub struct Translations {
     // Mount points
     pub mount_points: &'static str,
     pub registry: &'static str,
+    pub repository: &'static str,
     pub mount_path: &'static str,
     pub proxy_upstream: &'static str,
     /// The upstreams are not shown to this caller; signing in shows them.
@@ -358,6 +359,7 @@ pub static TRANSLATIONS_EN: Translations = Translations {
     // Mount points
     mount_points: "Mount Points",
     registry: "Registry",
+    repository: "Repository",
     mount_path: "Mount Path",
     proxy_upstream: "Proxy Upstream",
     proxy_hidden_sign_in: "Hidden — sign in to see",
@@ -632,6 +634,7 @@ pub static TRANSLATIONS_RU: Translations = Translations {
     // Mount points
     mount_points: "Точки монтирования",
     registry: "Реестр",
+    repository: "Репозиторий",
     mount_path: "Путь",
     proxy_upstream: "Прокси",
     proxy_hidden_sign_in: "Скрыто — войдите, чтобы увидеть",
@@ -906,6 +909,7 @@ pub static TRANSLATIONS_ZH: Translations = Translations {
     // Mount points
     mount_points: "挂载点",
     registry: "注册表",
+    repository: "仓库",
     mount_path: "挂载路径",
     proxy_upstream: "代理上游",
     proxy_hidden_sign_in: "已隐藏 — 登录后可见",

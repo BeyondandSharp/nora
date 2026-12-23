@@ -53,19 +53,7 @@ pub fn render_dashboard(
         .collect();
 
     // Render mount points
-    let mount_data: Vec<(String, String, Vec<String>, bool)> = data
-        .mount_points
-        .iter()
-        .map(|m| {
-            (
-                m.registry.clone(),
-                m.mount_path.clone(),
-                m.proxy_upstreams.clone(),
-                m.proxy_hidden,
-            )
-        })
-        .collect();
-    let mount_points = render_mount_points_table(&mount_data, t, can_sign_in);
+    let mount_points = render_mount_points_table(&data.mount_points, t, can_sign_in);
 
     // Render activity log
     let activity_rows: String = if data.activity.is_empty() {

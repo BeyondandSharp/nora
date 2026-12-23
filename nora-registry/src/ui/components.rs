@@ -714,17 +714,37 @@ pub fn render_registry_card(
 
 /// Render mount points table
 pub fn render_mount_points_table(
-    mount_points: &[(String, String, Vec<String>, bool)],
+    mount_points: &[crate::ui::api::MountPoint],
     t: &Translations,
     can_sign_in: bool,
 ) -> String {
-    let rows: String = mount_points
-        .iter()
-        .map(|(registry, mount_path, upstreams, hidden)| {
+    let mut rows = String::new();
+    for mount_point in mount_points {
+        let entries: Vec<(&str, &str, &[String], bool)> = if mount_point.repositories.is_empty() {
+            vec![(
+                "",
+                mount_point.mount_path.as_str(),
+                mount_point.proxy_upstreams.as_slice(),
+                mount_point.proxy_hidden,
+            )]
+        } else {
+            mount_point
+                .repositories
+                .iter()
+                .map(|repo| {
+                    (
+                        repo.name.as_str(),
+                        repo.mount_path.as_str(),
+                        repo.proxy_upstreams.as_slice(),
+                        repo.proxy_hidden,
+                    )
+                })
+                .collect()
+        };
+        let multi = entries.len() > 1;
+        for (position, (repository, mount_path, upstreams, hidden)) in entries.iter().enumerate() {
             let mut shown: Vec<String> = upstreams.iter().map(|u| html_escape(u)).collect();
             if *hidden {
-                // The registry has upstreams this caller is not shown: say so, and how to see
-                // them where signing in is possible.
                 let label = if can_sign_in {
                     t.proxy_hidden_sign_in
                 } else {
@@ -739,20 +759,46 @@ pub fn render_mount_points_table(
             } else {
                 shown.join("<br>")
             };
-            format!(
-                r##"
+            let registry_cell = if position == 0 {
+                if multi {
+                    format!(
+                        r#"<td class="px-4 py-3 text-slate-300" rowspan="{}">{}</td>"#,
+                        entries.len(),
+                        html_escape(&mount_point.registry)
+                    )
+                } else {
+                    format!(
+                        r#"<td class="px-4 py-3 text-slate-300">{}</td>"#,
+                        html_escape(&mount_point.registry)
+                    )
+                }
+            } else {
+                String::new()
+            };
+            let repository_display = if repository.is_empty() {
+                "—".to_string()
+            } else {
+                html_escape(repository)
+            };
+            let _ = std::fmt::Write::write_fmt(
+                &mut rows,
+                format_args!(
+                    r##"
                 <tr class="border-b border-slate-700">
-                    <td class="px-4 py-3 text-slate-300">{}</td>
+                    {}
+                    <td class="px-4 py-3 text-slate-300 font-mono">{}</td>
                     <td class="px-4 py-3 font-mono text-blue-400">{}</td>
                     <td class="px-4 py-3 text-slate-400">{}</td>
                 </tr>
                 "##,
-                html_escape(registry),
-                html_escape(mount_path),
-                proxy_display
-            )
-        })
-        .collect();
+                    registry_cell,
+                    repository_display,
+                    html_escape(mount_path),
+                    proxy_display
+                ),
+            );
+        }
+    }
 
     format!(
         r##"
@@ -767,6 +813,7 @@ pub fn render_mount_points_table(
                             <th class="px-4 py-2">{}</th>
                             <th class="px-4 py-2">{}</th>
                             <th class="px-4 py-2">{}</th>
+                            <th class="px-4 py-2">{}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -776,7 +823,7 @@ pub fn render_mount_points_table(
             </div>
         </div>
         "##,
-        t.mount_points, t.registry, t.mount_path, t.proxy_upstream, rows
+        t.mount_points, t.registry, t.repository, t.mount_path, t.proxy_upstream, rows
     )
 }
 
