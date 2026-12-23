@@ -311,6 +311,7 @@ fn build_context_full(
             ..crate::config::DebConfig::default()
         },
         apk: crate::config::ApkConfig::default(),
+        openwrt: crate::config::OpenwrtConfig::default(),
         cpan: crate::config::CpanConfig::default(),
         // Off, and no upstream: a test turns it on and names its own.
         composer: crate::config::ComposerConfig {

@@ -1489,8 +1489,8 @@ impl Writers {
                 registry,
                 parse: deb_sidecar_version,
             }),
-            // APK is pull-through only: nothing is published under a repository lock.
-            RegistryType::Apk => None,
+            // APK and OpenWrt are pull-through only: nothing is published under a lock.
+            RegistryType::Apk | RegistryType::Openwrt => None,
             RegistryType::Maven => {
                 let (group_path, artifact_id) = name.rsplit_once('/')?;
                 Some(Self::MavenArtifact {

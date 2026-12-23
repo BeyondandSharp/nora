@@ -66,6 +66,7 @@ registry_types! {
     Rpm       => "rpm",       "/rpm/",       "RPM";
     Deb       => "deb",       "/deb/",       "Debian";
     Apk       => "apk",       "/apk/",       "Alpine (APK)";
+    Openwrt   => "openwrt",   "/openwrt/",   "OpenWrt (opkg)";
     Cpan      => "cpan",      "/cpan/",      "CPAN";
     Composer  => "composer",  "/composer/",  "Composer";
     HuggingFace => "hf",      "/hf/",        "Hugging Face";
@@ -113,6 +114,7 @@ impl RegistryType {
             "rpm" | "yum" | "dnf" => Some(Self::Rpm),
             "deb" | "apt" | "debian" => Some(Self::Deb),
             "apk" | "alpine" => Some(Self::Apk),
+            "openwrt" | "opkg" => Some(Self::Openwrt),
             "cpan" => Some(Self::Cpan),
             "composer" | "packagist" => Some(Self::Composer),
             "hf" | "huggingface" => Some(Self::HuggingFace),

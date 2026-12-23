@@ -78,11 +78,11 @@ pub(crate) fn probe_from_proxy_error(
 /// mutually incomparable versions (and unknown ones) in configured order.
 /// What the ranking compares for `registry`: a package version for every format that has one,
 /// and the repository's index generation for rpm and deb, whose requests name an exact file.
-/// APK is grouped with them as a repository-routed exact-file format, but has no index
-/// generation (its comparison returns `None`), so its upstreams keep their configured order.
+/// APK and OpenWrt are grouped with them as repository-routed exact-file formats, but have no
+/// index generation (their comparison returns `None`), so upstreams keep their configured order.
 fn ranking_compare(registry: RegistryType, a: &str, b: &str) -> Option<Ordering> {
     match registry {
-        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk => {
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Openwrt => {
             crate::version_order::compare_repo_generation(registry, a, b)
         }
         other => crate::version_order::compare(other, a, b),
@@ -93,7 +93,7 @@ fn ranking_compare(registry: RegistryType, a: &str, b: &str) -> Option<Ordering>
 fn ranking_max(registry: RegistryType, versions: &[String]) -> Option<String> {
     if !matches!(
         registry,
-        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Openwrt
     ) {
         return crate::version_order::max(registry, versions);
     }
@@ -276,6 +276,7 @@ fn proxy_timeout_secs(config: &crate::config::Config, registry: RegistryType) ->
         RegistryType::Rpm => config.rpm.proxy_timeout,
         RegistryType::Deb => config.deb.proxy_timeout,
         RegistryType::Apk => config.apk.proxy_timeout,
+        RegistryType::Openwrt => config.openwrt.proxy_timeout,
         RegistryType::Cpan => config.cpan.proxy_timeout,
         RegistryType::Composer => config.composer.proxy_timeout,
         RegistryType::HuggingFace => config.hf.proxy_timeout,

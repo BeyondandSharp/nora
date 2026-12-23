@@ -458,6 +458,7 @@ mod upstream_429_switch_tests {
         assert!(super::DebConfig::default().upstream_429_retryable);
         assert!(super::RpmConfig::default().upstream_429_retryable);
         assert!(super::ApkConfig::default().upstream_429_retryable);
+        assert!(super::OpenwrtConfig::default().upstream_429_retryable);
         for (value, on) in [
             ("false", false),
             ("0", false),
@@ -469,26 +470,31 @@ mod upstream_429_switch_tests {
             std::env::set_var("NORA_DEB_UPSTREAM_429_RETRYABLE", value);
             std::env::set_var("NORA_RPM_UPSTREAM_429_RETRYABLE", value);
             std::env::set_var("NORA_APK_UPSTREAM_429_RETRYABLE", value);
+            std::env::set_var("NORA_OPENWRT_UPSTREAM_429_RETRYABLE", value);
             let mut nuget = super::NugetConfig::default();
             let mut deb = super::DebConfig::default();
             let mut rpm = super::RpmConfig::default();
             let mut apk = super::ApkConfig::default();
+            let mut openwrt = super::OpenwrtConfig::default();
             nuget.apply_env_overrides();
             deb.apply_env_overrides();
             rpm.apply_env_overrides();
             apk.apply_env_overrides();
+            openwrt.apply_env_overrides();
             std::env::remove_var("NORA_NUGET_UPSTREAM_429_RETRYABLE");
             std::env::remove_var("NORA_DEB_UPSTREAM_429_RETRYABLE");
             std::env::remove_var("NORA_RPM_UPSTREAM_429_RETRYABLE");
             std::env::remove_var("NORA_APK_UPSTREAM_429_RETRYABLE");
+            std::env::remove_var("NORA_OPENWRT_UPSTREAM_429_RETRYABLE");
             assert_eq!(
                 (
                     nuget.upstream_429_retryable,
                     deb.upstream_429_retryable,
                     rpm.upstream_429_retryable,
-                    apk.upstream_429_retryable
+                    apk.upstream_429_retryable,
+                    openwrt.upstream_429_retryable
                 ),
-                (on, on, on, on),
+                (on, on, on, on, on),
                 "{value}"
             );
         }
@@ -498,7 +504,9 @@ mod upstream_429_switch_tests {
             super::DebConfig,
             super::RpmConfig,
             super::ApkConfig,
+            super::OpenwrtConfig,
         ) = (
+            toml::from_str("").unwrap(),
             toml::from_str("").unwrap(),
             toml::from_str("").unwrap(),
             toml::from_str("").unwrap(),
@@ -508,13 +516,16 @@ mod upstream_429_switch_tests {
         assert!(absent.1.upstream_429_retryable);
         assert!(absent.2.upstream_429_retryable);
         assert!(absent.3.upstream_429_retryable);
+        assert!(absent.4.upstream_429_retryable);
         let off = "upstream_429_retryable = false";
         let set: (
             super::NugetConfig,
             super::DebConfig,
             super::RpmConfig,
             super::ApkConfig,
+            super::OpenwrtConfig,
         ) = (
+            toml::from_str(off).unwrap(),
             toml::from_str(off).unwrap(),
             toml::from_str(off).unwrap(),
             toml::from_str(off).unwrap(),
@@ -524,6 +535,7 @@ mod upstream_429_switch_tests {
         assert!(!set.1.upstream_429_retryable);
         assert!(!set.2.upstream_429_retryable);
         assert!(!set.3.upstream_429_retryable);
+        assert!(!set.4.upstream_429_retryable);
     }
 }
 
@@ -718,6 +730,7 @@ mod hf;
 mod maven;
 mod npm;
 mod nuget;
+mod openwrt;
 mod pub_dart;
 mod pypi;
 mod raw;
@@ -746,6 +759,7 @@ pub use self::hf::HfConfig;
 pub use self::maven::{MavenConfig, MavenProxy, MavenProxyEntry};
 pub use self::npm::{npm_scope_of, NpmConfig, NpmProxyEntry};
 pub use self::nuget::NugetConfig;
+pub use self::openwrt::OpenwrtConfig;
 pub use self::pub_dart::PubDartConfig;
 pub use self::pypi::PypiConfig;
 pub use self::raw::RawConfig;

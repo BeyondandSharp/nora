@@ -152,6 +152,8 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/deb/{name}", get(generic_registry_detail))
         .route("/ui/apk", get(generic_registry_list))
         .route("/ui/apk/{name}", get(generic_registry_detail))
+        .route("/ui/openwrt", get(generic_registry_list))
+        .route("/ui/openwrt/{name}", get(generic_registry_detail))
         .route("/ui/cpan", get(cpan_browse_root))
         .route("/ui/cpan/{*path}", get(cpan_browse))
         .route("/ui/composer", get(generic_registry_list))
@@ -792,6 +794,7 @@ async fn generic_registry_list(
         Some(crate::registry_type::RegistryType::Rpm) => "RPM (yum/dnf)",
         Some(crate::registry_type::RegistryType::Deb) => "Debian (APT)",
         Some(crate::registry_type::RegistryType::Apk) => "Alpine (APK)",
+        Some(crate::registry_type::RegistryType::Openwrt) => "OpenWrt (opkg)",
         Some(crate::registry_type::RegistryType::Cpan) => "CPAN",
         Some(crate::registry_type::RegistryType::Composer) => "Composer (PHP)",
         Some(crate::registry_type::RegistryType::HuggingFace) => "Hugging Face Hub",
@@ -2923,6 +2926,13 @@ mod mount_points {
                     "https://dl-cdn.alpinelinux.org/alpine".into(),
                 ),
             );
+            c.openwrt.enabled = true;
+            c.openwrt.proxies.insert(
+                "openwrt".into(),
+                crate::config::RepoProxyEntry::Simple(
+                    "https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/packages".into(),
+                ),
+            );
         };
         let hidden = create_test_context_with_config(|c| configure(c));
         let json: serde_json::Value =
@@ -2948,6 +2958,13 @@ mod mount_points {
         assert_eq!(apk[0]["mount_path"], "/apk/alpine/");
         assert_eq!(apk[0]["proxy_hidden"], true);
         assert_eq!(apk[0]["proxy_upstreams"], serde_json::json!([]));
+        let openwrt = &mount(&json, "OpenWrt (opkg)")["repositories"];
+        let openwrt = openwrt.as_array().expect("openwrt repositories");
+        let names: Vec<&str> = openwrt.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, vec!["openwrt"]);
+        assert_eq!(openwrt[0]["mount_path"], "/openwrt/openwrt/");
+        assert_eq!(openwrt[0]["proxy_hidden"], true);
+        assert_eq!(openwrt[0]["proxy_upstreams"], serde_json::json!([]));
 
         let shown = create_test_context_with_config(|c| {
             configure(c);
@@ -2981,6 +2998,13 @@ mod mount_points {
             apk[0]["proxy_upstreams"],
             serde_json::json!(["https://dl-cdn.alpinelinux.org/alpine"])
         );
+        let openwrt = &mount(&json, "OpenWrt (opkg)")["repositories"];
+        assert_eq!(
+            openwrt[0]["proxy_upstreams"],
+            serde_json::json!([
+                "https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/packages"
+            ])
+        );
 
         let html = get(&shown, "/ui/", None).await;
         for needle in [
@@ -2992,6 +3016,8 @@ mod mount_points {
             ">/deb/ubuntu/</td>",
             ">alpine</td>",
             ">/apk/alpine/</td>",
+            ">openwrt</td>",
+            ">/openwrt/openwrt/</td>",
             ">Repository</th>",
         ] {
             assert!(html.contains(needle), "missing {needle}");
@@ -3077,6 +3103,11 @@ mod mount_points {
                 c.apk
                     .proxies
                     .insert("alpine".into(), RepoProxyEntry::Simple(url));
+            }
+            RegistryType::Openwrt => {
+                c.openwrt
+                    .proxies
+                    .insert("openwrt".into(), RepoProxyEntry::Simple(url));
             }
             RegistryType::Cpan => c.cpan.proxy = Some(url),
             RegistryType::Composer => c.composer.proxy = Some(url),
@@ -3397,6 +3428,56 @@ mod registry_pages {
         assert!(
             detail.contains("/apk/alpine/v3.22/main") && detail.contains("sudo apk update"),
             "apk client hint"
+        );
+    }
+
+    /// A cached OpenWrt repository is listed under its repository name; its page
+    /// lists the cached `.ipk` files (not metadata) and shows the opkg client hint.
+    #[tokio::test]
+    async fn a_cached_openwrt_repository_is_listed_and_has_a_page() {
+        let ctx = ctx_enabling(&["openwrt"]);
+        for (key, bytes) in [
+            (
+                "openwrt/openwrt/releases/24.10.6/targets/x86/64/packages/Packages.gz",
+                &b"index"[..],
+            ),
+            (
+                "openwrt/openwrt/releases/24.10.6/targets/x86/64/packages/Packages.sig",
+                &b"signature"[..],
+            ),
+            (
+                "openwrt/openwrt/releases/24.10.6/targets/x86/64/packages/tzdata_2024b-r1_x86_64.ipk",
+                &b"package"[..],
+            ),
+        ] {
+            ctx.state.storage.put(key, bytes).await.unwrap();
+        }
+        ctx.state.repo_index.invalidate("openwrt");
+
+        let (status, list) = page(&ctx, "/ui/openwrt").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains("OpenWrt (opkg)"), "the list is titled");
+        assert!(
+            list.contains("/ui/openwrt/openwrt"),
+            "the repository is listed"
+        );
+
+        let (status, detail) = page(&ctx, "/ui/openwrt/openwrt").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail.contains("OpenWrt (opkg)"), "the page is titled");
+        assert!(
+            detail.contains("releases/24.10.6/targets/x86/64/packages/tzdata_2024b-r1_x86_64"),
+            "cached .ipk file listed"
+        );
+        assert!(
+            !detail.contains("Packages.gz") && !detail.contains("Packages.sig"),
+            "metadata is not a package row"
+        );
+        assert!(
+            detail.contains("src/gz openwrt_core")
+                && detail.contains("/openwrt/openwrt/releases/24.10.6/targets/x86/64/packages")
+                && detail.contains("sudo opkg update"),
+            "opkg client hint"
         );
     }
 }

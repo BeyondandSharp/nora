@@ -141,6 +141,8 @@ pub struct CurationConfig {
     #[serde(default)]
     pub apk: RegistryCurationOverride,
     #[serde(default)]
+    pub openwrt: RegistryCurationOverride,
+    #[serde(default)]
     pub cpan: RegistryCurationOverride,
     #[serde(default)]
     pub composer: RegistryCurationOverride,
@@ -189,6 +191,7 @@ impl Default for CurationConfig {
             rpm: RegistryCurationOverride::default(),
             deb: RegistryCurationOverride::default(),
             apk: RegistryCurationOverride::default(),
+            openwrt: RegistryCurationOverride::default(),
             cpan: RegistryCurationOverride::default(),
             composer: RegistryCurationOverride::default(),
         }
@@ -221,6 +224,7 @@ impl CurationConfig {
             RegistryType::Rpm => Some(&self.rpm),
             RegistryType::Deb => Some(&self.deb),
             RegistryType::Apk => Some(&self.apk),
+            RegistryType::Openwrt => Some(&self.openwrt),
             RegistryType::Cpan => Some(&self.cpan),
             RegistryType::Composer => Some(&self.composer),
             RegistryType::HuggingFace => None,
@@ -270,6 +274,7 @@ impl CurationConfig {
             rpm: _,
             deb: _,
             apk: _,
+            openwrt: _,
             cpan: _,
             composer: _,
         } = self;
@@ -326,6 +331,7 @@ impl CurationConfig {
             RegistryType::Rpm => Some(&mut self.rpm),
             RegistryType::Deb => Some(&mut self.deb),
             RegistryType::Apk => Some(&mut self.apk),
+            RegistryType::Openwrt => Some(&mut self.openwrt),
             RegistryType::Cpan => Some(&mut self.cpan),
             RegistryType::Composer => Some(&mut self.composer),
             RegistryType::HuggingFace => None,
@@ -403,6 +409,7 @@ impl CurationConfig {
             ("RPM", &mut self.rpm),
             ("DEB", &mut self.deb),
             ("APK", &mut self.apk),
+            ("OPENWRT", &mut self.openwrt),
             ("CPAN", &mut self.cpan),
             ("COMPOSER", &mut self.composer),
         ] {

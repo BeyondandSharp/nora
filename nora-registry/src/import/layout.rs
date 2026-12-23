@@ -55,6 +55,7 @@ pub fn imported_since(rt: RegistryType) -> u32 {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Apk
+        | RegistryType::Openwrt
         | RegistryType::Cpan
         | RegistryType::Composer
         | RegistryType::HuggingFace => 1,
@@ -86,6 +87,7 @@ pub fn compat(rt: RegistryType) -> Compat {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Apk
+        | RegistryType::Openwrt
         | RegistryType::Cpan
         | RegistryType::Composer
         | RegistryType::HuggingFace => Compat::Unsupported,
@@ -112,6 +114,7 @@ pub fn note(rt: RegistryType) -> &'static str {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Apk
+        | RegistryType::Openwrt
         | RegistryType::Cpan
         | RegistryType::Composer
         | RegistryType::HuggingFace => "no NORA import layout — will be skipped",
@@ -188,6 +191,7 @@ pub(super) fn action(rt: RegistryType, under: UnderKey) -> Action {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Apk
+        | RegistryType::Openwrt
         | RegistryType::Cpan
         | RegistryType::Composer
         | RegistryType::HuggingFace => Transfer,
@@ -229,6 +233,7 @@ pub(super) fn own_by(rt: RegistryType, key: &str) -> Own {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Apk
+        | RegistryType::Openwrt
         | RegistryType::Cpan
         | RegistryType::Composer
         | RegistryType::HuggingFace => Own::Unknown,
@@ -297,6 +302,7 @@ pub fn map_artifact(rt: RegistryType, art: &ArtifactRef) -> Mapping {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Apk
+        | RegistryType::Openwrt
         | RegistryType::Cpan
         | RegistryType::Composer
         | RegistryType::HuggingFace => return Mapping::Skip("format not hosted by NORA import"),
@@ -454,6 +460,7 @@ mod tests {
             (R::Rpm, [Transfer, Transfer, Transfer, Transfer]),
             (R::Deb, [Transfer, Transfer, Transfer, Transfer]),
             (R::Apk, [Transfer, Transfer, Transfer, Transfer]),
+            (R::Openwrt, [Transfer, Transfer, Transfer, Transfer]),
             (R::Cpan, [Transfer, Transfer, Transfer, Transfer]),
             (R::Composer, [Transfer, Transfer, Transfer, Transfer]),
             (R::HuggingFace, [Transfer, Transfer, Transfer, Transfer]),
@@ -553,6 +560,7 @@ mod tests {
             (R::Rpm, Unsupported, 1, false),
             (R::Deb, Unsupported, 1, false),
             (R::Apk, Unsupported, 1, false),
+            (R::Openwrt, Unsupported, 1, false),
             (R::Cpan, Unsupported, 1, false),
             (R::Composer, Unsupported, 1, false),
             (R::HuggingFace, Unsupported, 1, false),

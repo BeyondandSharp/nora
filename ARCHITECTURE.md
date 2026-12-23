@@ -55,7 +55,7 @@ plugin runtime. The filesystem (or S3) is the only source of truth.
           │                           │                           │
    ┌──────▼──────┐           ┌───────▼───────┐          ┌───────▼───────┐
    │   Docker    │           │     Maven     │   ...    │    Debian     │
-   │  /v2/*      │           │  /maven2/*    │  (x19)   │    /deb/*     │
+   │  /v2/*      │           │  /maven2/*    │  (x20)   │    /deb/*     │
    └──────┬──────┘           └───────┬───────┘          └───────┬───────┘
           │                           │                           │
           └───────────────────────────┼───────────────────────────┘
@@ -159,6 +159,7 @@ nora/
 │   │   ├── rpm.rs           #   RPM hosted repos (server-generated repodata)
 │   │   ├── deb.rs           #   Debian/APT flat repos (server-generated indexes)
 │   │   ├── apk.rs           #   Alpine/APK read-only pull-through proxy (opt-in)
+│   │   ├── openwrt.rs       #   OpenWrt (opkg) read-only pull-through proxy (opt-in)
 │   │   ├── hf.rs            #   Hugging Face Hub models (caching proxy, opt-in)
 │   │   └── mod.rs           #   Re-exports: docker_routes(), maven_routes(), ...
 │   │
@@ -241,7 +242,7 @@ is available to handlers.
 
 ### ADR-1: Single Binary
 
-**Decision:** NORA ships as one statically-linked binary. All 19 registry
+**Decision:** NORA ships as one statically-linked binary. All 20 registry
 handlers, the UI, the curation engine, and the CLI tools are compiled into
 a single executable.
 
@@ -372,14 +373,14 @@ consideration for the future.
 registries consume zero resources — no routes are mounted, no background
 tasks run.
 
-**Context:** With 19 formats available, most users need only 2-5.
+**Context:** With 20 formats available, most users need only 2-5.
 Mounting all routes unconditionally wastes memory and widens the attack
 surface.
 
 **Rationale:** The original 7 formats (Docker, Maven, npm, Cargo, PyPI,
-Go, Raw) default to enabled for backward compatibility. The 12 newer
+Go, Raw) default to enabled for backward compatibility. The 13 newer
 formats (RubyGems, Terraform, Ansible, NuGet, Pub, Conan, CPAN, Composer, RPM,
-Debian, Alpine/APK, Hugging Face) default to disabled; Hugging Face is not part of `all` either —
+Debian, Alpine/APK, OpenWrt, Hugging Face) default to disabled; Hugging Face is not part of `all` either —
 only named (`NORA_HF_ENABLED=true`). Any combination is valid — you can run
 NORA with only Docker and PyPI by setting `NORA_MAVEN_ENABLED=false`, `NORA_NPM_ENABLED=false`,
 etc. The `RegistryType::all()` iterator and `enabled_registries()` method

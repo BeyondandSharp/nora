@@ -16,455 +16,93 @@
 //! `APKINDEX.tar.gz`) is fresh for `apk.metadata_ttl` seconds and revalidated with the
 //! validators the upstream sent (`If-None-Match` / `If-Modified-Since`, 304). Bytes are never
 //! rewritten, recompressed or re-signed — the apk client verifies the `.SIGN.RSA.*` signature
-//! inside `APKINDEX.tar.gz` itself.
+//! inside `APKINDEX.tar.gz` itself. The shared pull-through proxy lives in
+//! [`crate::registry::pull_through`]; this module only declares the APK-specific spec and
+//! configuration mapping.
 
-use crate::config::registry::RepoProxyEntry;
-use crate::config::UpstreamAuth;
-use crate::registry::repo_pin;
-use crate::registry::{
-    head_response, method_not_allowed, Revalidation, ServedMetadata, UpstreamMiss, Validators,
+use crate::config::Config;
+use crate::registry::pull_through::{
+    self, PullThroughFormat, PullThroughSettings, PullThroughSpec,
 };
 use crate::registry_type::RegistryType;
 use crate::AppState;
-use axum::{
-    body::Bytes,
-    extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    routing::get,
-    Router,
-};
-use std::time::Duration;
+use axum::Router;
 
 /// Dashboard index: group stored `.apk` files by repository name.
 pub const INDEX_PATTERN: (&str, &str) = ("apk/", ".apk");
 
-pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/apk/{repo}/{*path}",
-        get(download)
-            .head(check_exists)
-            .fallback(|| async { method_not_allowed("GET, HEAD") }),
-    )
-}
+/// Alpine APK's identity in the shared pull-through proxy.
+struct ApkFormat;
 
-fn package_key(repo: &str, path: &str) -> String {
-    format!("apk/{repo}/{path}")
-}
-
-fn join_upstream(upstream: &str, path: &str) -> String {
-    format!("{}/{}", upstream.trim_end_matches('/'), path)
-}
-
-/// The content type of an APK repository object: indexes are gzip archives, packages and
-/// everything else are opaque bytes. The body is passed through unchanged.
-fn content_type(path: &str) -> &'static str {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".apk") {
-        "application/octet-stream"
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        "application/gzip"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-/// Whether `path` names an immutable `.apk` package (everything else is metadata).
-fn is_package(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".apk")
-}
-
-/// Validate the repository name and the requested path.
-///
-/// Alpine repository paths contain only ASCII letters, digits and `-._+~/`. Percent-encoded
-/// traversal is decoded by the router before this check, so `%2e%2e` arrives as `..` and is
-/// refused here. Empty segments, `.`/`..`, absolute paths, hidden segments, control characters
-/// and backslashes are refused, and the storage key is validated centrally.
-fn validate_apk_path(repo: &str, path: &str) -> Result<(), &'static str> {
-    let repo_ok = !repo.is_empty()
-        && repo.is_ascii()
-        && !repo.starts_with('.')
-        && repo
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'~'));
-    if !repo_ok {
-        return Err("Invalid repository name");
-    }
-    if path.is_empty()
-        || !path.is_ascii()
-        || path.starts_with('/')
-        || path.contains("..")
-        || path.contains('\\')
-    {
-        return Err("Invalid path");
-    }
-    if !path
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'~' | b'/'))
-    {
-        return Err("Invalid path");
-    }
-    if path.split('/').any(|segment| {
-        segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.')
-    }) {
-        return Err("Invalid path");
-    }
-    let key = package_key(repo, path);
-    if crate::validation::validate_storage_key(&key).is_err() {
-        return Err("Invalid path");
-    }
-    Ok(())
-}
-
-/// Whether the cached metadata at `key` is still fresh under `apk.metadata_ttl`.
-///
-/// The body's write time dates the copy; a 304 confirmation records `checked` in the
-/// validators sidecar without rewriting the (potentially large) index body, and that timestamp
-/// keeps the copy fresh for the next window.
-async fn metadata_fresh(state: &AppState, key: &str) -> bool {
-    let ttl = state.config.apk.metadata_ttl;
-    if ttl <= 0 {
-        return false;
-    }
-    let modified = state
-        .storage
-        .stat(key)
-        .await
-        .map(|meta| meta.modified)
-        .unwrap_or(0);
-    if crate::cache_ttl::mutable_ref_fresh(true, ttl, Some(modified)) {
-        return true;
-    }
-    match crate::registry::read_validators(&state.storage, key)
-        .await
-        .and_then(|validators| validators.checked)
-    {
-        Some(checked) => crate::cache_ttl::is_within_ttl(checked, ttl),
-        None => false,
-    }
-}
-
-/// Record a repo proxy pull in the same metrics, activity and audit streams the other
-/// read-only proxies write.
-fn record_package_pull(state: &AppState, display: &str, cache_hit: bool) {
-    repo_pin::record_repo_pull(state, "apk", RegistryType::Apk, display, cache_hit);
-}
-
-fn ranked_repo_file<'a>(
-    state: &'a AppState,
-    repo: &str,
-    path: &str,
-    upstream: &'a repo_pin::RepoUpstream,
-) -> crate::registry::RepoProxyFile<'a> {
-    crate::registry::RepoProxyFile {
-        state,
+impl PullThroughFormat for ApkFormat {
+    const SPEC: PullThroughSpec = PullThroughSpec {
         registry: "apk",
         rt: RegistryType::Apk,
-        display: format!("{repo}/{path}"),
-        key: package_key(repo, path),
-        url: join_upstream(&upstream.url, path),
-        auth: upstream.auth.as_deref().map(UpstreamAuth::Basic),
-        timeout_secs: state.config.apk.proxy_timeout,
-        content_type: content_type(path),
-        rate_limited_upstream: state
-            .config
-            .apk
-            .upstream_429_retryable
-            .then_some(upstream.url.as_str()),
-        breaker_upstream: Some(upstream.url.as_str()),
-    }
-}
-
-/// Upstream order for one requested object: configured order, with the upstream recorded as
-/// the source of this object (or of the repository's latest served `APKINDEX.tar.gz`) moved to
-/// the front. APK has no index generation to rank mirrors by, so everything else keeps the
-/// written order and falls back one upstream at a time.
-async fn upstream_order(
-    state: &AppState,
-    repo: &str,
-    key: &str,
-    upstreams: &[repo_pin::RepoUpstream],
-) -> (Vec<usize>, Option<String>) {
-    let recorded = crate::registry::recorded_origin(&state.storage, key).await;
-    let latest = repo_pin::latest_served_index(&state.storage, RegistryType::Apk, repo)
-        .await
-        .map(|index| index.origin);
-    let preferred = recorded.clone().or(latest);
-    let mut order: Vec<usize> = (0..upstreams.len()).collect();
-    repo_pin::prefer_recorded_origin(
-        &mut order,
-        upstreams,
-        RegistryType::Apk,
-        preferred.as_deref(),
-    );
-    (order, recorded)
-}
-
-/// Pull-through path for an immutable `.apk` package: cached forever, never re-fetched once
-/// stored, with the digest quarantine of `[curation.apk]` on every serve (cache hit and miss).
-async fn proxy_package(
-    state: &AppState,
-    repo: &str,
-    entry: &RepoProxyEntry,
-    path: &str,
-) -> Response {
-    let key = package_key(repo, path);
-    let label = format!("{repo}/{path}");
-    let upstreams = repo_pin::repo_upstreams(entry);
-    let Some(first) = upstreams.first() else {
-        return StatusCode::NOT_FOUND.into_response();
+        route: "/apk/{repo}/{*path}",
+        package_suffix: ".apk",
+        gzip_suffixes: &[".tar.gz", ".tgz"],
+        index_files: &["APKINDEX.tar.gz"],
     };
-    // A cached package is served without computing an upstream order: it is immutable and
-    // may sit behind an active quarantine gate.
-    if state.storage.get_reader(&key).await.is_ok() {
-        let file = ranked_repo_file(state, repo, path, first);
-        return match file.package_outcome(state.config.apk.max_file_size).await {
-            Ok(response) => response,
-            Err(error) => UpstreamMiss::of(&error).response("apk", &label),
-        };
-    }
-    let (order, _) = upstream_order(state, repo, &key, &upstreams).await;
-    let mut miss = UpstreamMiss::default();
-    for index in order {
-        let Some(upstream) = upstreams.get(index) else {
-            continue;
-        };
-        let file = ranked_repo_file(state, repo, path, upstream);
-        match file.package_outcome(state.config.apk.max_file_size).await {
-            Ok(response) => {
-                if response.status() == StatusCode::NOT_FOUND {
-                    // The upstream's body broke off before it could be stored; try the next.
-                    miss.record(&crate::registry::ProxyError::Network(
-                        "upstream package download broke off".to_string(),
-                    ));
-                    continue;
-                }
-                return response;
-            }
-            Err(crate::registry::ProxyError::Refused) => {
-                return crate::upstream_client::refused_response()
-            }
-            Err(error) => miss.record(&error),
-        }
-    }
-    miss.response("apk", &label)
-}
 
-/// Pull-through path for metadata (`APKINDEX.tar.gz` and anything that is not an `.apk`):
-/// fresh within `apk.metadata_ttl`, then revalidated conditionally against the upstream that
-/// wrote the validators.
-async fn proxy_metadata(
-    state: &AppState,
-    repo: &str,
-    entry: &RepoProxyEntry,
-    path: &str,
-) -> Response {
-    let key = package_key(repo, path);
-    let label = format!("{repo}/{path}");
-    let ctype = content_type(path);
-    let cached = state.storage.get(&key).await.ok();
-    if let Some(data) = &cached {
-        if metadata_fresh(state, &key).await {
-            record_package_pull(state, &label, true);
-            return ServedMetadata::Current(data.clone()).response(ctype);
+    fn settings(config: &Config) -> PullThroughSettings<'_> {
+        let apk = &config.apk;
+        PullThroughSettings {
+            enabled: apk.enabled,
+            max_file_size: apk.max_file_size,
+            proxy_timeout: apk.proxy_timeout,
+            metadata_ttl: apk.metadata_ttl,
+            upstream_429_retryable: apk.upstream_429_retryable,
+            proxies: &apk.proxies,
         }
-    }
-    let upstreams = repo_pin::repo_upstreams(entry);
-    if upstreams.is_empty() {
-        return match cached {
-            Some(data) => ServedMetadata::Stale(data).response(ctype),
-            None => StatusCode::NOT_FOUND.into_response(),
-        };
-    }
-    let (order, recorded) = upstream_order(state, repo, &key, &upstreams).await;
-    let retryable = state.config.apk.upstream_429_retryable;
-    let timeout = Duration::from_secs(state.config.apk.proxy_timeout);
-    let mut miss = UpstreamMiss::default();
-    for index in order {
-        let Some(upstream) = upstreams.get(index) else {
-            continue;
-        };
-        let url = join_upstream(&upstream.url, path);
-        let identity = crate::registry::origin_identity(RegistryType::Apk, &upstream.url);
-        let same_origin = recorded.as_deref() == Some(identity.as_str());
-        // Validators only go to the source that wrote them (or when no source was recorded).
-        let mut validators = if recorded.is_none() || same_origin {
-            crate::registry::read_validators(&state.storage, &key)
-                .await
-                .unwrap_or_default()
-        } else {
-            Validators::default()
-        };
-        let had_validators = validators.is_some();
-        let auth = upstream.auth.as_deref().map(UpstreamAuth::Basic);
-        let scope =
-            crate::circuit_breaker::BreakerScope::upstream(RegistryType::Apk, &upstream.url);
-        let result = if retryable {
-            crate::registry::proxy_fetch_conditional_refusals(
-                &state.http_client,
-                &url,
-                timeout,
-                auth,
-                &validators,
-                &state.circuit_breaker,
-                scope,
-            )
-            .await
-        } else {
-            crate::registry::proxy_fetch_conditional(
-                &state.http_client,
-                &url,
-                timeout,
-                auth,
-                &validators,
-                &state.circuit_breaker,
-                scope,
-            )
-            .await
-        };
-        match result {
-            Ok(Revalidation::NotModified) => {
-                let data = match state.storage.get(&key).await {
-                    Ok(data) => data,
-                    Err(_) => match &cached {
-                        Some(data) => data.clone(),
-                        None => return StatusCode::BAD_GATEWAY.into_response(),
-                    },
-                };
-                crate::metrics::PROXY_UPSTREAM_304_TOTAL
-                    .with_label_values(&["apk"])
-                    .inc();
-                crate::metrics::PROXY_REVALIDATION_BYTES_SAVED_TOTAL
-                    .with_label_values(&["apk"])
-                    .inc_by(data.len() as u64);
-                validators.checked = Some(crate::cache_ttl::now_unix());
-                if !crate::skip_cache_write(&key) {
-                    crate::registry::write_validators(&state.storage, &key, &validators).await;
-                    repo_pin::record_origin_if_changed(&state.storage, &key, &upstream.url).await;
-                }
-                record_package_pull(state, &label, true);
-                return ServedMetadata::Current(data).response(ctype);
-            }
-            Ok(Revalidation::Modified { body, validators }) => {
-                let data = Bytes::from(body);
-                if !crate::skip_cache_write(&key) {
-                    match state.storage.put(&key, &data).await {
-                        Ok(()) => {
-                            let mut validators = validators;
-                            validators.checked = Some(crate::cache_ttl::now_unix());
-                            crate::registry::write_validators(&state.storage, &key, &validators)
-                                .await;
-                            repo_pin::record_origin_if_changed(&state.storage, &key, &upstream.url)
-                                .await;
-                            state.repo_index.invalidate("apk");
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                registry = "apk",
-                                key = %key,
-                                error = %e,
-                                "failed to store upstream metadata"
-                            );
-                        }
-                    }
-                }
-                record_package_pull(state, &label, false);
-                return ServedMetadata::Current(data).response(ctype);
-            }
-            Err(crate::registry::ProxyError::Refused) => {
-                if had_validators {
-                    crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
-                        .with_label_values(&["apk"])
-                        .inc();
-                }
-                return crate::upstream_client::refused_response();
-            }
-            Err(e) => {
-                if had_validators {
-                    crate::metrics::PROXY_REVALIDATION_ERRORS_TOTAL
-                        .with_label_values(&["apk"])
-                        .inc();
-                }
-                tracing::debug!(registry = "apk", url = %url, error = ?e, "apk metadata fetch failed");
-                miss.record(&e);
-            }
-        }
-    }
-    if miss.open_key().is_some() {
-        return miss.response("apk", &label);
-    }
-    match cached {
-        Some(data) => {
-            tracing::warn!(
-                registry = "apk",
-                path = label.as_str(),
-                "all upstreams failed, serving stale cached metadata"
-            );
-            ServedMetadata::Stale(data).response(ctype)
-        }
-        None => miss.response("apk", &label),
     }
 }
 
-async fn download(
-    State(state): State<AppState>,
-    Path((repo, path)): Path<(String, String)>,
-) -> Response {
-    if !state.config.apk.enabled {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    if validate_apk_path(&repo, &path).is_err() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let Some(entry) = state.config.apk.proxies.get(&repo) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if is_package(&path) {
-        proxy_package(&state, &repo, entry, &path).await
-    } else {
-        proxy_metadata(&state, &repo, entry, &path).await
-    }
+pub fn routes() -> Router<AppState> {
+    pull_through::routes::<ApkFormat>()
 }
 
-async fn check_exists(
-    State(state): State<AppState>,
-    Path((repo, path)): Path<(String, String)>,
-) -> Response {
-    if !state.config.apk.enabled {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    if validate_apk_path(&repo, &path).is_err() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    if !state.config.apk.proxies.contains_key(&repo) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let key = package_key(&repo, &path);
-    if is_package(&path) {
-        let policy = crate::registry::repo_quarantine_policy(&state, "apk");
-        if policy.0 != crate::digest_quarantine::QuarantineMode::Off {
-            return crate::registry::repo_proxy_head(
-                &state,
-                "apk",
-                &key,
-                &policy,
-                content_type(&path),
-            )
-            .await;
-        }
-    }
-    let stored = state.storage.stat(&key).await;
-    head_response(stored.map(|meta| meta.size), content_type(&path))
+/// Whether a repository-relative path is a served APK index (`APKINDEX.tar.gz`).
+pub(crate) fn is_repo_index_key(rest: &str) -> bool {
+    pull_through::is_repo_index_key(&ApkFormat::SPEC, rest)
+}
+
+/// Whether a storage key names a served APK index file.
+pub(crate) fn is_index_key(key: &str) -> bool {
+    pull_through::is_index_key(&ApkFormat::SPEC, key)
+}
+
+#[cfg(test)]
+fn join_upstream(upstream: &str, path: &str) -> String {
+    pull_through::join_upstream(upstream, path)
+}
+
+#[cfg(test)]
+fn content_type(path: &str) -> &'static str {
+    pull_through::content_type(&ApkFormat::SPEC, path)
+}
+
+#[cfg(test)]
+fn is_package(path: &str) -> bool {
+    pull_through::is_package(&ApkFormat::SPEC, path)
+}
+
+#[cfg(test)]
+fn validate_apk_path(repo: &str, path: &str) -> Result<(), &'static str> {
+    pull_through::validate_path(&ApkFormat::SPEC, repo, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::registry::RepoProxyEntry;
+    use crate::registry::repo_pin;
+    use crate::registry_type::RegistryType;
     use crate::test_helpers::{
         create_test_context_with_config, put_written_days_ago, send, TestContext,
     };
-    use axum::http::Method;
+    use axum::body::Bytes;
+    use axum::http::{Method, StatusCode};
+    use axum::response::Response;
     use wiremock::matchers::{header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

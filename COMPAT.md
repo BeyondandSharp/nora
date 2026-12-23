@@ -27,12 +27,13 @@ Which formats NORA proxies and hosts, the upstream each proxies by default, and 
 | Conan (C/C++) | ✅ | ❌ | `center2.conan.io` | proxy only (Conan 2 clients) |
 | RPM (yum/dnf) | ⚠️ | ✅ | — (none by default) | hosted; pull-through via `[rpm.proxies]` / `NORA_RPM_PROXIES` (off by default); auto-generates `repodata/` |
 | Debian/APT | ⚠️ | ✅ | — (none by default) | hosted; pull-through via `[deb.proxies]` / `NORA_DEB_PROXIES` (off by default); flat & structured layouts; auto-generates `Packages`/`Release`/`InRelease` |
-| Alpine/APK | ⚠️ | ❌ | — (none by default) | read-only pull-through via `[apk.proxies]` / `NORA_APK_PROXIES` (off by default, needs `apk.enabled`); `.apk` cached forever, `APKINDEX.tar.gz` by `metadata_ttl`; bytes passed through unchanged |
+| Alpine/APK | ⚠️ | ❌ | `dl-cdn.alpinelinux.org/alpine` | read-only pull-through via `[apk.proxies]` / `NORA_APK_PROXIES` (off by default, needs `apk.enabled`); the official Alpine repository is preset and `[apk.proxies]` replaces it; `.apk` cached forever, `APKINDEX.tar.gz` and `packages.adb` by `metadata_ttl`; bytes passed through unchanged |
+| OpenWrt (opkg) | ⚠️ | ❌ | — (none by default) | read-only pull-through via `[openwrt.proxies]` / `NORA_OPENWRT_PROXIES` (off by default, needs `openwrt.enabled`); `.ipk` cached forever, `Packages`/`Packages.gz`/`index.json` etc. by `metadata_ttl`; bytes passed through unchanged |
 | Hugging Face Hub | ✅ | — | `huggingface.co` | opt-in (`NORA_HF_ENABLED=true`, not in `all`); public models; files cached by digest, checked on the way in; never Xet; datasets not served — see COMPAT.md |
 
 > **Helm charts** work via the Docker/OCI endpoint — `helm push`/`pull` with `--plain-http` or behind TLS reverse proxy.
 
-> **Pull/Push legend:** ✅ supported · ⚠️ pull-through available but off by default (no default upstream) · ❌ not implemented · — not applicable (protocol has no push). Per-format details and cache strategy in [COMPAT.md](COMPAT.md).
+> **Pull/Push legend:** ✅ supported · ⚠️ pull-through available but off by default (no default upstream unless noted) · ❌ not implemented · — not applicable (protocol has no push). Per-format details and cache strategy in [COMPAT.md](COMPAT.md).
 
 ## Multiple upstreams and the source model
 
@@ -48,15 +49,17 @@ Every proxy format accepts more than one upstream.
   `NORA_COMPOSER_PROXIES`), Maven (`maven.proxies` / `NORA_MAVEN_PROXIES`), npm
   (`npm.proxies`, config.toml only) and Docker (`docker.upstreams` /
   `NORA_DOCKER_PROXIES`) reuse their existing lists.
-- rpm, deb and apk map each local repo name to an ordered list:
+- rpm, deb, apk and openwrt map each local repo name to an ordered list:
   `[rpm.proxies] fedora = ["https://a", { url = "https://b", auth = "user:pass" }]`
-  (`[deb.proxies]` and `[apk.proxies]` likewise). `NORA_RPM_PROXIES` / `NORA_DEB_PROXIES` / `NORA_APK_PROXIES` separate
+  (`[deb.proxies]`, `[apk.proxies]` and `[openwrt.proxies]` likewise). `NORA_RPM_PROXIES` / `NORA_DEB_PROXIES` / `NORA_APK_PROXIES` / `NORA_OPENWRT_PROXIES` separate
   repos with `,` and the upstreams of one repo with `;`:
   `NORA_RPM_PROXIES="fedora=https://a;https://b|user:pass"`.
+  APK presets `alpine = "https://dl-cdn.alpinelinux.org/alpine"`; writing `[apk.proxies]` or
+  setting `NORA_APK_PROXIES` replaces that preset wholesale (it does not merge).
 
 ### Sources, names and flags
 
-Every flat format (all proxy formats except rpm, deb, apk and raw) has a set of **sources**:
+Every flat format (all proxy formats except rpm, deb, apk, openwrt and raw) has a set of **sources**:
 the built-in **`local`** source (NORA's locally hosted copies) and its configured
 upstreams. Each upstream entry (a table in `proxies`/`upstreams`) accepts:
 
@@ -93,10 +96,11 @@ uses every non-explicit source plus `local`. A rule that names only `local` leav
 with no upstream. An empty pattern, an empty `sources` list, a pattern over 256 characters or an
 unknown source name is a configuration error at startup.
 
-**rpm, deb and apk** stay grouped by repository (`[rpm.proxies]`, `[deb.proxies]`,
-`[apk.proxies]`): they have no `local` source, no `source_order` and no `package_sources` rules.
-Their upstream entries accept `name` and `ignore_version` (an anchor fixed at its written
-position); `explicit` is accepted on the entry but has no effect without rules.
+**rpm, deb, apk and openwrt** stay grouped by repository (`[rpm.proxies]`, `[deb.proxies]`,
+`[apk.proxies]`, `[openwrt.proxies]`): they have no `local` source, no `source_order` and no
+`package_sources` rules. Their upstream entries accept `name` and `ignore_version` (an anchor
+fixed at its written position); `explicit` is accepted on the entry but has no effect without
+rules.
 
 ### How a request picks a source
 
@@ -129,11 +133,12 @@ candidate or a guard refusal).
 **Repository-routed formats.** rpm and deb do not rank candidates by package version either:
 a request path names an exact file, so candidates are ranked by the repository's index
 generation (`revision` of `repodata/repomd.xml` or the `Date` of `InRelease`/`Release`; see
-their sections). APK has no such index generation, so it does not rank at all: the upstreams
-of one repository keep the written order, except that a source recorded for the object
-(`.nora-origins`) — or, when it has none, the source of the repository's most recently served
-`APKINDEX.tar.gz` — is asked first: a package therefore usually follows the upstream that
-served its index.
+their sections). APK and OpenWrt have no such index generation, so they do not rank at all:
+the upstreams of one repository keep the written order, except that a source recorded for the
+object (`.nora-origins`) — or, when it has none, the source of the repository's most recently
+served index (`APKINDEX.tar.gz` for APK; `Packages`, `Packages.gz`, `index.json`, ... for
+OpenWrt) — is asked first: a package therefore usually follows the upstream that served its
+index.
 
 **Provenance.** A cached object has a sidecar at `.nora-origins/<key>` holding the upstream
 identity and the SHA-256 of the exact stored bytes. Storage keys and their layout are unchanged,
@@ -142,10 +147,10 @@ immutable objects are stored once and keep the source recorded when they were st
 cached copy is revalidated or served, its recorded upstream is preferred (asked first while it
 answers), with the ranking taking over on a miss or failure.
 
-**Validation at startup.** In the new fields (`proxies` lists and rpm/deb/apk upstream arrays) an
+**Validation at startup.** In the new fields (`proxies` lists and rpm/deb/apk/openwrt upstream arrays) an
 empty URL, a URL that is not `http://` or `https://`, a duplicate URL within one list, and an
 `auth` containing control characters are configuration errors. The pre-existing fields (the
-legacy `proxy`/`proxy_auth`, the pypi/composer/maven/docker lists and single rpm/deb/apk entries) only
+legacy `proxy`/`proxy_auth`, the pypi/composer/maven/docker lists and single rpm/deb/apk/openwrt entries) only
 warn for the same problems, as does an `auth` that is not shaped `user:pass` anywhere; existing
 deployments keep starting. npm's existing `proxies` validation keeps its own startup errors (see
 npm below). Source names, `source_order` and `package_sources` are validated for every format as
@@ -183,9 +188,9 @@ delete, and an Add button below each list (and below the rules) opens the add fo
 dialog. Editing a source sets its `name`, `ignore_version` and `explicit` flags and its
 credential; there is no mode drop-down. The format-specific fields are there too: npm
 `scopes` and `auth_bearer_env`, Docker `prefix`, `namespace`, `namespaces` and
-`metadata_ttl`, and the rpm/deb/apk repository groups. rpm, deb, apk and Docker have an Add
-Repository action at the top of the panel: rpm/deb/apk take a repository name and its first
-source (`/rpm/{repo}/`, `/deb/{repo}/`, `/apk/{repo}/`); Docker groups sources by `prefix` into named
+`metadata_ttl`, and the rpm/deb/apk/openwrt repository groups. rpm, deb, apk, openwrt and Docker have an Add
+Repository action at the top of the panel: rpm/deb/apk/openwrt take a repository name and its first
+source (`/rpm/{repo}/`, `/deb/{repo}/`, `/apk/{repo}/`, `/openwrt/{repo}/`); Docker groups sources by `prefix` into named
 repositories (each group has its own Add Source, and the sources without a prefix plus
 `local` form the default Docker Hub repository). Upstream edits are written to the
 configuration file and marked restart required.
@@ -936,10 +941,12 @@ instead of `[signed-by=...]`.
 ## Alpine (APK)
 
 Read-only pull-through proxy for Alpine Linux APK repositories, **opt-in**:
-`NORA_APK_ENABLED=true` (`[apk] enabled = true`). There is no default
-upstream and no hosted publishing — map each local repository name to one or
-more Alpine mirror roots (`[apk.proxies] alpine = "https://dl-cdn.alpinelinux.org/alpine"`,
-or an ordered array `alpine = ["https://a", { url = "https://b", auth = "user:pass" }]`).
+`NORA_APK_ENABLED=true` (`[apk] enabled = true`; `enabled` still defaults to false).
+The official Alpine repository is preset (`[apk.proxies] alpine = "https://dl-cdn.alpinelinux.org/alpine"`);
+writing `[apk.proxies]` or setting `NORA_APK_PROXIES` replaces the preset wholesale (it
+does not merge). There is no hosted publishing — map each local repository name to one or
+more Alpine mirror roots, as a string, an ordered array
+`alpine = ["https://a", { url = "https://b", auth = "user:pass" }]`, or a table.
 apk is grouped by repository: it has no `local` source, no `source_order` and
 no `package_sources` rules, and its upstream entries accept `name` and
 `ignore_version` (an anchor fixed at its written position); `explicit` is
@@ -967,7 +974,7 @@ index. See
 
 | Setting | Env | Default | Meaning |
 |---------|-----|---------|---------|
-| `[apk.proxies]` | `NORA_APK_PROXIES` | — | `repo = "url"`, `{ url, auth, name, ignore_version, explicit }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `alpine=https://a;https://b\|user:pass` |
+| `[apk.proxies]` | `NORA_APK_PROXIES` | `alpine = "https://dl-cdn.alpinelinux.org/alpine"` | `repo = "url"`, `{ url, auth, name, ignore_version, explicit }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `alpine=https://a;https://b\|user:pass`. Writing the map or the variable replaces the preset wholesale (it does not merge) |
 | `max_file_size` | `NORA_APK_MAX_FILE_SIZE` | `1073741824` (1 GiB) | Largest package in bytes; a larger proxied package is answered `413` and not stored |
 | `proxy_timeout` | `NORA_APK_PROXY_TIMEOUT` | `30` | Upstream request timeout in seconds |
 | `metadata_ttl` | `NORA_APK_METADATA_TTL` | `300` | Freshness window for `APKINDEX.tar.gz` and other metadata (a non-positive value revalidates every request) |
@@ -981,7 +988,23 @@ index. See
 | Upstream proxy | Full | Per-repo pull-through via `[apk.proxies]`; digest quarantine via `[curation.apk]` applies to `.apk` packages only (cache hits and misses, and `HEAD` while quarantine is on); metadata such as `APKINDEX.tar.gz` is not quarantined |
 | `Range` requests | — | Not supported (as for the rpm/deb proxies) |
 | Apk publish / delete / reindex | — | Read-only proxy; no hosted publishing |
-| ADB index format (apk3 native) | — | Not covered: only the traditional `APKINDEX.tar.gz` + `.apk` layout is proxied |
+| ADB index (`packages.adb`, apk3) | Full | Passed through verbatim as metadata (fresh within `apk.metadata_ttl`, then revalidated); NORA neither parses nor generates ADB. OpenWrt 25.12+ feeds use it — see below |
+
+**OpenWrt 25.12+.** OpenWrt switched from opkg to apk-tools 3; its feeds are ADB indexes
+(`packages.adb`) and `.apk` packages, so they use this `apk` format (the `openwrt` format
+below is for OpenWrt 24.10 and earlier). Configure a mirror root, for example
+`[apk.proxies] openwrt = "https://downloads.openwrt.org"`. A repository line must point
+directly at `packages.adb`, e.g.
+`http://nora:4000/apk/openwrt/releases/packages-25.12/x86_64/packages/packages.adb`:
+apk-tools 3 treats a line ending in `.adb` as a v3 repository, while a line pointing at a
+directory makes apk fall back to looking for a v2 `APKINDEX.tar.gz`. `packages.adb`,
+`index.json` and `Packages.manifest` are metadata (revalidated after `apk.metadata_ttl`),
+`.apk` packages are cached forever, and the ADB index is passed through verbatim: NORA
+neither parses nor generates ADB. `apk add` also needs the target feed
+(`releases/<version>/targets/<target>/packages/packages.adb`), which provides `libc`;
+`--allow-untrusted` (or `--keys-dir`) is a client-side choice because OpenWrt signing keys
+are not in Alpine's `/etc/apk/keys`. Measured with apk-tools 3.0.9: `apk update` loaded the
+25.12 feeds through NORA (5345 packages) and `apk add` installed a package.
 
 **Cache eviction and retention.** Proxy-cached files under `apk/` are part of the
 proxy-cache LRU with rpm, deb and hf (`[gc] proxy_cache_max_bytes`), oldest first;
@@ -990,8 +1013,6 @@ retention rules (`keep_last`, etc.) do not apply to it.
 
 **Limitations (this release):**
 - **No hosted publishing** — upload, delete and reindex are not implemented.
-- **No ADB support** — only the traditional `APKINDEX.tar.gz` + `.apk` repository
-  format is served, not the apk3 native ADB index format.
 - **No signature rewriting** — signatures stay the upstream's; NORA does not
   generate keys or re-sign indexes.
 - **No `nora mirror apk` prefetch** — offline prefetch is not implemented for
@@ -1008,6 +1029,89 @@ update fails.
 echo 'http://nora:4000/apk/alpine/v3.22/main' >> /etc/apk/repositories
 apk update
 apk add <package>
+```
+
+## OpenWrt (opkg)
+
+Read-only pull-through proxy for OpenWrt opkg repositories (OpenWrt 24.10 and earlier;
+OpenWrt 25.12+ switched to apk — see [OpenWrt 25.12+](#alpine-apk)), **opt-in**:
+`NORA_OPENWRT_ENABLED=true` (`[openwrt] enabled = true`). Nothing is preset: map each
+local repository name to one or more upstream package repository root directories
+(`[openwrt.proxies] openwrt = "https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/packages"`,
+or an ordered array / table). openwrt is grouped by repository: it has no `local` source,
+no `source_order` and no `package_sources` rules, and its upstream entries accept `name`
+and `ignore_version` (an anchor fixed at its written position); `explicit` is accepted on
+the entry but has no effect without rules.
+
+Requests are served under `/openwrt/{repo}/{path}` and mapped to `{upstream}/{path}`. A
+proxied repo is read-only (write methods refused, as for proxied rpm/deb/apk repos).
+`.ipk` packages are cached forever (they are immutable); metadata — `Packages`,
+`Packages.gz`, `Packages.sig`, `Packages.asc`, `Packages.manifest`, `Packages.bom.cdx.json`,
+`index.json` and any other non-`.ipk` object — is fresh for `openwrt.metadata_ttl` seconds
+(default 300), then revalidated against the upstream (304 handling as in the other
+proxies). Bytes are passed through unchanged: NORA does not rewrite, recompress or re-sign
+indexes, so opkg verifies `Packages.sig` itself (its default `option check_signature`).
+OpenWrt package versions use the APK version grammar and accept `~` before a source stamp
+(e.g. `2024.07.14~408c2cc4-r1`).
+
+**Upstream selection.** Multiple upstreams of one repository keep the written order:
+OpenWrt has no repository index generation, so it does not rank upstreams by version. A
+source already recorded for an object (`.nora-origins`) is asked first; when the object has
+none, the source of the repository's most recently served index (`Packages`,
+`Packages.gz`, `index.json`, ...) is used. A package therefore usually follows the
+upstream that served its index. See
+[How a request picks a source](#how-a-request-picks-a-source).
+
+### Upstreams and sources
+
+| Setting | Env | Default | Meaning |
+|---------|-----|---------|---------|
+| `[openwrt.proxies]` | `NORA_OPENWRT_PROXIES` | — | `repo = "url"`, `{ url, auth, name, ignore_version, explicit }`, or an ordered array of them; env form separates repos with `,` and one repo's upstreams with `;`: `openwrt=https://a;https://b\|user:pass` |
+| `max_file_size` | `NORA_OPENWRT_MAX_FILE_SIZE` | `1073741824` (1 GiB) | Largest package in bytes; a larger proxied package is answered `413` and not stored |
+| `proxy_timeout` | `NORA_OPENWRT_PROXY_TIMEOUT` | `30` | Upstream request timeout in seconds |
+| `metadata_ttl` | `NORA_OPENWRT_METADATA_TTL` | `300` | Freshness window for `Packages`, `Packages.gz`, `index.json` and other metadata (a non-positive value revalidates every request) |
+| `upstream_429_retryable` | `NORA_OPENWRT_UPSTREAM_429_RETRYABLE` | `true` | An upstream `429` on a miss NORA holds no copy of is answered `429` with `Retry-After`; `false` answers `404` |
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| `Packages` / `Packages.gz` / `Packages.sig` / `Packages.asc` / `Packages.manifest` / `Packages.bom.cdx.json` / `index.json` | Full | Passed through verbatim; fresh within `openwrt.metadata_ttl`, then revalidated |
+| Package download (`.ipk`) | Full | Byte-identical, cached forever |
+| Package/index signature (`Packages.sig`) | — (verified by client) | Passed through unchanged; opkg checks it; NORA does not verify, rewrite or re-sign indexes and serves no key |
+| Upstream proxy | Full | Per-repo pull-through via `[openwrt.proxies]`; digest quarantine via `[curation.openwrt]` applies to `.ipk` packages only (cache hits and misses, and `HEAD` while quarantine is on); metadata such as `Packages.gz` or `index.json` is not quarantined |
+| `Range` requests | — | Not supported (as for the rpm/deb/apk proxies) |
+| OpenWrt publish / delete / reindex | — | Read-only proxy; no hosted publishing |
+| ADB / apk3 indexes | — | Not served here: OpenWrt 25.12+ feeds use the `apk` format instead (see the Alpine section) |
+
+**Cache eviction and retention.** Proxy-cached files under `openwrt/` are part of the
+proxy-cache LRU with rpm, deb, apk and hf (`[gc] proxy_cache_max_bytes`), oldest first; the
+served index files (`Packages`, `Packages.gz`, `Packages.sig`, `Packages.asc`,
+`Packages.manifest`, `Packages.bom.cdx.json`, `index.json`) are treated as indexes and are
+not evicted. OpenWrt has no hosted packages, so retention rules (`keep_last`, etc.) do not
+apply to it.
+
+**Limitations (this release):**
+- **No hosted publishing** — upload, delete and reindex are not implemented.
+- **No signature rewriting** — signatures stay the upstream's; NORA does not
+  generate keys or re-sign indexes.
+- **No `nora mirror openwrt` prefetch** — offline prefetch is not implemented for
+  this format yet.
+
+Measured with the OpenWrt 24.10.6 x86/64 rootfs opkg (2024-10-16, default
+`option check_signature`) against a mirrored feed: `opkg update` reported
+`Signature check passed`, `opkg install dropbearconvert` succeeded through NORA, and the
+`Packages`, `Packages.gz`, `Packages.sig`, `Packages.manifest`, `Packages.bom.cdx.json`,
+`index.json` and `.ipk` bytes matched the upstream.
+
+Client setup:
+
+`opkg` takes a feed line pointing at the repository **directory** and fetches
+`Packages.gz` from it itself. The target/architecture path below is an example — use the
+one matching your device and upstream.
+
+```bash
+echo 'src/gz openwrt_core http://nora:4000/openwrt/openwrt/releases/24.10.6/targets/x86/64/packages' | sudo tee -a /etc/opkg/distfeeds.conf
+opkg update
+opkg install <package>
 ```
 
 ## CPAN

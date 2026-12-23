@@ -295,6 +295,7 @@ fn format_view(cfg: &Config, registry: RegistryType) -> Option<FormatView> {
         RegistryType::Rpm => repo_view("rpm", &cfg.rpm.proxies),
         RegistryType::Deb => repo_view("deb", &cfg.deb.proxies),
         RegistryType::Apk => repo_view("apk", &cfg.apk.proxies),
+        RegistryType::Openwrt => repo_view("openwrt", &cfg.openwrt.proxies),
         // Raw has no upstream list and no sources.
         RegistryType::Raw => return None,
     })

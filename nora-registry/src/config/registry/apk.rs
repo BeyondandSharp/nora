@@ -18,7 +18,10 @@ pub struct ApkConfig {
     /// `https://dl-cdn.alpinelinux.org/alpine`). A repo listed here is read-only (no
     /// publish/delete/reindex); upstream metadata is served verbatim under `metadata_ttl`,
     /// packages are cached forever.
-    #[serde(default)]
+    ///
+    /// The Alpine official repository is preset (`alpine => ...`); writing `[apk.proxies]`
+    /// (or setting `NORA_APK_PROXIES`) replaces the preset wholesale, it does not merge.
+    #[serde(default = "default_apk_proxies")]
     pub proxies: BTreeMap<String, RepoProxyEntry>,
     #[serde(default = "super::super::default_timeout")]
     pub proxy_timeout: u64,
@@ -38,12 +41,23 @@ fn default_apk_max_file_size() -> u64 {
     1_073_741_824 // 1GiB — matches deb/rpm
 }
 
+/// The default pull-through repository: Alpine's official repository root. Preset upstreams
+/// are only a default — `[apk.proxies]` (or `NORA_APK_PROXIES`) replaces this map wholesale.
+pub fn default_apk_proxies() -> BTreeMap<String, RepoProxyEntry> {
+    let mut proxies = BTreeMap::new();
+    proxies.insert(
+        "alpine".to_string(),
+        RepoProxyEntry::Simple("https://dl-cdn.alpinelinux.org/alpine".to_string()),
+    );
+    proxies
+}
+
 impl Default for ApkConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             max_file_size: default_apk_max_file_size(),
-            proxies: BTreeMap::new(),
+            proxies: default_apk_proxies(),
             proxy_timeout: 30,
             metadata_ttl: 300,
             upstream_429_retryable: true,

@@ -18,7 +18,9 @@ pub(crate) mod hf;
 mod maven;
 pub(crate) mod npm;
 pub(crate) mod nuget;
+pub(crate) mod openwrt;
 pub(crate) mod pub_dart;
+pub(crate) mod pull_through;
 mod pypi;
 pub(crate) mod range;
 pub(crate) mod raw;
@@ -67,6 +69,7 @@ pub(crate) use nuget::{
     imported_package as nuget_imported_package, package_key as nuget_package_key,
     ImportedPackageError as NugetImportedPackageError,
 };
+pub use openwrt::routes as openwrt_routes;
 pub use pub_dart::routes as pub_dart_routes;
 pub use pypi::routes as pypi_routes;
 pub(crate) use pypi::{
@@ -1189,6 +1192,7 @@ pub(crate) fn repo_quarantine_policy(
         "rpm" => Some(&state.config.curation.rpm),
         "deb" => Some(&state.config.curation.deb),
         "apk" => Some(&state.config.curation.apk),
+        "openwrt" => Some(&state.config.curation.openwrt),
         _ => None,
     };
     let global = &state.config.curation;
@@ -5142,6 +5146,7 @@ mod release_date_read {
             RegistryType::Rpm,
             RegistryType::Deb,
             RegistryType::Apk,
+            RegistryType::Openwrt,
             RegistryType::Cpan,
         ];
         for &target in RegistryType::all() {
@@ -5226,6 +5231,11 @@ mod curation_label_whitelist {
         ("maven.rs", RegistryType::Maven, include_str!("maven.rs")),
         ("npm.rs", RegistryType::Npm, include_str!("npm.rs")),
         ("nuget.rs", RegistryType::Nuget, include_str!("nuget.rs")),
+        (
+            "openwrt.rs",
+            RegistryType::Openwrt,
+            include_str!("openwrt.rs"),
+        ),
         (
             "pub_dart.rs",
             RegistryType::PubDart,

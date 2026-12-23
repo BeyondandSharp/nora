@@ -25,7 +25,7 @@ use crate::AppState;
     info(
         title = "Nora",
         version = "1.4.15",
-        description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, Alpine/APK, CPAN, and Composer",
+        description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, Alpine/APK, OpenWrt (opkg), CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")
     ),
@@ -52,6 +52,7 @@ use crate::AppState;
         (name = "rpm", description = "RPM (yum/dnf) Hosted & Pull-Through Repository API"),
         (name = "deb", description = "Debian (APT) Hosted & Pull-Through Repository API"),
         (name = "apk", description = "Alpine (APK) Read-Only Pull-Through Proxy API (opt-in: NORA_APK_ENABLED=true)"),
+        (name = "openwrt", description = "OpenWrt (opkg) Read-Only Pull-Through Proxy API (opt-in: NORA_OPENWRT_ENABLED=true)"),
         (name = "cpan", description = "CPAN (Perl Archive) Proxy API"),
         (name = "composer", description = "Composer (PHP) Registry API"),
         (name = "hf", description = "Hugging Face Hub Pull-Through Proxy API (opt-in: NORA_HF_ENABLED=true)"),
@@ -143,6 +144,9 @@ use crate::AppState;
         // Alpine (APK)
         crate::openapi::apk_download,
         crate::openapi::apk_head,
+        // OpenWrt (opkg)
+        crate::openapi::openwrt_download,
+        crate::openapi::openwrt_head,
         // CPAN
         crate::openapi::cpan_index,
         crate::openapi::cpan_download,
@@ -1442,6 +1446,49 @@ pub async fn apk_download() {}
     )
 )]
 pub async fn apk_head() {}
+
+// -------------------- OpenWrt (opkg) --------------------
+
+/// Download an OpenWrt package index or package (read-only pull-through proxy)
+#[utoipa::path(
+    get,
+    path = "/openwrt/{repo}/{path}",
+    tag = "openwrt",
+    params(
+        ("repo" = String, Path, description = "Repository name from [openwrt.proxies]"),
+        ("path" = String, Path, description = "Repository path under the upstream root, e.g. releases/24.10.6/targets/x86/64/packages/Packages.gz or releases/24.10.6/targets/x86/64/packages/tzdata_2024b-r1_x86_64.ipk")
+    ),
+    responses(
+        (status = 200, description = "File bytes passed through unchanged. .ipk packages are cached forever; metadata (Packages, Packages.gz, Packages.sig, Packages.asc, Packages.manifest, Packages.bom.cdx.json, index.json) is fresh within openwrt.metadata_ttl, then revalidated", content_type = "application/octet-stream"),
+        (status = 400, description = "Invalid repository name or path"),
+        (status = 403, description = "Refused by curation (digest quarantine of [curation.openwrt], .ipk packages only)"),
+        (status = 404, description = "Repository not configured or file not found"),
+        (status = 413, description = "Package exceeds openwrt.max_file_size"),
+        (status = 429, description = "Rate limit exceeded, or the upstream rate limit when openwrt.upstream_429_retryable is true (Retry-After header)"),
+        (status = 502, description = "Upstream unavailable, refused credentials, or an egress guard refusal"),
+        (status = 503, description = "Upstream circuit breaker open")
+    )
+)]
+pub async fn openwrt_download() {}
+
+/// Check whether a cached OpenWrt repository file exists and its size
+#[utoipa::path(
+    head,
+    path = "/openwrt/{repo}/{path}",
+    tag = "openwrt",
+    params(
+        ("repo" = String, Path, description = "Repository name from [openwrt.proxies]"),
+        ("path" = String, Path, description = "Repository path under the upstream root")
+    ),
+    responses(
+        (status = 200, description = "Cached file exists; Content-Length header contains its size"),
+        (status = 400, description = "Invalid repository name or path"),
+        (status = 403, description = "Refused by curation (digest quarantine of [curation.openwrt], .ipk packages only)"),
+        (status = 404, description = "Repository not configured or file not cached"),
+        (status = 413, description = "Package exceeds openwrt.max_file_size")
+    )
+)]
+pub async fn openwrt_head() {}
 
 // -------------------- CPAN --------------------
 

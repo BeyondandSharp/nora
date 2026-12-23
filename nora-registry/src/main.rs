@@ -3439,6 +3439,7 @@ mod rate_limited_routes_tests {
             (RegistryType::Rpm, "/rpm/x/x.html"),
             (RegistryType::Deb, "/deb/x/x.html"),
             (RegistryType::Apk, "/apk/x/x.html"),
+            (RegistryType::Openwrt, "/openwrt/x/x.html"),
             (RegistryType::Cpan, "/cpan/modules/03modlist.data.gz"),
             (RegistryType::Composer, "/composer/packages.json"),
             (RegistryType::HuggingFace, "/hf/api/models/x/y"),
@@ -5819,6 +5820,9 @@ fn registry_routes(enabled: &HashSet<RegistryType>, nuget_push: bool) -> Router<
             RegistryType::Rpm => registry_routes = registry_routes.merge(registry::rpm_routes()),
             RegistryType::Deb => registry_routes = registry_routes.merge(registry::deb_routes()),
             RegistryType::Apk => registry_routes = registry_routes.merge(registry::apk_routes()),
+            RegistryType::Openwrt => {
+                registry_routes = registry_routes.merge(registry::openwrt_routes())
+            }
             RegistryType::Cpan => registry_routes = registry_routes.merge(registry::cpan_routes()),
             RegistryType::Composer => {
                 registry_routes = registry_routes.merge(registry::composer_routes())

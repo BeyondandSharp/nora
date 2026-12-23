@@ -50,6 +50,7 @@ pub(crate) fn compare(registry: RegistryType, a: &str, b: &str) -> Option<Orderi
         RegistryType::Rpm => cmp_rpm_evr(a, b),
         RegistryType::Deb => cmp_deb(a, b),
         RegistryType::Apk => cmp_apk(a, b),
+        RegistryType::Openwrt => cmp_openwrt(a, b),
         RegistryType::Cpan => cmp_cpan(a, b),
         RegistryType::Composer => {
             let a = crate::registry::composer::normalize_version(a)?;
@@ -1081,6 +1082,16 @@ fn cmp_apk(a: &str, b: &str) -> Option<Ordering> {
     )
 }
 
+/// OpenWrt opkg versions use the Alpine APK grammar (`20230206.0-r2`, `1.12.2-r1`,
+/// `3.8.2.5.40-r1`), plus `~` as a separator before a source stamp (`2024.07.14~408c2cc4-r1`).
+/// `~` normalizes to `.` (a separator in the APK tokenizer) before the APK comparator runs;
+/// anything else the parser rejects returns `None`.
+fn cmp_openwrt(a: &str, b: &str) -> Option<Ordering> {
+    let a = a.replace('~', ".");
+    let b = b.replace('~', ".");
+    cmp_apk(&a, &b)
+}
+
 // ============================================================================
 // CPAN decimal versions
 // ============================================================================
@@ -1300,6 +1311,39 @@ mod tests {
             (RegistryType::Apk, "1.10", "1.9", Some(Greater)),
             (RegistryType::Apk, "1.0_alpha", "1.0_alpha1", Some(Less)),
             (RegistryType::Apk, "abc", "1.0", None),
+            (
+                RegistryType::Openwrt,
+                "20230206.0-r1",
+                "20230206.0-r2",
+                Some(Less),
+            ),
+            (RegistryType::Openwrt, "1.12.2-r0", "1.12.2-r1", Some(Less)),
+            (
+                RegistryType::Openwrt,
+                "3.8.2.5.40-r0",
+                "3.8.2.5.40-r1",
+                Some(Less),
+            ),
+            (RegistryType::Openwrt, "1.12.2-r1", "1.12.3-r0", Some(Less)),
+            (
+                RegistryType::Openwrt,
+                "20230206.0",
+                "20230206.0-r0",
+                Some(Equal),
+            ),
+            (
+                RegistryType::Openwrt,
+                "20230207.0-r0",
+                "20230206.0-r2",
+                Some(Greater),
+            ),
+            (
+                RegistryType::Openwrt,
+                "2024.07.14~408c2cc4-r1",
+                "2024.07.15~00000000-r1",
+                Some(Less),
+            ),
+            (RegistryType::Openwrt, "abc", "1.0", None),
             (RegistryType::Cpan, "1.10", "1.9", Some(Less)),
             (RegistryType::Cpan, "1.2", "1.20", Some(Equal)),
             (RegistryType::Cpan, "1.0", "1", Some(Equal)),
@@ -1371,6 +1415,11 @@ mod tests {
             (RegistryType::Apk, "1..0"),
             (RegistryType::Apk, "1.0_unknown"),
             (RegistryType::Apk, "v1.0"),
+            (RegistryType::Openwrt, ""),
+            (RegistryType::Openwrt, "abc"),
+            (RegistryType::Openwrt, "1.12.2-r"),
+            (RegistryType::Openwrt, "1..0"),
+            (RegistryType::Openwrt, "v1.0"),
             (RegistryType::Cpan, "abc"),
             (RegistryType::Cpan, "1.2_3_4"),
             (RegistryType::Cpan, "1_2"),
@@ -1417,6 +1466,16 @@ mod tests {
                 RegistryType::Apk,
                 &["1.0_alpha1", "1.36.1-r29", "1.0_p1", "1.36.1-r0"],
                 Some("1.36.1-r29"),
+            ),
+            (
+                RegistryType::Openwrt,
+                &[
+                    "20230206.0-r1",
+                    "20230206.0-r2",
+                    "1.12.2-r1",
+                    "3.8.2.5.40-r1",
+                ],
+                Some("20230206.0-r2"),
             ),
             (RegistryType::Cpan, &["1.9", "1.10", "1.2"], Some("1.9")),
             (RegistryType::Cargo, &[], None),
@@ -1543,6 +1602,18 @@ mod tests {
                 "1.0-r0",
                 "1.0-r1",
                 "1.36.1-r29",
+                "1:0.1",
+            ],
+            RegistryType::Openwrt => vec![
+                "1.12.2-r1",
+                "1.12.2-r2",
+                "1.12.3-r0",
+                "20230206.0",
+                "20230206.0-r1",
+                "20230206.0-r2",
+                "3.8.2.5.40-r1",
+                "2024.07.14~408c2cc4-r1",
+                "2024.07.15~00000000-r1",
                 "1:0.1",
             ],
             RegistryType::Cpan => vec![
@@ -1694,10 +1765,14 @@ mod repo_generation_tests {
 
     #[test]
     fn repo_generation_is_only_defined_for_rpm_and_deb() {
-        // APK is repository-routed with exact-file requests, but its index has no repository
-        // generation (no revision/date): its upstreams stay in configured order. It belongs on
-        // the no-generation side with every other format.
+        // APK and OpenWrt are repository-routed with exact-file requests, but their indexes have
+        // no repository generation (no revision/date): upstreams stay in configured order. They
+        // belong on the no-generation side with every other format.
         assert_eq!(compare_repo_generation(RegistryType::Apk, "1", "2"), None);
+        assert_eq!(
+            compare_repo_generation(RegistryType::Openwrt, "1", "2"),
+            None
+        );
         for registry in RegistryType::all() {
             if matches!(registry, RegistryType::Rpm | RegistryType::Deb) {
                 continue;

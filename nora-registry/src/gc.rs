@@ -373,7 +373,7 @@ pub async fn run_gc(
         );
     }
 
-    // Proxy-cache eviction (#866): size-based LRU for rpm/deb/apk/hf proxy-cached
+    // Proxy-cache eviction (#866): size-based LRU for rpm/deb/apk/openwrt/hf proxy-cached
     // files that have no sidecar and are not indexes.
     let proxy_cache_eviction =
         evict_proxy_cache(storage, publish_locks, proxy_cache_max_bytes, dry_run).await;
@@ -399,6 +399,7 @@ pub async fn run_gc(
         "rpm/",
         "deb/",
         "apk/",
+        "openwrt/",
         "cpan/",
         "composer/",
     ] {
@@ -1313,7 +1314,7 @@ pub struct ProxyCacheEviction {
     /// Bytes freed by eviction.
     pub bytes_freed: u64,
     /// Why nothing was evicted, when the phase did not run: off (`max_bytes = 0`), or one of
-    /// its listings failed — the least-recently-used order over rpm/, deb/, apk/ and hf/ is one order,
+    /// its listings failed — the least-recently-used order over rpm/, deb/, apk/, openwrt/ and hf/ is one order,
     /// and with part of it unknown nothing is evicted.
     pub skipped: Option<PhaseSkip>,
 }
@@ -1328,6 +1329,13 @@ fn is_index_file(key: &str) -> bool {
     if key.starts_with("deb/") && crate::registry::deb::ByHash::of(key).is_some() {
         return true;
     }
+    // apk: APKINDEX.tar.gz; openwrt (opkg): Packages*, index.json.
+    if key.starts_with("apk/") && crate::registry::apk::is_index_key(key) {
+        return true;
+    }
+    if key.starts_with("openwrt/") && crate::registry::openwrt::is_index_key(key) {
+        return true;
+    }
     // deb: Packages, Packages.gz, Release, InRelease, etc.
     let filename = key.rsplit('/').next().unwrap_or(key);
     matches!(
@@ -1339,13 +1347,12 @@ fn is_index_file(key: &str) -> bool {
             | "Release"
             | "Release.gpg"
             | "InRelease"
-            | "APKINDEX.tar.gz"
     )
 }
 
-/// Evict proxy-cached artifacts (rpm/deb/apk/hf) when total size exceeds `max_bytes`.
+/// Evict proxy-cached artifacts (rpm/deb/apk/openwrt/hf) when total size exceeds `max_bytes`.
 ///
-/// Proxy-cached files = files under `rpm/`, `deb/` or `apk/` that:
+/// Proxy-cached files = files under `rpm/`, `deb/`, `apk/` or `openwrt/` that:
 /// - have NO corresponding `.nora-meta/` sidecar (hosted packages have one)
 /// - are NOT themselves under `.nora-meta/`
 /// - are NOT index files (repodata/, Packages, Release, etc.)
@@ -1371,7 +1378,7 @@ async fn evict_proxy_cache(
     let mut proxy_files: Vec<(String, u64, u64)> = Vec::new(); // (key, size, mtime)
     let mut sidecar_covered: HashSet<String> = HashSet::new();
 
-    for prefix in ["rpm/", "deb/", "apk/", "hf/"] {
+    for prefix in ["rpm/", "deb/", "apk/", "openwrt/", "hf/"] {
         let entries = match storage.list_with_meta(prefix).await {
             Ok(e) => e,
             Err(e) => {
@@ -3604,6 +3611,41 @@ mod tests {
             .is_ok());
         assert!(storage.get("deb/repo/dists/stable/Release").await.is_ok());
         assert!(storage.get("deb/repo/dists/stable/InRelease").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_evict_proxy_cache_keeps_openwrt_indexes_and_evicts_ipk() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let payload = vec![0u8; 100];
+        let indexes = [
+            "openwrt/repo/releases/24.10/packages/Packages",
+            "openwrt/repo/releases/24.10/packages/Packages.gz",
+            "openwrt/repo/releases/24.10/packages/Packages.sig",
+            "openwrt/repo/releases/24.10/packages/Packages.manifest",
+            "openwrt/repo/releases/24.10/packages/Packages.bom.cdx.json",
+            "openwrt/repo/releases/24.10/packages/index.json",
+        ];
+        for key in indexes {
+            storage.put(key, &payload).await.unwrap();
+        }
+        storage
+            .put(
+                "openwrt/repo/releases/24.10/packages/dropbearconvert_2024.86-r2_x86_64.ipk",
+                &payload,
+            )
+            .await
+            .unwrap();
+
+        let result = evict_proxy_cache(&storage, &test_publish_locks(), 1, false).await;
+        assert_eq!(result.evicted_files, 1, "only the .ipk is evicted");
+        for key in indexes {
+            assert!(storage.get(key).await.is_ok(), "index kept: {key}");
+        }
+        assert!(storage
+            .get("openwrt/repo/releases/24.10/packages/dropbearconvert_2024.86-r2_x86_64.ipk")
+            .await
+            .is_err());
     }
 
     #[tokio::test]

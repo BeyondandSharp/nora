@@ -418,6 +418,8 @@ pub struct Config {
     #[serde(default)]
     pub apk: ApkConfig,
     #[serde(default)]
+    pub openwrt: OpenwrtConfig,
+    #[serde(default)]
     pub cpan: CpanConfig,
     #[serde(default)]
     pub composer: ComposerConfig,
@@ -478,6 +480,7 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
         RegistryType::Rpm => "NORA_RPM_ENABLED",
         RegistryType::Deb => "NORA_DEB_ENABLED",
         RegistryType::Apk => "NORA_APK_ENABLED",
+        RegistryType::Openwrt => "NORA_OPENWRT_ENABLED",
         RegistryType::Cpan => "NORA_CPAN_ENABLED",
         RegistryType::Composer => "NORA_COMPOSER_ENABLED",
         RegistryType::HuggingFace => "NORA_HF_ENABLED",
@@ -487,7 +490,9 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
 /// The release-date check of `rt`'s downloads, as each handler calls curation.
 pub(crate) fn release_date_check(rt: RegistryType) -> ReleaseDateCheck {
     match rt {
-        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk => ReleaseDateCheck::NoNameOrDate,
+        RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Openwrt => {
+            ReleaseDateCheck::NoNameOrDate
+        }
         // registry/cpan.rs passes no publish date; a Hub commit has none NORA reads.
         RegistryType::Cpan | RegistryType::HuggingFace => ReleaseDateCheck::NoDate,
         RegistryType::Docker
@@ -666,6 +671,7 @@ impl Config {
                 RegistryType::Rpm => self.rpm.enabled = on,
                 RegistryType::Deb => self.deb.enabled = on,
                 RegistryType::Apk => self.apk.enabled = on,
+                RegistryType::Openwrt => self.openwrt.enabled = on,
                 RegistryType::Cpan => self.cpan.enabled = on,
                 RegistryType::Composer => self.composer.enabled = on,
                 RegistryType::HuggingFace => self.hf.enabled = on,
@@ -723,6 +729,9 @@ impl Config {
         }
         if self.apk.enabled {
             set.insert(RegistryType::Apk);
+        }
+        if self.openwrt.enabled {
+            set.insert(RegistryType::Openwrt);
         }
         if self.cpan.enabled {
             set.insert(RegistryType::Cpan);
@@ -787,6 +796,7 @@ impl Config {
             RegistryType::Rpm => self.rpm.enabled && !self.rpm.upstreams().is_empty(),
             RegistryType::Deb => self.deb.enabled && !self.deb.upstreams().is_empty(),
             RegistryType::Apk => self.apk.enabled && !self.apk.upstreams().is_empty(),
+            RegistryType::Openwrt => self.openwrt.enabled && !self.openwrt.upstreams().is_empty(),
             RegistryType::Cpan => self.cpan.enabled && !self.cpan.upstreams().is_empty(),
             RegistryType::Composer => {
                 self.composer.enabled && !self.composer.upstreams().is_empty()
@@ -828,6 +838,7 @@ impl Config {
             RegistryType::Rpm => self.curation.rpm.quarantine.as_ref(),
             RegistryType::Deb => self.curation.deb.quarantine.as_ref(),
             RegistryType::Apk => self.curation.apk.quarantine.as_ref(),
+            RegistryType::Openwrt => self.curation.openwrt.quarantine.as_ref(),
             // Raw is hosted-only: no curation override, no quarantine gate in
             // its handlers (quarantine gates proxy downloads).
             RegistryType::Raw => return QuarantineMode::Off,
@@ -1052,6 +1063,7 @@ impl Config {
             ("rpm", "NORA_RPM_PROXIES", &self.rpm.proxies),
             ("deb", "NORA_DEB_PROXIES", &self.deb.proxies),
             ("apk", "NORA_APK_PROXIES", &self.apk.proxies),
+            ("openwrt", "NORA_OPENWRT_PROXIES", &self.openwrt.proxies),
         ] {
             if std::env::var(env_var).is_ok() {
                 continue;
@@ -1186,6 +1198,12 @@ impl Config {
                 .collect(),
             RegistryType::Apk => self
                 .apk
+                .upstreams()
+                .iter()
+                .map(|u| u.url.to_string())
+                .collect(),
+            RegistryType::Openwrt => self
+                .openwrt
                 .upstreams()
                 .iter()
                 .map(|u| u.url.to_string())
@@ -1775,6 +1793,7 @@ impl Config {
             self.rpm.proxies_problems(),
             self.deb.proxies_problems(),
             self.apk.proxies_problems(),
+            self.openwrt.proxies_problems(),
             self.cpan.proxies_problems(),
             self.hf.proxies_problems(),
         ] {
@@ -2031,6 +2050,7 @@ impl Config {
         self.rpm.apply_env_overrides();
         self.deb.apply_env_overrides();
         self.apk.apply_env_overrides();
+        self.openwrt.apply_env_overrides();
         self.cpan.apply_env_overrides();
         self.composer.apply_env_overrides();
         self.hf.apply_env_overrides();
@@ -2108,6 +2128,107 @@ mod tests {
         let mut hosted = Config::default();
         hosted.apply_enabled_registries(&std::collections::HashSet::from([RegistryType::Raw]));
         assert_eq!(hosted.curation_mode_notice(), None, "only raw mounted");
+    }
+
+    /// apk presets Alpine's official repository; `enabled` still defaults false, and the
+    /// preset makes an enabled apk an enabled proxy (so the curation notice names it). Writing
+    /// `[apk.proxies]` replaces the preset wholesale instead of merging with it.
+    #[test]
+    fn apk_defaults_to_official_alpine_and_explicit_proxies_replace_it() {
+        const OFFICIAL: &str = "https://dl-cdn.alpinelinux.org/alpine";
+        let default = Config::default();
+        assert!(!default.apk.enabled, "preset upstream is not enabled");
+        assert_eq!(default.apk.proxies.len(), 1);
+        assert_eq!(default.apk.proxies["alpine"].url(), OFFICIAL);
+        assert_eq!(
+            default
+                .apk
+                .upstreams()
+                .iter()
+                .map(|u| u.url())
+                .collect::<Vec<_>>(),
+            vec![OFFICIAL]
+        );
+        assert!(!default.is_enabled_proxy(RegistryType::Apk));
+
+        // A config with no [apk.proxies] keeps the preset, and enabling it is a proxy.
+        let (empty, keys) = parse_config("[apk]\nenabled = true\n").unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        assert_eq!(empty.apk.proxies.len(), 1);
+        assert_eq!(empty.apk.proxies["alpine"].url(), OFFICIAL);
+        assert!(empty.is_enabled_proxy(RegistryType::Apk));
+        match empty.curation_mode_notice() {
+            Some(CurationModeNotice::Implicit(proxies)) => {
+                assert!(proxies.contains(&RegistryType::Apk), "{proxies:?}");
+            }
+            other => panic!("enabled apk with preset upstream: {other:?}"),
+        }
+
+        // Writing [apk.proxies] replaces the preset: only what the file names exists.
+        let (written, keys) = parse_config(
+            "[apk]\nenabled = true\n[apk.proxies]\ntuna = \"https://mirrors.tuna.tsinghua.edu.cn/alpine\"\n",
+        )
+        .unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        assert_eq!(written.apk.proxies.len(), 1);
+        assert!(written.apk.proxies.contains_key("tuna"));
+        assert!(
+            !written.apk.proxies.contains_key("alpine"),
+            "the written map replaces the preset, never merges with it"
+        );
+
+        // A written map can name the official repo beside a mirror explicitly.
+        let (both, keys) = parse_config(
+            "[apk.proxies]\ntuna = \"https://mirrors.tuna.tsinghua.edu.cn/alpine\"\nalpine = \"https://dl-cdn.alpinelinux.org/alpine\"\n",
+        )
+        .unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        assert_eq!(both.apk.proxies.len(), 2);
+        assert_eq!(
+            both.apk.proxies["tuna"].url(),
+            "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+        );
+        assert_eq!(both.apk.proxies["alpine"].url(), OFFICIAL);
+    }
+
+    /// OpenWrt has no preset upstream: enabling it alone is not an enabled proxy.
+    #[test]
+    fn openwrt_defaults_to_no_upstream_and_is_not_a_proxy() {
+        let default = Config::default();
+        assert!(!default.openwrt.enabled);
+        assert!(default.openwrt.proxies.is_empty());
+        assert!(default.openwrt.upstreams().is_empty());
+        assert!(!default.is_enabled_proxy(RegistryType::Openwrt));
+        let (enabled, keys) = parse_config("[openwrt]\nenabled = true\n").unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        assert!(enabled.openwrt.proxies.is_empty());
+        assert!(!enabled.is_enabled_proxy(RegistryType::Openwrt));
+        let (with_proxy, keys) = parse_config(
+            "[openwrt]\nenabled = true\n[openwrt.proxies]\nopenwrt = \"https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/packages\"\n",
+        )
+        .unwrap();
+        assert!(keys.is_empty(), "{keys:?}");
+        assert!(with_proxy.is_enabled_proxy(RegistryType::Openwrt));
+    }
+
+    /// NORA_APK_PROXIES replaces the preset upstream map as a whole.
+    #[test]
+    fn apk_proxies_env_replaces_the_preset() {
+        let _lock = env_lock();
+        std::env::set_var(
+            "NORA_APK_PROXIES",
+            "tuna=https://mirrors.tuna.tsinghua.edu.cn/alpine",
+        );
+        let mut config = Config::default();
+        config.apk.apply_env_overrides();
+        std::env::remove_var("NORA_APK_PROXIES");
+        assert_eq!(config.apk.proxies.len(), 1);
+        assert!(config.apk.proxies.contains_key("tuna"));
+        assert!(!config.apk.proxies.contains_key("alpine"));
+        assert_eq!(
+            config.apk.proxies["tuna"].url(),
+            "https://mirrors.tuna.tsinghua.edu.cn/alpine"
+        );
     }
 
     /// The empty setting switches the upstream off in both places it can be written, for all six
@@ -3223,6 +3344,7 @@ proxies = [
         assert_serde_default_eq_default::<RpmConfig>("rpm");
         assert_serde_default_eq_default::<DebConfig>("deb");
         assert_serde_default_eq_default::<ApkConfig>("apk");
+        assert_serde_default_eq_default::<OpenwrtConfig>("openwrt");
         assert_serde_default_eq_default::<CpanConfig>("cpan");
         assert_serde_default_eq_default::<ComposerConfig>("composer");
         assert_serde_default_eq_default::<HfConfig>("hf");
@@ -3528,6 +3650,7 @@ proxies = [
                 "apk.proxies",
                 "circuit_breaker.overrides",
                 "deb.proxies",
+                "openwrt.proxies",
                 "rpm.proxies"
             ],
             "only name-keyed maps may refuse a typo key; a struct here hides its typos"
@@ -5187,6 +5310,7 @@ proxies = [
             &mut config.curation.rpm,
             &mut config.curation.deb,
             &mut config.curation.apk,
+            &mut config.curation.openwrt,
             &mut config.curation.cpan,
             &mut config.curation.composer,
         ] {
@@ -5305,14 +5429,15 @@ proxies = [
         let _lock = env_lock();
         // rpm and deb downloads are not checked by name or release date: the value
         // could never apply, so startup says so instead of accepting it (#1098).
-        for registry in ["rpm", "deb", "apk"] {
+        for registry in ["rpm", "deb", "apk", "openwrt"] {
             let mut config = npm_hosted_only();
             config.curation.quarantine = Some(QuarantineMode::Enforce);
             let value = Some("3d".to_string());
             match registry {
                 "rpm" => config.curation.rpm.min_release_age = value,
                 "deb" => config.curation.deb.min_release_age = value,
-                _ => config.curation.apk.min_release_age = value,
+                "apk" => config.curation.apk.min_release_age = value,
+                _ => config.curation.openwrt.min_release_age = value,
             }
             let (_, errors) = config.validate_with_config_path(None);
             let key = format!("curation.{registry}.min_release_age");
@@ -5405,6 +5530,7 @@ proxies = [
             (RegistryType::Rpm, NoNameOrDate),
             (RegistryType::Deb, NoNameOrDate),
             (RegistryType::Apk, NoNameOrDate),
+            (RegistryType::Openwrt, NoNameOrDate),
             (RegistryType::Cpan, NoDate),
             (RegistryType::Composer, Dated),
             (RegistryType::HuggingFace, NoDate),
@@ -5437,6 +5563,7 @@ proxies = [
             (RegistryType::Rpm, "[rpm]\nenabled = true\n[rpm.proxies]\nfedora = \"https://repo.example.com/fedora\"\n", none),
             (RegistryType::Deb, "[deb]\nenabled = true\n[deb.proxies]\ndebian = \"https://deb.debian.org/debian\"\n", none),
             (RegistryType::Apk, "[apk]\nenabled = true\n[apk.proxies]\nalpine = \"https://dl-cdn.alpinelinux.org/alpine\"\n", none),
+            (RegistryType::Openwrt, "[openwrt]\nenabled = true\n[openwrt.proxies]\nopenwrt = \"https://downloads.openwrt.org/releases/24.10.6/targets/x86/64/packages\"\n", none),
             (RegistryType::Cpan, "[cpan]\nenabled = true\nproxy = \"https://www.cpan.org\"\n", none),
             (RegistryType::Composer, "[composer]\nenabled = true\nproxy = \"https://repo.packagist.org\"\n", |c| c.composer.proxies.clear()),
             (RegistryType::Composer, "[composer]\nenabled = true\nproxies = [\"https://repo.packagist.org\"]\n", |c| c.composer.proxy = None),
@@ -5463,6 +5590,9 @@ proxies = [
             RegistryType::Rpm => (c.rpm.enabled, c.rpm.proxies) = (true, Default::default()),
             RegistryType::Deb => (c.deb.enabled, c.deb.proxies) = (true, Default::default()),
             RegistryType::Apk => (c.apk.enabled, c.apk.proxies) = (true, Default::default()),
+            RegistryType::Openwrt => {
+                (c.openwrt.enabled, c.openwrt.proxies) = (true, Default::default())
+            }
             RegistryType::Cpan => (c.cpan.enabled, c.cpan.proxy) = (true, None),
             RegistryType::Composer => {
                 (c.composer.enabled, c.composer.proxy, c.composer.proxies) = (true, None, vec![])
@@ -5490,6 +5620,7 @@ proxies = [
             RegistryType::Rpm => c.rpm.enabled = false,
             RegistryType::Deb => c.deb.enabled = false,
             RegistryType::Apk => c.apk.enabled = false,
+            RegistryType::Openwrt => c.openwrt.enabled = false,
             RegistryType::Cpan => c.cpan.enabled = false,
             RegistryType::Composer => c.composer.enabled = false,
             RegistryType::Raw => c.raw.enabled = false,
@@ -5551,7 +5682,11 @@ proxies = [
         for (rt, toml, fixup) in proxy_forms() {
             let dated = !matches!(
                 rt,
-                RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Cpan
+                RegistryType::Rpm
+                    | RegistryType::Deb
+                    | RegistryType::Apk
+                    | RegistryType::Openwrt
+                    | RegistryType::Cpan
             );
             let other = if rt == RegistryType::Docker {
                 "npm"
@@ -5830,7 +5965,7 @@ proxies = [
         let _lock = env_lock();
         // On an enabled rpm or deb proxy with no quarantine, the refusal still gives
         // the reason the value can never apply, not the quarantine one.
-        for registry in ["rpm", "deb", "apk"] {
+        for registry in ["rpm", "deb", "apk", "openwrt"] {
             let content = format!(
                 "[{registry}]\nenabled = true\n[{registry}.proxies]\nupstream = \"https://repo.example.com/{registry}\"\n[curation.{registry}]\nmin_release_age = \"3d\"\n"
             );
@@ -5908,6 +6043,7 @@ proxies = [
             RegistryType::Rpm => Some("RPM"),
             RegistryType::Deb => Some("DEB"),
             RegistryType::Apk => Some("APK"),
+            RegistryType::Openwrt => Some("OPENWRT"),
             RegistryType::Cpan => Some("CPAN"),
             RegistryType::Composer => Some("COMPOSER"),
             RegistryType::HuggingFace => None,

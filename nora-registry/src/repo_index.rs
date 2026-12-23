@@ -240,6 +240,10 @@ impl RepoIndex {
                     let (p, s) = crate::registry::apk::INDEX_PATTERN;
                     build_generic_index(storage, p, s).await
                 }
+                RegistryType::Openwrt => {
+                    let (p, s) = crate::registry::openwrt::INDEX_PATTERN;
+                    build_generic_index(storage, p, s).await
+                }
                 RegistryType::Cpan => build_cpan_index(storage).await,
                 RegistryType::Composer => build_composer_index(storage).await,
                 RegistryType::HuggingFace => build_hf_index(storage).await,

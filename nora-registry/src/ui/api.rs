@@ -38,6 +38,7 @@ pub struct RegistryStats {
     pub rpm: usize,
     pub deb: usize,
     pub apk: usize,
+    pub openwrt: usize,
     pub cpan: usize,
     pub composer: usize,
     pub hf: usize,
@@ -172,7 +173,7 @@ pub struct MountPoint {
     pub proxy_upstreams: Vec<String>,
     /// The registry has upstreams the caller is not shown: `proxy_upstreams` is empty for them.
     pub proxy_hidden: bool,
-    /// Named repositories of a repository-routed format (Docker prefixes, rpm/deb/apk repos).
+    /// Named repositories of a repository-routed format (Docker prefixes, rpm/deb/apk/openwrt repos).
     /// Empty for formats whose sources are a single flat list.
     #[serde(default)]
     pub repositories: Vec<RepositoryMount>,
@@ -183,7 +184,7 @@ pub struct MountPoint {
 pub struct RepositoryMount {
     /// Repository name (`k8s`, `debian`, `Docker Hub` for Docker's default prefix-less group).
     pub name: String,
-    /// Client path of this repository: `/v2/{prefix}/`, `/deb/{repo}/`, `/rpm/{repo}/`, `/apk/{repo}/`.
+    /// Client path of this repository: `/v2/{prefix}/`, `/deb/{repo}/`, `/rpm/{repo}/`, `/apk/{repo}/`, `/openwrt/{repo}/`.
     pub mount_path: String,
     pub proxy_upstreams: Vec<String>,
     pub proxy_hidden: bool,
@@ -216,6 +217,7 @@ pub async fn api_stats(State(state): State<AppState>) -> Json<RegistryStats> {
         rpm: get(RegistryType::Rpm),
         deb: get(RegistryType::Deb),
         apk: get(RegistryType::Apk),
+        openwrt: get(RegistryType::Openwrt),
         cpan: get(RegistryType::Cpan),
         composer: get(RegistryType::Composer),
         hf: get(RegistryType::HuggingFace),
@@ -316,6 +318,21 @@ fn repository_mounts(
             .collect(),
         RegistryType::Apk => config
             .apk
+            .proxies
+            .iter()
+            .map(|(name, entry)| {
+                mount(
+                    name,
+                    entry
+                        .entries()
+                        .into_iter()
+                        .map(|e| e.url.to_string())
+                        .collect(),
+                )
+            })
+            .collect(),
+        RegistryType::Openwrt => config
+            .openwrt
             .proxies
             .iter()
             .map(|(name, entry)| {
@@ -1330,6 +1347,7 @@ pub async fn get_generic_detail(
         Some(RegistryType::Rpm) => get_rpm_detail(storage, name, show_all).await,
         Some(RegistryType::Deb) => get_deb_detail(storage, name, show_all).await,
         Some(RegistryType::Apk) => get_apk_detail(storage, name, show_all).await,
+        Some(RegistryType::Openwrt) => get_openwrt_detail(storage, name, show_all).await,
         Some(RegistryType::Gems) => {
             get_gems_detail(storage, &name_lower, show_prerelease, show_all).await
         }
@@ -1705,6 +1723,44 @@ async fn get_apk_detail(storage: &Storage, repo: &str, show_all: bool) -> Packag
             continue;
         }
         let version = rest[..rest.len() - ".apk".len()].to_string();
+        versions.push(VersionInfo {
+            version,
+            size: meta.size,
+            published: format_timestamp(meta.modified),
+            cached: true,
+        });
+    }
+
+    versions.sort_by(|a, b| b.version.cmp(&a.version));
+    let total = versions.len();
+    if !show_all && versions.len() > 20 {
+        versions.truncate(20);
+    }
+    PackageDetail {
+        versions,
+        prerelease_count: 0,
+        total_stable: total,
+        metadata: PackageMetadata::default(),
+    }
+}
+
+/// OpenWrt (opkg): the UI "package" is a repository; each row is one cached `.ipk`
+/// file under it. The proxy keeps no per-package sidecar metadata and never rewrites
+/// the upstream index, so the rows are built from the stored objects themselves
+/// (metadata such as `Packages.gz` or `index.json` is not a package row).
+async fn get_openwrt_detail(storage: &Storage, repo: &str, show_all: bool) -> PackageDetail {
+    let prefix = format!("openwrt/{}/", repo);
+    let entries = storage.list_with_meta(&prefix).await.unwrap_or_default();
+    let mut versions = Vec::new();
+
+    for (key, meta) in &entries {
+        let Some(rest) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !rest.to_ascii_lowercase().ends_with(".ipk") {
+            continue;
+        }
+        let version = rest[..rest.len() - ".ipk".len()].to_string();
         versions.push(VersionInfo {
             version,
             size: meta.size,

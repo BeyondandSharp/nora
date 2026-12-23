@@ -277,9 +277,13 @@ pub fn render_registry_list_paginated(
 
     let version_label = match RegistryType::from_str_opt(registry_type) {
         Some(RegistryType::Docker) => t.tags,
-        Some(RegistryType::Raw | RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk) => {
-            t.items
-        }
+        Some(
+            RegistryType::Raw
+            | RegistryType::Rpm
+            | RegistryType::Deb
+            | RegistryType::Apk
+            | RegistryType::Openwrt,
+        ) => t.items,
         _ => t.versions,
     };
 
@@ -1360,6 +1364,10 @@ pub fn render_package_detail(
             "echo '{}/apk/{}/v3.22/main' | sudo tee -a /etc/apk/repositories && sudo apk update",
             base_url, name
         ),
+        Some(RegistryType::Openwrt) => format!(
+            "echo 'src/gz openwrt_core {}/openwrt/{}/releases/24.10.6/targets/x86/64/packages' | sudo tee -a /etc/opkg/distfeeds.conf && sudo opkg update",
+            base_url, name
+        ),
         Some(RegistryType::Cpan) => {
             let distribution = name.rsplit('/').next().unwrap_or(name);
             let package_name = distribution.replace('-', "::");
@@ -1538,7 +1546,7 @@ if (copyBtn) {{ copyBtn.addEventListener('click', function() {{
             _t.files
         } else if matches!(
             rt,
-            Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk)
+            Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Openwrt)
         ) {
             _t.items
         } else {
@@ -1554,7 +1562,7 @@ if (copyBtn) {{ copyBtn.addEventListener('click', function() {{
             _t.digest
         } else if matches!(
             rt,
-            Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk)
+            Some(RegistryType::Rpm | RegistryType::Deb | RegistryType::Apk | RegistryType::Openwrt)
         ) {
             _t.items
         } else {
@@ -2078,6 +2086,7 @@ fn get_registry_icon(registry_type: &str) -> &'static str {
         Some(RegistryType::Rpm) => icons::RPM,
         Some(RegistryType::Deb) => icons::DEB,
         Some(RegistryType::Apk) => icons::APK,
+        Some(RegistryType::Openwrt) => icons::OPENWRT,
         Some(RegistryType::Cpan) => icons::CPAN,
         Some(RegistryType::Composer) => icons::COMPOSER,
         Some(RegistryType::HuggingFace) => icons::HF,
@@ -2105,6 +2114,7 @@ fn get_registry_title(registry_type: &str) -> &'static str {
         Some(RegistryType::Rpm) => "RPM (yum/dnf)",
         Some(RegistryType::Deb) => "Debian (APT)",
         Some(RegistryType::Apk) => "Alpine (APK)",
+        Some(RegistryType::Openwrt) => "OpenWrt (opkg)",
         Some(RegistryType::Cpan) => "CPAN",
         Some(RegistryType::Composer) => "Composer (PHP)",
         Some(RegistryType::HuggingFace) => "Hugging Face Hub",

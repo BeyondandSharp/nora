@@ -1049,6 +1049,7 @@ mod tests {
             "/rpm/myrepo/repodata/repomd.xml",
             "/deb/myrepo/Packages",
             "/apk/myrepo/v3.22/main/x86_64/APKINDEX.tar.gz",
+            "/openwrt/myrepo/releases/24.10/packages/Packages.gz",
         ] {
             assert!(
                 !is_own_surface(p),

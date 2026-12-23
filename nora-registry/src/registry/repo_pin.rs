@@ -451,7 +451,8 @@ fn is_repo_index_key(registry: RegistryType, repo: &str, key: &str) -> bool {
                     .any(|suffix| rest.ends_with(suffix))
                 || rest.contains("/by-hash/")
         }
-        RegistryType::Apk => rest == "APKINDEX.tar.gz" || rest.ends_with("/APKINDEX.tar.gz"),
+        RegistryType::Apk => crate::registry::apk::is_repo_index_key(rest),
+        RegistryType::Openwrt => crate::registry::openwrt::is_repo_index_key(rest),
         _ => false,
     }
 }
