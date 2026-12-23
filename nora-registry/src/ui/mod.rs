@@ -2882,6 +2882,37 @@ mod mount_points {
 
     /// Point `reg`'s upstream at `url`; `false` for a format with no upstream. The match is
     /// exhaustive, so a new format has to say here how it proxies.
+    #[tokio::test]
+    async fn dashboard_show_upstreams_reveals_addresses_to_anonymous_callers() {
+        let ctx = create_test_context_with_config(|c| {
+            configure(c);
+            c.server.dashboard_show_upstreams = true;
+        });
+        let json: serde_json::Value =
+            serde_json::from_str(&get(&ctx, "/api/ui/dashboard", None).await).unwrap();
+        let npm = mount(&json, "npm");
+        assert_eq!(npm["proxy_hidden"], false);
+        assert_eq!(
+            npm["proxy_upstreams"],
+            serde_json::json!(["https://registry.npmjs.org"])
+        );
+        assert_eq!(
+            mount(&json, "CPAN")["proxy_hidden"],
+            true,
+            "an address the client parser cannot read stays hidden"
+        );
+
+        let html = get(&ctx, "/ui/", None).await;
+        let npm_row = row(&html, "npm");
+        assert!(npm_row.contains("registry.npmjs.org"), "{npm_row}");
+        assert!(!npm_row.contains("Hidden"), "{npm_row}");
+        assert!(!npm_row.contains("sign in"), "{npm_row}");
+        assert!(row(&html, "CPAN").contains("Hidden"));
+        assert!(!html.contains("s3cr3t-token"), "credentials stay cut");
+    }
+
+    /// Point `reg`'s upstream at `url`; `false` for a format with no upstream. The match is
+    /// exhaustive, so a new format has to say here how it proxies.
     fn give_upstream(c: &mut crate::config::Config, reg: RegistryType, url: &str) -> bool {
         use crate::config::{DockerUpstream, MavenProxyEntry, RepoProxyEntry};
         let url = url.to_string();

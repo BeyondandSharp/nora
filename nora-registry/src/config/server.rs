@@ -15,6 +15,10 @@ pub struct ServerConfig {
     /// Public URL for generating pull commands (e.g., "registry.example.com")
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Always show proxy upstream addresses on the dashboard, including to
+    /// unauthenticated callers. Default `false`: addresses are shown to signed-in users only.
+    #[serde(default)]
+    pub dashboard_show_upstreams: bool,
     /// Maximum request body size in MB (default: 2048 = 2GB)
     #[serde(default = "default_body_limit_mb")]
     pub body_limit_mb: usize,
@@ -168,6 +172,7 @@ impl Default for ServerConfig {
             upstream_connect_timeout: default_upstream_connect_timeout(),
             upstream_inside_hosts: Vec::new(),
             nat64_prefixes: Vec::new(),
+            dashboard_show_upstreams: false,
         }
     }
 }
@@ -270,6 +275,9 @@ impl ServerConfig {
         }
         if let Ok(val) = env::var("NORA_PUBLIC_URL") {
             self.public_url = if val.is_empty() { None } else { Some(val) };
+        }
+        if let Ok(val) = env::var("NORA_DASHBOARD_SHOW_UPSTREAMS") {
+            self.dashboard_show_upstreams = val.to_lowercase() == "true" || val == "1";
         }
         if let Ok(val) = env::var("NORA_BODY_LIMIT_MB") {
             super::parse_env_warn("NORA_BODY_LIMIT_MB", &val, &mut self.body_limit_mb);

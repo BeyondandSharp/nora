@@ -149,7 +149,7 @@ with (`NORA_CONFIG_PATH`, else `config.toml` of the working directory), so the f
 the one source of truth.
 
 **`/ui/settings`** (admin role; open with a warning while `auth.enabled` is false) edits
-`registries.enable`, `server.public_url`, the whole `storage` section (`mode`, `path`,
+`registries.enable`, `server.public_url`, `server.dashboard_show_upstreams`, the whole `storage` section (`mode`, `path`,
 `bucket`, `s3_url`, `s3_region`, `s3_virtual_hosted`, `s3_access_key`, `s3_secret_key`,
 `gcs_service_account_path`, `gcs_base_url`, `answer_timeout_secs`), `auth.enabled`,
 `auth.anonymous_read`, `auth.docker_anon_pull`, `curation.mode`, `curation.min_release_age`,
@@ -157,7 +157,9 @@ the one source of truth.
 `rate_limit` thresholds and the `circuit_breaker` thresholds. `server.host`, `server.port`,
 `auth.htpasswd_file` and `auth.oidc.enabled` are shown read-only. The S3 access and secret
 keys are write-only: the page never shows them again, and leaving the field empty keeps the
-stored value. The enabled formats are listed one by one and saved as an explicit list (a
+stored value. `server.dashboard_show_upstreams` (env `NORA_DASHBOARD_SHOW_UPSTREAMS`) shows
+proxy upstream addresses on the dashboard to anonymous callers as well; an address the
+client parser cannot read stays hidden and credentials are always cut. The enabled formats are listed one by one and saved as an explicit list (a
 file written with `all` or exclusions is shown expanded). A change saved but not applied
 yet (pending restart) is shown as such, and setting a field back to the running value saves
 that value again instead of being ignored.

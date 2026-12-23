@@ -224,8 +224,9 @@ fn shown_address(url: &str) -> Option<String> {
 ///
 /// When `authenticated` is false, `proxy_upstreams` is redacted (empty vec)
 /// to avoid leaking upstream registry topology to anonymous callers, and
-/// `proxy_hidden` says a registry has upstreams. When it is true, each address
-/// shows without the credentials it may carry.
+/// `proxy_hidden` says a registry has upstreams. `server.dashboard_show_upstreams`
+/// shows the addresses to every caller instead. When an address is shown it
+/// appears without the credentials it may carry.
 pub async fn build_dashboard_response(state: &AppState, authenticated: bool) -> DashboardResponse {
     let mut total_storage: u64 = 0;
     let mut total_artifacts: usize = 0;
@@ -256,7 +257,8 @@ pub async fn build_dashboard_response(state: &AppState, authenticated: bool) -> 
         let configured = state.config.upstream_urls_of(*reg);
         // A caller NORA does not know sees no address; a known one sees each address the
         // client parser reads, and an address it cannot read stays hidden.
-        let proxy_upstreams: Vec<String> = if authenticated {
+        let show_upstreams = authenticated || state.config.server.dashboard_show_upstreams;
+        let proxy_upstreams: Vec<String> = if show_upstreams {
             configured
                 .iter()
                 .filter_map(|url| shown_address(url))

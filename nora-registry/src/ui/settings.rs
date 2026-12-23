@@ -1056,6 +1056,7 @@ fn field_label(key: &str, t: &Translations) -> String {
         "server.public_url" => t.settings_label_public_url,
         "server.host" => t.settings_label_host,
         "server.port" => t.settings_label_port,
+        "server.dashboard_show_upstreams" => t.settings_label_dashboard_show_upstreams,
         "storage.path" => t.settings_label_storage_path,
         "storage.mode" => t.settings_label_storage_mode,
         "storage.bucket" => t.settings_label_storage_bucket,

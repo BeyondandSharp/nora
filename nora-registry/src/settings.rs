@@ -359,6 +359,8 @@ const ALL_FIELD_SPECS: &[FieldSpec] = &[
     FieldSpec::new("server.port", "server", FieldKind::Number)
         .env(&["NORA_PORT"])
         .read_only(),
+    FieldSpec::new("server.dashboard_show_upstreams", "server", FieldKind::Bool)
+        .env(&["NORA_DASHBOARD_SHOW_UPSTREAMS"]),
     FieldSpec::new("storage.mode", "storage", FieldKind::Select)
         .options(STORAGE_MODE_OPTIONS)
         .env(&["NORA_STORAGE_MODE"]),
@@ -656,6 +658,7 @@ fn field_value(cfg: &Config, enabled: &HashSet<RegistryType>, key: &str) -> Valu
         "server.public_url" => option_text(&cfg.server.public_url),
         "server.host" => Value::String(cfg.server.host.clone()),
         "server.port" => Value::from(cfg.server.port),
+        "server.dashboard_show_upstreams" => Value::Bool(cfg.server.dashboard_show_upstreams),
         "storage.path" => Value::String(cfg.storage.path.clone()),
         "storage.mode" => Value::String(
             match cfg.storage.mode {
@@ -1467,6 +1470,7 @@ fn write_setting(
         "auth.enabled"
         | "auth.anonymous_read"
         | "auth.docker_anon_pull"
+        | "server.dashboard_show_upstreams"
         | "storage.s3_virtual_hosted"
         | "retention.enabled"
         | "retention.dry_run"
@@ -4516,6 +4520,7 @@ mod tests {
         match key {
             "registries.enable" => serde_json::json!(["docker", "npm"]),
             "server.public_url" => Value::String("https://registry.example.com".to_string()),
+            "server.dashboard_show_upstreams" => Value::Bool(true),
             "storage.mode" => Value::String("s3".to_string()),
             "storage.path" => Value::String("/var/lib/nora/storage".to_string()),
             "storage.bucket" => Value::String("artifacts-bucket".to_string()),

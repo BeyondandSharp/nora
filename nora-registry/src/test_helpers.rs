@@ -191,6 +191,7 @@ fn build_context_full(
             host: "127.0.0.1".into(),
             port: 0,
             public_url: None,
+            dashboard_show_upstreams: false,
             body_limit_mb: 2048,
             proxy_coalesce: true,
             // Permissive test fixture: trust upstream dates so existing handler
