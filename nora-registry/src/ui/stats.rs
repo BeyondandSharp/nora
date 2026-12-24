@@ -558,21 +558,27 @@ mod tests {
         let ghcr = docker_repos.iter().find(|r| r["name"] == "ghcr").unwrap();
         assert_eq!(ghcr["proxy_upstream_shares"], serde_json::json!([100.0]));
 
-        // The dashboard's mount points table shows the percentage after each source.
+        // The dashboard's mount points table shows the shares in their own column, aligned
+        // line by line with the sources column.
         let (status, html) = get(&ctx, "/ui/?lang=en", None).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"<th class="px-4 py-2">Share</th>"#));
         for expected in [
-            r#"https://fast.example <span class="text-xs font-medium text-blue-400">50.0%</span>"#,
-            r#"https://slow.example <span class="text-xs font-medium text-blue-400">25.0%</span>"#,
-            r#"https://deb-one.example/debian <span class="text-xs font-medium text-blue-400">100.0%</span>"#,
-            r#"https://ubuntu-one.example/ubuntu <span class="text-xs font-medium text-blue-400">25.0%</span>"#,
-            r#"https://ubuntu-two.example/ubuntu <span class="text-xs font-medium text-blue-400">75.0%</span>"#,
-            r#"https://hub-fast.example <span class="text-xs font-medium text-blue-400">25.0%</span>"#,
-            r#"https://hub-slow.example <span class="text-xs font-medium text-blue-400">75.0%</span>"#,
-            r#"https://ghcr-fast.example <span class="text-xs font-medium text-blue-400">100.0%</span>"#,
+            r#"<div class="whitespace-nowrap">https://fast.example</div><div class="whitespace-nowrap">https://slow.example</div>"#,
+            r#"<div class="whitespace-nowrap">50.0%</div><div class="whitespace-nowrap">25.0%</div>"#,
+            r#"<div class="whitespace-nowrap">https://deb-one.example/debian</div>"#,
+            r#"<div class="whitespace-nowrap">https://ubuntu-one.example/ubuntu</div><div class="whitespace-nowrap">https://ubuntu-two.example/ubuntu</div>"#,
+            r#"<div class="whitespace-nowrap">25.0%</div><div class="whitespace-nowrap">75.0%</div>"#,
+            r#"<div class="whitespace-nowrap">https://hub-fast.example</div><div class="whitespace-nowrap">https://hub-slow.example</div>"#,
+            r#"<div class="whitespace-nowrap">https://ghcr-fast.example</div>"#,
+            r#"<div class="whitespace-nowrap">100.0%</div>"#,
         ] {
             assert!(html.contains(expected), "mount table missing {expected}");
         }
+        assert!(
+            !html.contains("https://fast.example <span"),
+            "no inline share after the upstream address"
+        );
 
         // The registry pages' source configuration panels do not carry the share.
         let (status, cargo) = get(&ctx, "/ui/cargo?lang=en", None).await;

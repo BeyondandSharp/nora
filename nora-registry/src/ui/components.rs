@@ -769,31 +769,42 @@ pub fn render_mount_points_table(
         for (position, (repository, mount_path, upstreams, shares, hidden)) in
             entries.iter().enumerate()
         {
-            let mut shown: Vec<String> = upstreams
-                .iter()
-                .enumerate()
-                .map(|(index, upstream)| {
-                    let share = shares.get(index).copied().unwrap_or(0.0);
-                    format!(
-                        r#"{} <span class="text-xs font-medium text-blue-400">{share:.1}%</span>"#,
-                        html_escape(upstream)
-                    )
-                })
-                .collect();
+            let mut upstream_lines: Vec<String> = Vec::new();
+            let mut share_lines: Vec<String> = Vec::new();
+            for (index, upstream) in upstreams.iter().enumerate() {
+                upstream_lines.push(format!(
+                    r#"<div class="whitespace-nowrap">{}</div>"#,
+                    html_escape(upstream)
+                ));
+                let share = shares.get(index).copied().unwrap_or(0.0);
+                share_lines.push(format!(
+                    r#"<div class="whitespace-nowrap">{share:.1}%</div>"#
+                ));
+            }
             if *hidden {
                 let label = if can_sign_in {
                     t.proxy_hidden_sign_in
                 } else {
                     t.proxy_hidden
                 };
-                shown.push(format!(
-                    r#"<span class="italic text-slate-500">{label}</span>"#
+                upstream_lines.push(format!(
+                    r#"<div><span class="italic text-slate-500">{}</span></div>"#,
+                    html_escape(label)
                 ));
+                share_lines.push(r#"<div class="text-slate-500">—</div>"#.to_string());
             }
-            let proxy_display = if shown.is_empty() {
+            let proxy_display = if upstream_lines.is_empty() {
                 "-".to_string()
             } else {
-                shown.join("<br>")
+                format!(
+                    r#"<div class="space-y-1">{}</div>"#,
+                    upstream_lines.join("")
+                )
+            };
+            let share_display = if share_lines.is_empty() {
+                "-".to_string()
+            } else {
+                format!(r#"<div class="space-y-1">{}</div>"#, share_lines.join(""))
             };
             let registry_cell = if position == 0 {
                 if multi {
@@ -825,12 +836,14 @@ pub fn render_mount_points_table(
                     <td class="px-4 py-3 text-slate-300 font-mono">{}</td>
                     <td class="px-4 py-3 font-mono text-blue-400">{}</td>
                     <td class="px-4 py-3 text-slate-400">{}</td>
+                    <td class="px-4 py-3 text-slate-300">{}</td>
                 </tr>
                 "##,
                     registry_cell,
                     repository_display,
                     html_escape(mount_path),
-                    proxy_display
+                    proxy_display,
+                    share_display
                 ),
             );
         }
@@ -850,6 +863,7 @@ pub fn render_mount_points_table(
                             <th class="px-4 py-2">{}</th>
                             <th class="px-4 py-2">{}</th>
                             <th class="px-4 py-2">{}</th>
+                            <th class="px-4 py-2">{}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -859,7 +873,13 @@ pub fn render_mount_points_table(
             </div>
         </div>
         "##,
-        t.mount_points, t.registry, t.repository, t.mount_path, t.proxy_upstream, rows
+        t.mount_points,
+        t.registry,
+        t.repository,
+        t.mount_path,
+        t.proxy_upstream,
+        t.stats_share,
+        rows
     )
 }
 
