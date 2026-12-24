@@ -396,11 +396,20 @@ async fn files(
             if let Some(response) = cached_response(&state, &headers, meta, key, *size).await {
                 state.metrics.record_download("hf");
                 state.metrics.record_cache_hit("hf");
+                let source_name = crate::sources::source_name_for_cache(
+                    &state.storage,
+                    &state.config,
+                    RegistryType::HuggingFace,
+                    key.as_str(),
+                )
+                .await
+                .unwrap_or_else(|| "local".to_string());
                 state.activity.push(ActivityEntry::new(
                     ActionType::CacheHit,
                     format!("{repo}/{}", file.file),
                     RegistryType::HuggingFace,
                     "CACHE",
+                    &source_name,
                 ));
                 return response;
             }
@@ -433,6 +442,11 @@ async fn files(
                         format!("{repo}/{}", file.file),
                         RegistryType::HuggingFace,
                         "PROXY",
+                        &crate::sources::source_name_for_upstream(
+                            &state.config,
+                            RegistryType::HuggingFace,
+                            upstream.as_str(),
+                        ),
                     ));
                     state
                         .audit

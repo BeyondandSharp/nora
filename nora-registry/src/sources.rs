@@ -496,6 +496,47 @@ pub(crate) fn effective_source_names_for_config(
         .collect()
 }
 
+/// An upstream address in the shape provenance sidecars record it: userinfo removed,
+/// surrounding whitespace trimmed and the trailing slash dropped.
+fn normalize_source_url(url: &str) -> Option<String> {
+    let shown = crate::url_userinfo::without_userinfo(url.trim())?;
+    Some(shown.trim_end_matches('/').to_string())
+}
+
+/// The configured source name of `url` in `registry`, when an upstream matches it.
+pub(crate) fn source_name_for_url(
+    cfg: &Config,
+    registry: RegistryType,
+    url: &str,
+) -> Option<String> {
+    let view = format_view(cfg, registry)?;
+    let want = normalize_source_url(url)?;
+    let (names, _errors) = resolve_names(&view.entries);
+    view.entries
+        .iter()
+        .zip(names)
+        .find(|(entry, _)| normalize_source_url(&entry.url).as_deref() == Some(want.as_str()))
+        .map(|(_, name)| name)
+}
+
+/// The configured source name of `url`, or the name an unnamed source of that address gets
+/// (its lower-cased host).
+pub(crate) fn source_name_for_upstream(cfg: &Config, registry: RegistryType, url: &str) -> String {
+    source_name_for_url(cfg, registry, url).unwrap_or_else(|| default_source_name(url))
+}
+
+/// The source name the provenance of the cached object at `key` names, when it has one: the
+/// upstream address the sidecar records, mapped to its configured source name.
+pub(crate) async fn source_name_for_cache(
+    storage: &crate::Storage,
+    cfg: &Config,
+    registry: RegistryType,
+    key: &str,
+) -> Option<String> {
+    let origin = crate::registry::recorded_origin_url(storage, key).await?;
+    Some(source_name_for_upstream(cfg, registry, &origin))
+}
+
 /// Candidate sources for "package" (already normalized by the handler), in effective source
 /// order.
 ///
@@ -989,6 +1030,60 @@ mod tests {
         assert_eq!(
             effective_source_names_for_config(&cfg, RegistryType::Npm),
             vec!["local", "registry.npmjs.org"]
+        );
+    }
+
+    #[test]
+    fn source_names_map_configured_urls_ignoring_userinfo_and_trailing_slash() {
+        let cfg = cargo_config(vec![proxy(
+            "https://alpha.example/crates/",
+            Some("alpha"),
+            false,
+            false,
+        )]);
+        assert_eq!(
+            source_name_for_upstream(&cfg, RegistryType::Cargo, "https://alpha.example/crates"),
+            "alpha"
+        );
+        assert_eq!(
+            source_name_for_upstream(
+                &cfg,
+                RegistryType::Cargo,
+                "https://user:pw@alpha.example/crates/"
+            ),
+            "alpha"
+        );
+        // An address no source is configured under keeps its host as its name.
+        assert_eq!(
+            source_name_for_upstream(&cfg, RegistryType::Cargo, "https://other.example"),
+            "other.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_source_name_comes_from_the_recorded_provenance() {
+        let cfg = cargo_config(vec![proxy(
+            "https://alpha.example/crates/",
+            Some("alpha"),
+            false,
+            false,
+        )]);
+        let storage = crate::Storage::from_backend(std::sync::Arc::new(
+            crate::storage::ObjectStorage::in_memory(),
+        ));
+        storage.put("cargo/key", b"data").await.unwrap();
+        crate::registry::record_origin(&storage, "cargo/key", "https://alpha.example/crates/")
+            .await
+            .unwrap();
+        assert_eq!(
+            source_name_for_cache(&storage, &cfg, RegistryType::Cargo, "cargo/key")
+                .await
+                .as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            source_name_for_cache(&storage, &cfg, RegistryType::Cargo, "cargo/missing").await,
+            None
         );
     }
 }

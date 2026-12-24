@@ -446,6 +446,7 @@ async fn package_versions(
 #[allow(clippy::too_many_arguments)]
 async fn serve_cached_pypi_file(
     state: &AppState,
+    key: &str,
     normalized: &str,
     name: &str,
     filename: &str,
@@ -468,11 +469,20 @@ async fn serve_cached_pypi_file(
 
     state.metrics.record_download("pypi");
     state.metrics.record_cache_hit("pypi");
+    let source = crate::sources::source_name_for_cache(
+        &state.storage,
+        &state.config,
+        crate::registry_type::RegistryType::PyPI,
+        key,
+    )
+    .await
+    .unwrap_or_else(|| "local".to_string());
     state.activity.push(ActivityEntry::new(
         ActionType::CacheHit,
         format!("{name}/{filename}"),
         crate::registry_type::RegistryType::PyPI,
         "CACHE",
+        &source,
     ));
     state
         .audit
@@ -661,6 +671,7 @@ async fn download_file(
         if let Some(data) = cached_data.clone() {
             return serve_cached_pypi_file(
                 &state,
+                &key,
                 &normalized,
                 &name,
                 &filename,
@@ -715,6 +726,7 @@ async fn download_file(
             if let Some(data) = cached_data.clone() {
                 return serve_cached_pypi_file(
                     &state,
+                    &key,
                     &normalized,
                     &name,
                     &filename,
@@ -818,11 +830,17 @@ async fn download_file(
                 }
                 state.metrics.record_download("pypi");
                 state.metrics.record_cache_miss("pypi");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::PyPI,
+                    up.url(),
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     format!("{}/{}", name, filename),
                     crate::registry_type::RegistryType::PyPI,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -1087,6 +1105,7 @@ async fn upload(
         artifact,
         crate::registry_type::RegistryType::PyPI,
         "LOCAL",
+        "local",
     ));
     state.repo_index.invalidate("pypi");
 

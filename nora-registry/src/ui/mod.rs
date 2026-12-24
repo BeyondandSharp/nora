@@ -9,6 +9,7 @@ pub mod i18n;
 
 mod settings;
 mod static_assets;
+mod stats;
 mod templates;
 
 use crate::repo_index::paginate;
@@ -121,6 +122,7 @@ pub fn routes() -> Router<AppState> {
         .route("/", get(|| async { Redirect::to("/ui/") }))
         .route("/ui", get(|| async { Redirect::to("/ui/") }))
         .route("/ui/", get(dashboard))
+        .route("/ui/stats", get(stats_page))
         .route("/ui/docker", get(docker_list))
         .route("/ui/docker/{name}", get(docker_detail))
         .route("/ui/maven", get(maven_list))
@@ -319,6 +321,23 @@ async fn dashboard(
     // Offer sign-in only to a caller who can sign in and has not.
     let can_sign_in = auth_enabled && !authenticated;
     Html(render_dashboard(&response, lang, auth_enabled, can_sign_in))
+}
+
+// Source statistics page
+async fn stats_page(
+    State(state): State<AppState>,
+    Query(query): Query<LangQuery>,
+    headers: axum::http::HeaderMap,
+    role: Option<Extension<AuthenticatedRole>>,
+) -> Response {
+    let lang = extract_lang(
+        &Query(query),
+        headers.get("cookie").and_then(|v| v.to_str().ok()),
+    );
+    if let Some(response) = settings::admin_error(&state, role.as_ref(), lang) {
+        return response;
+    }
+    Html(stats::render_stats_page(&state, lang)).into_response()
 }
 
 // Docker pages

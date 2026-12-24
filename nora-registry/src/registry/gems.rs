@@ -78,11 +78,20 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
             if is_within_ttl(meta.modified, state.config.gems.metadata_ttl) {
                 state.metrics.record_download("gems");
                 state.metrics.record_cache_hit("gems");
+                let source = crate::sources::source_name_for_cache(
+                    &state.storage,
+                    &state.config,
+                    RegistryType::Gems,
+                    &storage_key,
+                )
+                .await
+                .unwrap_or_else(|| "local".to_string());
                 state.activity.push(ActivityEntry::new(
                     ActionType::CacheHit,
                     filename.to_string(),
                     crate::registry_type::RegistryType::Gems,
                     "CACHE",
+                    &source,
                 ));
                 return with_binary(data.to_vec(), "application/gzip");
             }
@@ -113,11 +122,17 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
             Ok(bytes) => {
                 state.metrics.record_download("gems");
                 state.metrics.record_cache_miss("gems");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Gems,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     filename.to_string(),
                     crate::registry_type::RegistryType::Gems,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -198,11 +213,20 @@ async fn compact_index(
             if is_within_ttl(meta.modified, state.config.gems.metadata_ttl) {
                 state.metrics.record_download("gems");
                 state.metrics.record_cache_hit("gems");
+                let source = crate::sources::source_name_for_cache(
+                    &state.storage,
+                    &state.config,
+                    RegistryType::Gems,
+                    &storage_key,
+                )
+                .await
+                .unwrap_or_else(|| "local".to_string());
                 state.activity.push(ActivityEntry::new(
                     ActionType::CacheHit,
                     name.clone(),
                     crate::registry_type::RegistryType::Gems,
                     "CACHE",
+                    &source,
                 ));
                 return with_text(data.to_vec());
             }
@@ -303,11 +327,17 @@ async fn compact_index(
             Ok(Revalidation::Modified { body, validators }) => {
                 state.metrics.record_download("gems");
                 state.metrics.record_cache_miss("gems");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Gems,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     name.clone(),
                     crate::registry_type::RegistryType::Gems,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -510,11 +540,20 @@ async fn download_gem(
 
         state.metrics.record_download("gems");
         state.metrics.record_cache_hit("gems");
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Gems,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             artifact,
             crate::registry_type::RegistryType::Gems,
             "CACHE",
+            &source,
         ));
         if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
             &state.digest_store,
@@ -590,11 +629,17 @@ async fn download_gem(
                 }
                 state.metrics.record_download("gems");
                 state.metrics.record_cache_miss("gems");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Gems,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     artifact.clone(),
                     crate::registry_type::RegistryType::Gems,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -672,11 +717,20 @@ async fn download_gemspec(
         };
         state.metrics.record_download("gems");
         state.metrics.record_cache_hit("gems");
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Gems,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             artifact,
             crate::registry_type::RegistryType::Gems,
             "CACHE",
+            &source,
         ));
         let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
             state.config.curation.gems.quarantine.as_ref().or(state
@@ -754,11 +808,17 @@ async fn download_gemspec(
             Ok(bytes) => {
                 state.metrics.record_download("gems");
                 state.metrics.record_cache_miss("gems");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Gems,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     artifact.clone(),
                     crate::registry_type::RegistryType::Gems,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit

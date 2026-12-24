@@ -75,11 +75,20 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
             if is_within_ttl(meta.modified, state.config.cpan.metadata_ttl) {
                 state.metrics.record_download("cpan");
                 state.metrics.record_cache_hit("cpan");
+                let source = crate::sources::source_name_for_cache(
+                    &state.storage,
+                    &state.config,
+                    RegistryType::Cpan,
+                    &storage_key,
+                )
+                .await
+                .unwrap_or_else(|| "local".to_string());
                 state.activity.push(ActivityEntry::new(
                     ActionType::CacheHit,
                     filename.to_string(),
                     RegistryType::Cpan,
                     "CACHE",
+                    &source,
                 ));
                 return with_index_response(data.to_vec());
             }
@@ -115,11 +124,17 @@ async fn fetch_index(state: &AppState, filename: &str) -> Response {
             Ok(bytes) => {
                 state.metrics.record_download("cpan");
                 state.metrics.record_cache_miss("cpan");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Cpan,
+                    up.url(),
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     filename.to_string(),
                     RegistryType::Cpan,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -274,11 +289,20 @@ async fn distribution_proxy(
         }
         state.metrics.record_download("cpan");
         state.metrics.record_cache_hit("cpan");
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Cpan,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             dist_path.to_string(),
             RegistryType::Cpan,
             "CACHE",
+            &source,
         ));
         state
             .audit
@@ -349,11 +373,17 @@ async fn distribution_proxy(
                 }
                 state.metrics.record_download("cpan");
                 state.metrics.record_cache_miss("cpan");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Cpan,
+                    up.url(),
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     dist_path.to_string(),
                     RegistryType::Cpan,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -405,11 +435,20 @@ async fn distribution_proxy(
             }
             state.metrics.record_download("cpan");
             state.metrics.record_cache_hit("cpan");
+            let source = crate::sources::source_name_for_cache(
+                &state.storage,
+                &state.config,
+                RegistryType::Cpan,
+                &storage_key,
+            )
+            .await
+            .unwrap_or_else(|| "local".to_string());
             state.activity.push(ActivityEntry::new(
                 ActionType::CacheHit,
                 dist_path.to_string(),
                 RegistryType::Cpan,
                 "CACHE",
+                &source,
             ));
             return with_binary(data.to_vec(), "application/octet-stream");
         }

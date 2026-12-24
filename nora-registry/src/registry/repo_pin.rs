@@ -369,6 +369,7 @@ pub(crate) fn record_repo_pull(
     rt: RegistryType,
     display: &str,
     cache_hit: bool,
+    source_name: &str,
 ) {
     use crate::activity_log::{ActionType, ActivityEntry};
     let (action, source, audit) = if cache_hit {
@@ -379,9 +380,13 @@ pub(crate) fn record_repo_pull(
         (ActionType::ProxyFetch, "PROXY", "proxy_fetch")
     };
     state.metrics.record_download(registry);
-    state
-        .activity
-        .push(ActivityEntry::new(action, display.to_string(), rt, source));
+    state.activity.push(ActivityEntry::new(
+        action,
+        display.to_string(),
+        rt,
+        source,
+        source_name,
+    ));
     state.audit.log(crate::audit::AuditEntry::new(
         audit, "proxy", "", registry, "",
     ));

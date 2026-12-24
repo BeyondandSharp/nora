@@ -171,6 +171,11 @@ async fn search(
                     format!("search:{}", query),
                     crate::registry_type::RegistryType::Conan,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Conan,
+                        up.url(),
+                    ),
                 ));
                 return with_json(text.into_bytes());
             }
@@ -512,11 +517,20 @@ async fn recipe_file_download(
 
         state.metrics.record_download("conan");
         state.metrics.record_cache_hit("conan");
+        let source_name = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Conan,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             artifact,
             crate::registry_type::RegistryType::Conan,
             "CACHE",
+            &source_name,
         ));
         return with_binary(data.to_vec());
     }
@@ -931,11 +945,20 @@ async fn package_file_download(
 
         state.metrics.record_download("conan");
         state.metrics.record_cache_hit("conan");
+        let source_name = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Conan,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             artifact,
             crate::registry_type::RegistryType::Conan,
             "CACHE",
+            &source_name,
         ));
         return with_binary(data.to_vec());
     }
@@ -1034,6 +1057,11 @@ async fn fetch_binary_ranked(
                     artifact.to_string(),
                     crate::registry_type::RegistryType::Conan,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Conan,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit
@@ -1192,6 +1220,11 @@ async fn fetch_and_cache_json(
                     artifact.to_string(),
                     crate::registry_type::RegistryType::Conan,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Conan,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit
@@ -1304,6 +1337,11 @@ async fn fetch_and_cache_immutable_json(
                     artifact.to_string(),
                     crate::registry_type::RegistryType::Conan,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Conan,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit

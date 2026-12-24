@@ -58,17 +58,18 @@ pub fn render_dashboard(
     // Render activity log
     let activity_rows: String = if data.activity.is_empty() {
         format!(
-            r##"<tr><td colspan="5" class="py-8 text-center text-slate-500">{}</td></tr>"##,
+            r##"<tr><td colspan="6" class="py-8 text-center text-slate-500">{}</td></tr>"##,
             t.no_activity
         )
     } else {
-        // Group consecutive identical entries (same action+artifact+registry+source)
+        // Group consecutive identical entries (same action+artifact+registry+source+source_name)
         struct GroupedActivity {
             time: String,
             action: String,
             artifact: String,
             registry: String,
             source: String,
+            source_name: String,
             count: usize,
         }
 
@@ -80,6 +81,7 @@ pub fn render_dashboard(
                     && last.artifact == entry.artifact
                     && last.registry == entry.registry
                     && last.source == entry.source
+                    && last.source_name == entry.source_name
             });
 
             if is_repeat {
@@ -93,6 +95,7 @@ pub fn render_dashboard(
                     artifact: entry.artifact.clone(),
                     registry: entry.registry.clone(),
                     source: entry.source.clone(),
+                    source_name: entry.source_name.clone(),
                     count: 1,
                 });
             }
@@ -112,6 +115,7 @@ pub fn render_dashboard(
                     &display_artifact,
                     &g.registry,
                     &g.source,
+                    &g.source_name,
                 )
             })
             .collect()
@@ -150,7 +154,7 @@ pub fn render_dashboard(
             {}
         </div>
 
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+        <div class="space-y-6 mb-6">
             {}
             {}
         </div>
@@ -2068,7 +2072,7 @@ fn render_role_badge(role: &crate::tokens::Role) -> String {
 }
 
 /// Returns SVG icon path for the registry type
-fn get_registry_icon(registry_type: &str) -> &'static str {
+pub(crate) fn get_registry_icon(registry_type: &str) -> &'static str {
     match RegistryType::from_str_opt(registry_type) {
         Some(RegistryType::Docker) => icons::DOCKER,
         Some(RegistryType::Maven) => icons::MAVEN,
@@ -2096,7 +2100,7 @@ fn get_registry_icon(registry_type: &str) -> &'static str {
     }
 }
 
-fn get_registry_title(registry_type: &str) -> &'static str {
+pub(crate) fn get_registry_title(registry_type: &str) -> &'static str {
     match RegistryType::from_str_opt(registry_type) {
         Some(RegistryType::Docker) => "Docker Registry",
         Some(RegistryType::Maven) => "Maven Repository",
@@ -2366,7 +2370,7 @@ mod tests {
                 "composer detail",
                 render_composer_detail(&format!("{H}/{H}"), &composer, Lang::En, false),
             ),
-            ("activity", render_activity_row(H, "PULL", H, H, H)),
+            ("activity", render_activity_row(H, "PULL", H, H, H, H)),
         ];
         let raw: Vec<String> = pages
             .iter()

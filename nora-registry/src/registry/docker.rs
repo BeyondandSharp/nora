@@ -1820,6 +1820,7 @@ async fn serve_local_blob(
         format!("{}@{}", name, &digest[..19.min(digest.len())]),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
+        crate::sources::LOCAL_SOURCE_NAME,
     ));
     let stream = blob_verifying_stream(reader, digest, format!("docker/{name}/blobs/{digest}"));
     Some(
@@ -2164,6 +2165,7 @@ async fn mount_blob(state: State<AppState>, raw_name: &str, from: &str, digest: 
         format!("{}@{}", repository, &digest[..19.min(digest.len())]),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
+        crate::sources::LOCAL_SOURCE_NAME,
     ));
     state.repo_index.invalidate("docker");
     blob_created(repository, digest)
@@ -2727,6 +2729,7 @@ async fn upload_blob(
                 format!("{}@{}", repository, &digest[..19.min(digest.len())]),
                 crate::registry_type::RegistryType::Docker,
                 "LOCAL",
+                crate::sources::LOCAL_SOURCE_NAME,
             ));
             state.repo_index.invalidate("docker");
             blob_created(repository, digest)
@@ -2800,6 +2803,11 @@ async fn try_fetch_and_cache(
                     format!("{}:{}", name, reference),
                     crate::registry_type::RegistryType::Docker,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        crate::registry_type::RegistryType::Docker,
+                        &upstream.url,
+                    ),
                 ));
 
                 // Calculate digest for Docker-Content-Digest header
@@ -3918,6 +3926,7 @@ fn serve_cached_manifest(
         ),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
+        crate::sources::LOCAL_SOURCE_NAME,
     ));
 
     // Calculate digest for Docker-Content-Digest header
@@ -4136,6 +4145,7 @@ async fn put_manifest(
         format!("{}:{}", repository, reference),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
+        crate::sources::LOCAL_SOURCE_NAME,
     ));
     state.audit.log(AuditEntry::new(
         "push",
@@ -5022,6 +5032,11 @@ async fn lead_fill(
         format!("{}@{}", name, &digest[..19.min(digest.len())]),
         crate::registry_type::RegistryType::Docker,
         "PROXY",
+        &crate::sources::source_name_for_upstream(
+            &state.config,
+            crate::registry_type::RegistryType::Docker,
+            upstream_url,
+        ),
     ));
     spawn_blob_spool(
         state.clone(),

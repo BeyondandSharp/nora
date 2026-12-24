@@ -408,11 +408,20 @@ async fn download_tarball(
 
         state.metrics.record_download("ansible");
         state.metrics.record_cache_hit("ansible");
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Ansible,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             filename,
             crate::registry_type::RegistryType::Ansible,
             "CACHE",
+            &source,
         ));
         return with_binary(data.to_vec());
     }
@@ -474,11 +483,17 @@ async fn download_tarball(
                 }
                 state.metrics.record_download("ansible");
                 state.metrics.record_cache_miss("ansible");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Ansible,
+                    up.url(),
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     filename,
                     crate::registry_type::RegistryType::Ansible,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -697,11 +712,17 @@ async fn proxy_json(state: &AppState, target: &ProxyTarget, ups: &[ProxyEntry]) 
             Ok(Revalidation::Modified { body, validators }) => {
                 state.metrics.record_download("ansible");
                 state.metrics.record_cache_miss("ansible");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Ansible,
+                    up.url(),
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     target.artifact.clone(),
                     crate::registry_type::RegistryType::Ansible,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit

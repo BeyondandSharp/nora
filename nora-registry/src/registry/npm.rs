@@ -701,6 +701,7 @@ async fn handle_request(
         } else {
             return serve_local_tarball_cache(
                 &state,
+                &key,
                 data,
                 &package_name,
                 tarball_version.as_deref(),
@@ -782,6 +783,7 @@ async fn handle_request(
             if let Some(data) = delayed_local.take() {
                 return serve_local_tarball_cache(
                     &state,
+                    &key,
                     data,
                     &package_name,
                     tarball_version.as_deref(),
@@ -872,6 +874,7 @@ async fn handle_request(
 #[allow(clippy::too_many_arguments)]
 async fn serve_local_tarball_cache(
     state: &AppState,
+    key: &str,
     data: Bytes,
     package_name: &str,
     tarball_version: Option<&str>,
@@ -891,11 +894,20 @@ async fn serve_local_tarball_cache(
     }
     state.metrics.record_download("npm");
     state.metrics.record_cache_hit("npm");
+    let source = crate::sources::source_name_for_cache(
+        &state.storage,
+        &state.config,
+        crate::registry_type::RegistryType::Npm,
+        key,
+    )
+    .await
+    .unwrap_or_else(|| "local".to_string());
     state.activity.push(ActivityEntry::new(
         ActionType::CacheHit,
         package_name.to_string(),
         crate::registry_type::RegistryType::Npm,
         "CACHE",
+        &source,
     ));
     state
         .audit
@@ -1077,11 +1089,17 @@ async fn finish_tarball_response(
 
     state.metrics.record_download("npm");
     state.metrics.record_cache_miss("npm");
+    let source = crate::sources::source_name_for_upstream(
+        &state.config,
+        crate::registry_type::RegistryType::Npm,
+        origin_url,
+    );
     state.activity.push(ActivityEntry::new(
         ActionType::ProxyFetch,
         package_name.to_string(),
         crate::registry_type::RegistryType::Npm,
         "PROXY",
+        &source,
     ));
     state
         .audit
@@ -4059,6 +4077,7 @@ async fn handle_publish(
         package_name,
         crate::registry_type::RegistryType::Npm,
         "LOCAL",
+        "local",
     ));
     state.repo_index.invalidate("npm");
 

@@ -429,11 +429,20 @@ async fn sparse_index(
         if let Some(ref data) = upstream_copy {
             state.metrics.record_download("cargo");
             state.metrics.record_cache_hit("cargo");
+            let source = crate::sources::source_name_for_cache(
+                &state.storage,
+                &state.config,
+                crate::registry_type::RegistryType::Cargo,
+                &copy_key,
+            )
+            .await
+            .unwrap_or_else(|| "local".to_string());
             state.activity.push(ActivityEntry::new(
                 ActionType::CacheHit,
                 crate_name.to_string(),
                 crate::registry_type::RegistryType::Cargo,
                 "CACHE",
+                &source,
             ));
             return sparse_index_conditional(data.to_vec(), &headers);
         }
@@ -461,11 +470,20 @@ async fn sparse_index(
             ) {
                 state.metrics.record_download("cargo");
                 state.metrics.record_cache_hit("cargo");
+                let source = crate::sources::source_name_for_cache(
+                    &state.storage,
+                    &state.config,
+                    crate::registry_type::RegistryType::Cargo,
+                    &copy_key,
+                )
+                .await
+                .unwrap_or_else(|| "local".to_string());
                 state.activity.push(ActivityEntry::new(
                     ActionType::CacheHit,
                     crate_name.to_string(),
                     crate::registry_type::RegistryType::Cargo,
                     "CACHE",
+                    &source,
                 ));
                 return sparse_index_conditional(data.to_vec(), &headers);
             }
@@ -560,11 +578,20 @@ async fn sparse_index(
         if let Some(ref data) = upstream_copy {
             state.metrics.record_download("cargo");
             state.metrics.record_cache_hit("cargo");
+            let source = crate::sources::source_name_for_cache(
+                &state.storage,
+                &state.config,
+                crate::registry_type::RegistryType::Cargo,
+                &copy_key,
+            )
+            .await
+            .unwrap_or_else(|| "local".to_string());
             state.activity.push(ActivityEntry::new(
                 ActionType::CacheHit,
                 crate_name.to_string(),
                 crate::registry_type::RegistryType::Cargo,
                 "CACHE",
+                &source,
             ));
             return sparse_index_conditional(data.to_vec(), &headers);
         }
@@ -669,11 +696,17 @@ async fn sparse_index(
     if let Some((winner_url, data)) = fetched {
         state.metrics.record_download("cargo");
         state.metrics.record_cache_miss("cargo");
+        let source = crate::sources::source_name_for_upstream(
+            &state.config,
+            crate::registry_type::RegistryType::Cargo,
+            &winner_url,
+        );
         state.activity.push(ActivityEntry::new(
             ActionType::ProxyFetch,
             crate_name.to_string(),
             crate::registry_type::RegistryType::Cargo,
             "PROXY",
+            &source,
         ));
         state
             .audit
@@ -946,11 +979,20 @@ async fn serve_cargo_cached_crate(
     }
     state.metrics.record_download("cargo");
     state.metrics.record_cache_hit("cargo");
+    let source = crate::sources::source_name_for_cache(
+        &state.storage,
+        &state.config,
+        crate::registry_type::RegistryType::Cargo,
+        key,
+    )
+    .await
+    .unwrap_or_else(|| "local".to_string());
     state.activity.push(ActivityEntry::new(
         ActionType::Pull,
         format!("{crate_name}@{version}"),
         crate::registry_type::RegistryType::Cargo,
         "LOCAL",
+        &source,
     ));
     state
         .audit
@@ -1350,11 +1392,17 @@ async fn download(
                 );
                 state.metrics.record_download("cargo");
                 state.metrics.record_cache_miss("cargo");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::Cargo,
+                    proxy_url,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::Pull,
                     format!("{}@{}", crate_name, version),
                     crate::registry_type::RegistryType::Cargo,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -1665,6 +1713,7 @@ async fn publish(
         artifact,
         crate::registry_type::RegistryType::Cargo,
         "LOCAL",
+        "local",
     ));
     state.repo_index.invalidate("cargo");
 

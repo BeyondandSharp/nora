@@ -458,6 +458,9 @@ pub fn sidebar_dark_with_registries(
         })
         .collect();
 
+    let stats_icon = r#"<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>"#;
+    let stats_html = render_nav_item("stats", "/ui/stats", t.nav_stats, stats_icon, true);
+
     let registries_html: String = nav_items
         .iter()
         .filter(|(id, _, _, _, _)| *id != "dashboard")
@@ -549,6 +552,7 @@ pub fn sidebar_dark_with_registries(
                 {}
                 {}
                 {}
+                {}
             </nav>
             <div class="px-4 py-4 border-t border-slate-700">
                 <div class="text-xs text-slate-400">
@@ -558,6 +562,7 @@ pub fn sidebar_dark_with_registries(
         </div>
     "#,
         dashboard_html,
+        stats_html,
         registries_section,
         admin_section,
         crate::version()
@@ -850,6 +855,7 @@ pub fn render_activity_row(
     artifact: &str,
     registry: &str,
     source: &str,
+    source_name: &str,
 ) -> String {
     let action_color = match action {
         "PULL" => "text-blue-400",
@@ -867,6 +873,7 @@ pub fn render_activity_row(
             <td class="px-4 py-2 text-slate-300 font-mono text-xs">{}</td>
             <td class="px-4 py-2 text-slate-400">{}</td>
             <td class="px-4 py-2 text-slate-500">{}</td>
+            <td class="px-4 py-2 text-slate-300 font-mono text-xs">{}</td>
         </tr>
         "##,
         html_escape(timestamp),
@@ -874,7 +881,8 @@ pub fn render_activity_row(
         html_escape(action),
         html_escape(artifact),
         html_escape(registry),
-        html_escape(source)
+        html_escape(source),
+        html_escape(source_name)
     )
 }
 
@@ -896,6 +904,7 @@ pub fn render_activity_log(rows: &str, t: &Translations) -> String {
                             <th class="px-4 py-2">{}</th>
                             <th class="px-4 py-2">{}</th>
                             <th class="px-4 py-2">{}</th>
+                            <th class="px-4 py-2">{}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -912,6 +921,7 @@ pub fn render_activity_log(rows: &str, t: &Translations) -> String {
         t.artifact,
         t.registry,
         t.source,
+        t.upstream_name,
         rows
     )
 }

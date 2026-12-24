@@ -198,8 +198,21 @@ async fn metadata_fresh(state: &AppState, metadata_ttl: i64, key: &str) -> bool 
 
 /// Record a repo proxy pull in the same metrics, activity and audit streams the other
 /// read-only proxies write.
-fn record_repo_pull(state: &AppState, spec: &PullThroughSpec, display: &str, cache_hit: bool) {
-    repo_pin::record_repo_pull(state, spec.registry, spec.rt, display, cache_hit);
+fn record_repo_pull(
+    state: &AppState,
+    spec: &PullThroughSpec,
+    display: &str,
+    cache_hit: bool,
+    source_name: &str,
+) {
+    repo_pin::record_repo_pull(
+        state,
+        spec.registry,
+        spec.rt,
+        display,
+        cache_hit,
+        source_name,
+    );
 }
 
 fn ranked_repo_file<'a>(
@@ -224,6 +237,11 @@ fn ranked_repo_file<'a>(
             .upstream_429_retryable
             .then_some(upstream.url.as_str()),
         breaker_upstream: Some(upstream.url.as_str()),
+        source_name: crate::sources::source_name_for_upstream(
+            &state.config,
+            spec.rt,
+            &upstream.url,
+        ),
     }
 }
 
@@ -318,7 +336,11 @@ async fn proxy_metadata(
     let cached = state.storage.get(&key).await.ok();
     if let Some(data) = &cached {
         if metadata_fresh(state, settings.metadata_ttl, &key).await {
-            record_repo_pull(state, spec, &label, true);
+            let source =
+                crate::sources::source_name_for_cache(&state.storage, &state.config, spec.rt, &key)
+                    .await
+                    .unwrap_or_else(|| "local".to_string());
+            record_repo_pull(state, spec, &label, true, &source);
             return ServedMetadata::Current(data.clone()).response(ctype);
         }
     }
@@ -394,7 +416,9 @@ async fn proxy_metadata(
                     crate::registry::write_validators(&state.storage, &key, &validators).await;
                     repo_pin::record_origin_if_changed(&state.storage, &key, &upstream.url).await;
                 }
-                record_repo_pull(state, spec, &label, true);
+                let source =
+                    crate::sources::source_name_for_upstream(&state.config, spec.rt, &upstream.url);
+                record_repo_pull(state, spec, &label, true, &source);
                 return ServedMetadata::Current(data).response(ctype);
             }
             Ok(Revalidation::Modified { body, validators }) => {
@@ -420,7 +444,9 @@ async fn proxy_metadata(
                         }
                     }
                 }
-                record_repo_pull(state, spec, &label, false);
+                let source =
+                    crate::sources::source_name_for_upstream(&state.config, spec.rt, &upstream.url);
+                record_repo_pull(state, spec, &label, false, &source);
                 return ServedMetadata::Current(data).response(ctype);
             }
             Err(crate::registry::ProxyError::Refused) => {

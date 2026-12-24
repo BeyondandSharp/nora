@@ -107,6 +107,8 @@ pub(crate) struct UpstreamEntry {
     pub ignore_version: bool,
     pub explicit: bool,
     pub extra: Value,
+    /// Share of the repository's activity events (since restart) this source served, percent.
+    pub share_percent: f64,
 }
 
 /// A list of upstreams: the one flat list of a format, or one repository of rpm/deb.
@@ -152,6 +154,9 @@ pub(crate) struct UpstreamSource {
     pub upstream_index: Option<usize>,
     /// Format-specific fields (npm scopes/auth_bearer_env, docker prefix/namespace/...).
     pub extra: Value,
+    /// Share of the registry's (or, for Docker, the repository's) activity events this source
+    /// served, percent.
+    pub share_percent: f64,
 }
 
 /// One package_sources rule as the panel shows it.
@@ -2195,6 +2200,7 @@ fn build_entry(
         ignore_version: entry.ignore_version,
         explicit: entry.explicit,
         extra: upstream_extra(format, entry),
+        share_percent: 0.0,
     }
 }
 
@@ -2344,6 +2350,7 @@ fn build_source_view(
             explicit: false,
             upstream_index: None,
             extra: Value::Object(Map::new()),
+            share_percent: 0.0,
         };
     }
     let has_credential = entry.is_some_and(|entry| {
@@ -2360,6 +2367,7 @@ fn build_source_view(
         extra: entry
             .map(|entry| upstream_extra(format, entry))
             .unwrap_or_else(|| Value::Object(Map::new())),
+        share_percent: 0.0,
     }
 }
 
@@ -2402,7 +2410,7 @@ pub(crate) fn upstreams_view(
     } else {
         Vec::new()
     };
-    let sources: Vec<UpstreamSource> = if supported && !is_repo_map(format) {
+    let mut sources: Vec<UpstreamSource> = if supported && !is_repo_map(format) {
         crate::sources::sources_for_config(entries_config, format)
             .into_iter()
             .map(|source| {
@@ -2429,7 +2437,7 @@ pub(crate) fn upstreams_view(
     } else {
         Vec::new()
     };
-    let groups = if !supported {
+    let mut groups = if !supported {
         Vec::new()
     } else if is_repo_map(format) {
         let repo_sources = crate::sources::sources_for_config(entries_config, format);
@@ -2458,6 +2466,67 @@ pub(crate) fn upstreams_view(
     } else {
         Vec::new()
     };
+    // Activity shares (since restart): per registry for flat formats, per repository for the
+    // repository-routed formats, and for Docker per prefix group (the local source belongs to
+    // the default repository).
+    let counts = state.activity.source_counts(format.as_str());
+    let share = |count: u64, total: u64| -> f64 {
+        if total == 0 {
+            0.0
+        } else {
+            count as f64 / total as f64 * 100.0
+        }
+    };
+    if format == RegistryType::Docker {
+        let prefix_of = |source: &UpstreamSource| -> Option<String> {
+            if source.local {
+                return None;
+            }
+            source
+                .extra
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|prefix| !prefix.is_empty())
+                .map(str::to_string)
+        };
+        let mut keys: Vec<Option<String>> = Vec::new();
+        for source in &sources {
+            let key = prefix_of(source);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        for key in keys {
+            let total: u64 = sources
+                .iter()
+                .filter(|source| prefix_of(source) == key)
+                .map(|source| counts.get(&source.name).copied().unwrap_or(0))
+                .sum();
+            for source in sources.iter_mut().filter(|source| prefix_of(source) == key) {
+                source.share_percent = share(counts.get(&source.name).copied().unwrap_or(0), total);
+            }
+        }
+    } else if is_repo_map(format) {
+        for group in groups.iter_mut() {
+            let total: u64 = group
+                .entries
+                .iter()
+                .map(|entry| counts.get(&entry.name).copied().unwrap_or(0))
+                .sum();
+            for entry in group.entries.iter_mut() {
+                entry.share_percent = share(counts.get(&entry.name).copied().unwrap_or(0), total);
+            }
+        }
+    } else {
+        let total: u64 = sources
+            .iter()
+            .map(|source| counts.get(&source.name).copied().unwrap_or(0))
+            .sum();
+        for source in sources.iter_mut() {
+            source.share_percent = share(counts.get(&source.name).copied().unwrap_or(0), total);
+        }
+    }
     Ok(UpstreamsView {
         format: format.as_str().to_string(),
         supported,

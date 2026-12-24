@@ -144,7 +144,7 @@ fn forbidden_response(lang: Lang) -> Response {
     (StatusCode::FORBIDDEN, Html(body)).into_response()
 }
 
-fn admin_error(
+pub(super) fn admin_error(
     state: &AppState,
     role: Option<&Extension<AuthenticatedRole>>,
     lang: Lang,
@@ -1745,6 +1745,14 @@ fn compact_badge(class: &str, text: &str) -> String {
     )
 }
 
+/// The activity share of a source, shown right after its name in the upstream panel.
+fn share_badge(percent: f64) -> String {
+    format!(
+        r##"<span class="shrink-0 px-1.5 py-0.5 text-xs font-medium rounded bg-slate-700 text-blue-400">{:.1}%</span>"##,
+        percent
+    )
+}
+
 fn credential_badge(has_credentials: bool, t: &Translations) -> String {
     if has_credentials {
         compact_badge(
@@ -2523,6 +2531,7 @@ fn render_upstream_panel(
                         r##"<div class="upstream-entry flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-index="{index}" data-source-name="{name}">
                             <div class="flex min-w-0 flex-1 items-center gap-2">
                                 <span class="shrink-0 text-sm font-semibold text-slate-200">{name}</span>
+                                {share}
                                 <span class="min-w-0 truncate font-mono text-xs text-slate-400" title="{url}">{url}</span>
                                 <span class="flex shrink-0 items-center gap-1">{credential}{flags}</span>
                             </div>
@@ -2530,6 +2539,7 @@ fn render_upstream_panel(
                         </div>"##,
                         index = entry.index,
                         name = html_escape(&entry.name),
+                        share = share_badge(entry.share_percent),
                         url = html_escape(&entry.url),
                         credential = credential,
                         flags = flags,
@@ -2746,6 +2756,7 @@ fn render_upstream_panel(
                         r##"<div class="upstream-entry source-entry flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-source-name="{name}" data-local="{local}">
                             <div class="flex min-w-0 flex-1 items-center gap-2">
                                 <span class="shrink-0 text-sm font-semibold text-slate-200">{name}</span>
+                                {share}
                                 {local_badge}
                                 {url_html}
                                 <span class="flex shrink-0 items-center gap-1">{credential}{flags}</span>
@@ -2753,6 +2764,7 @@ fn render_upstream_panel(
                             <div class="flex shrink-0 items-center gap-1">{edit_button}</div>
                         </div>"##,
                         name = html_escape(&source.name),
+                        share = share_badge(source.share_percent),
                         local = source.local,
                         local_badge = local_badge,
                         url_html = url_html,
@@ -2878,6 +2890,7 @@ fn render_upstream_panel(
                     r##"<div class="upstream-entry source-entry flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-800/60 border border-slate-700 rounded-lg" data-source-name="{name}" data-local="{local}">
                         <div class="flex min-w-0 flex-1 items-center gap-2">
                             <span class="shrink-0 text-sm font-semibold text-slate-200">{name}</span>
+                            {share}
                             {local_badge}
                             {url_html}
                             <span class="flex shrink-0 items-center gap-1">{credential}{flags}</span>
@@ -2885,6 +2898,7 @@ fn render_upstream_panel(
                         <div class="flex shrink-0 items-center gap-1">{edit_button}</div>
                     </div>"##,
                     name = html_escape(&source.name),
+                    share = share_badge(source.share_percent),
                     local = source.local,
                     local_badge = local_badge,
                     url_html = url_html,

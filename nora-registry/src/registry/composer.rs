@@ -2567,11 +2567,20 @@ async fn download_dist(
         {
             return response;
         }
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Composer,
+            &key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             display,
             RegistryType::Composer,
             "CACHE",
+            &source,
         ));
         state
             .audit
@@ -2691,11 +2700,14 @@ async fn download_dist(
     state.repo_index.invalidate(REGISTRY);
     state.metrics.record_download(REGISTRY);
     state.metrics.record_cache_miss(REGISTRY);
+    let source =
+        crate::sources::source_name_for_upstream(&state.config, RegistryType::Composer, up.url());
     state.activity.push(ActivityEntry::new(
         ActionType::ProxyFetch,
         display,
         RegistryType::Composer,
         "PROXY",
+        &source,
     ));
     state
         .audit
@@ -2888,6 +2900,7 @@ async fn hosted_dist(
         format!("{name}@{version}"),
         RegistryType::Composer,
         "LOCAL",
+        "local",
     ));
     state
         .audit
@@ -3309,6 +3322,7 @@ async fn upload(
         format!("{name}@{version}"),
         RegistryType::Composer,
         "LOCAL",
+        "local",
     ));
     state.repo_index.invalidate(REGISTRY);
 

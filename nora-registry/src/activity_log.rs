@@ -5,6 +5,7 @@ use crate::datetime::UtcTime;
 use crate::registry_type::RegistryType;
 use parking_lot::RwLock;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use utoipa::ToSchema;
 
@@ -37,16 +38,27 @@ pub struct ActivityEntry {
     pub artifact: String,
     pub registry: String,
     pub source: String, // "LOCAL", "PROXY", "CACHE"
+    /// The configured source the artifact came from: an upstream source's name (the one that
+    /// served a proxy fetch, or that a cached object's provenance names) or "local" for the
+    /// built-in local source.
+    pub source_name: String,
 }
 
 impl ActivityEntry {
-    pub fn new(action: ActionType, artifact: String, registry: RegistryType, source: &str) -> Self {
+    pub fn new(
+        action: ActionType,
+        artifact: String,
+        registry: RegistryType,
+        source: &str,
+        source_name: &str,
+    ) -> Self {
         Self {
             timestamp: UtcTime::now(),
             action,
             artifact,
             registry: registry.as_str().to_string(),
             source: source.to_string(),
+            source_name: source_name.to_string(),
         }
     }
 }
@@ -55,6 +67,8 @@ impl ActivityEntry {
 pub struct ActivityLog {
     entries: RwLock<VecDeque<ActivityEntry>>,
     max_entries: usize,
+    /// Events counted per (registry, source name) since start, never trimmed with `entries`.
+    source_counts: RwLock<HashMap<(String, String), u64>>,
 }
 
 impl ActivityLog {
@@ -62,6 +76,7 @@ impl ActivityLog {
         Self {
             entries: RwLock::new(VecDeque::with_capacity(max)),
             max_entries: max,
+            source_counts: RwLock::new(HashMap::new()),
         }
     }
 
@@ -71,7 +86,23 @@ impl ActivityLog {
         if entries.len() >= self.max_entries {
             entries.pop_front();
         }
+        if !entry.source_name.is_empty() {
+            let mut counts = self.source_counts.write();
+            *counts
+                .entry((entry.registry.clone(), entry.source_name.clone()))
+                .or_insert(0) += 1;
+        }
         entries.push_back(entry);
+    }
+
+    /// Events counted for each source name of `registry` since start.
+    pub fn source_counts(&self, registry: &str) -> HashMap<String, u64> {
+        self.source_counts
+            .read()
+            .iter()
+            .filter(|((counted_registry, _), _)| counted_registry == registry)
+            .map(|((_, name), count)| (name.clone(), *count))
+            .collect()
     }
 
     /// Get the most recent N entries (newest first)
@@ -128,11 +159,13 @@ mod tests {
             "nginx:latest".to_string(),
             crate::registry_type::RegistryType::Docker,
             "LOCAL",
+            "local",
         );
         assert_eq!(entry.action, ActionType::Pull);
         assert_eq!(entry.artifact, "nginx:latest");
         assert_eq!(entry.registry, "docker");
         assert_eq!(entry.source, "LOCAL");
+        assert_eq!(entry.source_name, "local");
     }
 
     /// The JSON the dashboard and `/api/ui/dashboard` serve, as NORA 1.4.5 wrote it (#1282;
@@ -144,11 +177,12 @@ mod tests {
             "nginx:latest".to_string(),
             crate::registry_type::RegistryType::Docker,
             "LOCAL",
+            "local",
         );
         entry.timestamp = UtcTime::from_unix(1_700_000_000, 120_000_000).unwrap();
         assert_eq!(
             serde_json::to_string(&entry).unwrap(),
-            r#"{"timestamp":"2023-11-14T22:13:20.120Z","action":"Pull","artifact":"nginx:latest","registry":"docker","source":"LOCAL"}"#
+            r#"{"timestamp":"2023-11-14T22:13:20.120Z","action":"Pull","artifact":"nginx:latest","registry":"docker","source":"LOCAL","source_name":"local"}"#
         );
     }
 
@@ -163,6 +197,7 @@ mod tests {
             "test:v1".to_string(),
             crate::registry_type::RegistryType::Docker,
             "LOCAL",
+            "local",
         ));
         assert!(!log.is_empty());
         assert_eq!(log.len(), 1);
@@ -177,6 +212,7 @@ mod tests {
                 format!("image:{}", i),
                 crate::registry_type::RegistryType::Docker,
                 "LOCAL",
+                "local",
             ));
         }
 
@@ -197,6 +233,7 @@ mod tests {
                 format!("pkg:{}", i),
                 crate::registry_type::RegistryType::Npm,
                 "PROXY",
+                "huawei",
             ));
         }
 
@@ -214,6 +251,7 @@ mod tests {
                 format!("item:{}", i),
                 crate::registry_type::RegistryType::Cargo,
                 "CACHE",
+                "rsproxy",
             ));
         }
 
@@ -233,6 +271,7 @@ mod tests {
             "one".to_string(),
             crate::registry_type::RegistryType::Maven,
             "LOCAL",
+            "local",
         ));
 
         let recent = log.recent(100);
@@ -250,8 +289,27 @@ mod tests {
                 format!("x:{}", i),
                 crate::registry_type::RegistryType::Docker,
                 "LOCAL",
+                "local",
             ));
         }
         assert_eq!(log.len(), 50);
+    }
+
+    #[test]
+    fn source_counts_accumulate_past_the_entry_capacity() {
+        let log = ActivityLog::new(2);
+        for i in 0..5 {
+            log.push(ActivityEntry::new(
+                ActionType::ProxyFetch,
+                format!("pkg:{}", i),
+                crate::registry_type::RegistryType::Npm,
+                "PROXY",
+                if i % 2 == 0 { "huawei" } else { "aliyun" },
+            ));
+        }
+        let counts = log.source_counts("npm");
+        assert_eq!(counts.get("huawei"), Some(&3));
+        assert_eq!(counts.get("aliyun"), Some(&2));
+        assert!(log.source_counts("pypi").is_empty());
     }
 }

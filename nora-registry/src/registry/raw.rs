@@ -236,6 +236,7 @@ async fn download(
                 path,
                 crate::registry_type::RegistryType::Raw,
                 "LOCAL",
+                "local",
             ));
             state
                 .audit
@@ -548,6 +549,7 @@ async fn upload(
                 path,
                 crate::registry_type::RegistryType::Raw,
                 "LOCAL",
+                "local",
             ));
             state.repo_index.invalidate("raw");
             StatusCode::OK.into_response()
@@ -600,6 +602,7 @@ async fn do_overwrite(
                 path.to_string(),
                 crate::registry_type::RegistryType::Raw,
                 "LOCAL",
+                "local",
             ));
             state
                 .audit

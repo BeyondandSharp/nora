@@ -171,11 +171,20 @@ async fn handle(
 
             state.metrics.record_download("go");
             state.metrics.record_cache_hit("go");
+            let source = crate::sources::source_name_for_cache(
+                &state.storage,
+                &state.config,
+                RegistryType::Go,
+                &storage_key,
+            )
+            .await
+            .unwrap_or_else(|| "local".to_string());
             state.activity.push(ActivityEntry::new(
                 ActionType::CacheHit,
                 format_artifact(&module_encoded, &file),
                 crate::registry_type::RegistryType::Go,
                 "CACHE",
+                &source,
             ));
             // Quarantine only the .zip module archive (the artifact). The
             // .info/.mod/@v/list/@latest endpoints serve metadata — never gate them.
@@ -456,11 +465,17 @@ async fn handle(
 
                 state.metrics.record_download("go");
                 state.metrics.record_cache_miss("go");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::Go,
+                    proxy_url,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     format_artifact(&module_encoded, &file),
                     crate::registry_type::RegistryType::Go,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit

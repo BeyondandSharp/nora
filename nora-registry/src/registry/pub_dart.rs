@@ -706,11 +706,20 @@ async fn download_archive(
 
         state.metrics.record_download("pub");
         state.metrics.record_cache_hit("pub");
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::PubDart,
+            &key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::Pull,
             format!("{}@{}", package, version),
             crate::registry_type::RegistryType::PubDart,
             "LOCAL",
+            &source,
         ));
         state
             .audit
@@ -790,11 +799,17 @@ async fn download_archive(
 
                 state.metrics.record_download("pub");
                 state.metrics.record_cache_miss("pub");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    RegistryType::PubDart,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::Pull,
                     format!("{}@{}", package, version),
                     crate::registry_type::RegistryType::PubDart,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit

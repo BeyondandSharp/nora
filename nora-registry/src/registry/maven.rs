@@ -879,11 +879,20 @@ async fn download(
 
             state.metrics.record_download("maven");
             state.metrics.record_cache_hit("maven");
+            let source = crate::sources::source_name_for_cache(
+                &state.storage,
+                &state.config,
+                crate::registry_type::RegistryType::Maven,
+                &key,
+            )
+            .await
+            .unwrap_or_else(|| "local".to_string());
             state.activity.push(ActivityEntry::new(
                 ActionType::CacheHit,
                 artifact_name.clone(),
                 crate::registry_type::RegistryType::Maven,
                 "CACHE",
+                &source,
             ));
             state
                 .audit
@@ -1195,11 +1204,17 @@ async fn download(
                 }
                 state.metrics.record_download("maven");
                 state.metrics.record_cache_miss("maven");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::Maven,
+                    proxy.url(),
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     artifact_name,
                     crate::registry_type::RegistryType::Maven,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -1480,6 +1495,7 @@ async fn upload(
                 artifact_name,
                 crate::registry_type::RegistryType::Maven,
                 "LOCAL",
+                "local",
             ));
             state.repo_index.invalidate("maven");
 
@@ -1556,6 +1572,7 @@ async fn upload(
                     artifact_name,
                     crate::registry_type::RegistryType::Maven,
                     "LOCAL",
+                    "local",
                 ));
                 state.repo_index.invalidate("maven");
                 StatusCode::CREATED.into_response()

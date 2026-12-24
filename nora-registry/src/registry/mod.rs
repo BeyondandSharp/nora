@@ -1332,6 +1332,8 @@ pub(crate) struct RepoProxyFile<'a> {
     /// multi-upstream path, where every candidate reports to a breaker of its own and its
     /// `429` window is its own too. `None` keeps the format's breaker, as before.
     pub(crate) breaker_upstream: Option<&'a str>,
+    /// The configured source name of the upstream this file is fetched from.
+    pub(crate) source_name: String,
 }
 
 pub(crate) enum ServedMetadata {
@@ -1484,7 +1486,7 @@ impl RepoProxyFile<'_> {
 
     pub(crate) async fn immutable_metadata(self, sha256: Option<&repo_pin::Sha256Hex>) -> Response {
         if let Ok(data) = self.state.storage.get(&self.key).await {
-            self.record(RepoPull::CacheHit);
+            self.record(RepoPull::CacheHit, &self.source_name);
             return metadata_response(self.content_type, data);
         }
         match self.fetch().await {
@@ -1493,7 +1495,7 @@ impl RepoProxyFile<'_> {
                 StatusCode::BAD_GATEWAY.into_response()
             }
             Ok(data) => {
-                self.record(RepoPull::ProxyFetch);
+                self.record(RepoPull::ProxyFetch, &self.source_name);
                 if self.breaker_upstream.is_some() {
                     // The ranked path records where the bytes came from, which waits for the write.
                     if !crate::skip_cache_write(&self.key)
@@ -1527,13 +1529,13 @@ impl RepoProxyFile<'_> {
         if let Some(data) = &cached {
             let modified = state.storage.stat(&self.key).await.map(|m| m.modified);
             if crate::cache_ttl::mutable_ref_fresh(true, ttl, modified) {
-                self.record(RepoPull::CacheHit);
+                self.record(RepoPull::CacheHit, &self.source_name);
                 return Ok(ServedMetadata::Current(data.clone()));
             }
         }
         match self.fetch().await {
             Ok(data) => {
-                self.record(RepoPull::ProxyFetch);
+                self.record(RepoPull::ProxyFetch, &self.source_name);
                 if self.breaker_upstream.is_some() {
                     // The ranked path records where the bytes came from, which waits for the write.
                     if !crate::skip_cache_write(&self.key)
@@ -1563,7 +1565,7 @@ impl RepoProxyFile<'_> {
     /// with: a caller that walks several upstreams tells a 404 from a failure that way.
     pub(crate) async fn package_outcome(self, max_file_size: u64) -> Result<Response, ProxyError> {
         if let Ok(stored) = self.state.storage.get_reader(&self.key).await {
-            self.record(RepoPull::CacheHit);
+            self.record(RepoPull::CacheHit, &self.source_name);
             return Ok(self.serve_stored(stored, "cache").await);
         }
         let filled = match self.fill(max_file_size).await {
@@ -1576,7 +1578,7 @@ impl RepoProxyFile<'_> {
                 self.record_ranked_origin().await;
                 match self.state.storage.get_reader(&self.key).await {
                     Ok(stored) => {
-                        self.record(RepoPull::ProxyFetch);
+                        self.record(RepoPull::ProxyFetch, &self.source_name);
                         self.serve_stored(stored, &self.url).await
                     }
                     Err(e) => {
@@ -1586,7 +1588,7 @@ impl RepoProxyFile<'_> {
                 }
             }
             Filled::Unstored(spooled) => {
-                self.record(RepoPull::ProxyFetch);
+                self.record(RepoPull::ProxyFetch, &self.source_name);
                 self.serve_spooled(&spooled).await
             }
             Filled::Refused(Refusal::TooLarge) => {
@@ -1607,7 +1609,7 @@ impl RepoProxyFile<'_> {
         }
     }
 
-    fn record(&self, pull: RepoPull) {
+    fn record(&self, pull: RepoPull, source_name: &str) {
         use crate::activity_log::{ActionType, ActivityEntry};
         let (action, source, audit) = match pull {
             RepoPull::CacheHit => {
@@ -1625,6 +1627,7 @@ impl RepoProxyFile<'_> {
             self.display.clone(),
             self.rt,
             source,
+            source_name,
         ));
         self.state.audit.log(crate::audit::AuditEntry::new(
             audit,
@@ -1789,7 +1792,7 @@ impl RepoProxyFile<'_> {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         tracing::error!(registry = self.registry, key = %self.key, error = ?e, "Failed to create upstream package temp file, serving the package from the upstream, not stored");
-        self.record(RepoPull::ProxyFetch);
+        self.record(RepoPull::ProxyFetch, &self.source_name);
         let length = response.content_length();
         let mut sent: u64 = 0;
         // Not stored, so there is no pin to check the bytes against: the open-world sink.

@@ -277,6 +277,11 @@ async fn provider_versions(
                     format!("{}/{}", ns, ptype),
                     crate::registry_type::RegistryType::Terraform,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Terraform,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit
@@ -450,6 +455,11 @@ async fn provider_download_meta(
                     artifact,
                     crate::registry_type::RegistryType::Terraform,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Terraform,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit
@@ -563,11 +573,20 @@ async fn provider_download_binary(
         };
         state.metrics.record_download("terraform");
         state.metrics.record_cache_hit("terraform");
+        let source_name = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Terraform,
+            &storage_key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
         state.activity.push(ActivityEntry::new(
             ActionType::CacheHit,
             path.clone(),
             crate::registry_type::RegistryType::Terraform,
             "CACHE",
+            &source_name,
         ));
         let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
             state.config.curation.terraform.quarantine.as_ref().or(state
@@ -675,6 +694,11 @@ async fn provider_download_binary(
                     path.clone(),
                     crate::registry_type::RegistryType::Terraform,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Terraform,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit
@@ -821,6 +845,11 @@ async fn module_versions(
                     format!("{}/{}/{}", ns, name, provider),
                     crate::registry_type::RegistryType::Terraform,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Terraform,
+                        up.url(),
+                    ),
                 ));
                 state
                     .audit
@@ -978,6 +1007,11 @@ async fn module_download(
         format!("{}/{}/{} v{}", ns, name, provider, ver),
         crate::registry_type::RegistryType::Terraform,
         "PROXY",
+        &crate::sources::source_name_for_upstream(
+            &state.config,
+            RegistryType::Terraform,
+            winner_up.url(),
+        ),
     ));
 
     // An archive source goes through NORA (air-gap safe); anything else is the
@@ -1232,6 +1266,11 @@ async fn module_source_download(
                     format!("{}/{}/{} v{}", ns, name, provider, ver),
                     crate::registry_type::RegistryType::Terraform,
                     "PROXY",
+                    &crate::sources::source_name_for_upstream(
+                        &state.config,
+                        RegistryType::Terraform,
+                        origin_up.url(),
+                    ),
                 ));
 
                 if let Err(e) = state.storage.put(&storage_key, &bytes).await {

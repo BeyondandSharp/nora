@@ -62,6 +62,12 @@ pub struct Translations {
     pub stat_cache_hit: &'static str,
     pub stat_storage: &'static str,
     pub stats_since_restart: &'static str,
+    pub nav_stats: &'static str,
+    pub stats_title: &'static str,
+    pub stats_subtitle: &'static str,
+    pub stats_events: &'static str,
+    pub stats_share: &'static str,
+    pub stats_none: &'static str,
 
     // Registry cards
     pub active: &'static str,
@@ -348,6 +354,12 @@ pub static TRANSLATIONS_EN: Translations = Translations {
     stat_cache_hit: "Cache Hit",
     stat_storage: "Storage",
     stats_since_restart: "since restart",
+    nav_stats: "Statistics",
+    stats_title: "Source statistics",
+    stats_subtitle: "Share of each source per registry and repository, since restart",
+    stats_events: "Events",
+    stats_share: "Share",
+    stats_none: "No source statistics yet",
 
     // Registry cards
     active: "ACTIVE",
@@ -623,6 +635,12 @@ pub static TRANSLATIONS_RU: Translations = Translations {
     stat_cache_hit: "Кэш",
     stat_storage: "Хранилище",
     stats_since_restart: "с момента перезапуска",
+    nav_stats: "Статистика",
+    stats_title: "Статистика источников",
+    stats_subtitle: "Доля каждого источника по реестрам и репозиториям с момента перезапуска",
+    stats_events: "События",
+    stats_share: "Доля",
+    stats_none: "Статистики источников пока нет",
 
     // Registry cards
     active: "АКТИВЕН",
@@ -898,6 +916,12 @@ pub static TRANSLATIONS_ZH: Translations = Translations {
     stat_cache_hit: "缓存命中",
     stat_storage: "存储",
     stats_since_restart: "自重启以来",
+    nav_stats: "统计",
+    stats_title: "源统计",
+    stats_subtitle: "各注册表和仓库中各源的活动占比（自重启以来）",
+    stats_events: "活动数",
+    stats_share: "占比",
+    stats_none: "暂无源统计",
 
     // Registry cards
     active: "活跃",

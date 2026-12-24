@@ -873,6 +873,7 @@ async fn upload(
         format!("{repo}/{nevra}"),
         crate::registry_type::RegistryType::Rpm,
         "LOCAL",
+        "local",
     ));
     state.repo_index.invalidate("rpm");
 
@@ -928,6 +929,11 @@ fn proxy_file<'a>(
         content_type: content_type(path),
         rate_limited_upstream: state.config.rpm.upstream_429_retryable.then(|| entry.url()),
         breaker_upstream: None,
+        source_name: crate::sources::source_name_for_upstream(
+            &state.config,
+            RegistryType::Rpm,
+            entry.url(),
+        ),
     })
 }
 
@@ -1311,6 +1317,11 @@ fn ranked_repo_file<'a>(
             .upstream_429_retryable
             .then_some(upstream.url.as_str()),
         breaker_upstream: Some(upstream.url.as_str()),
+        source_name: crate::sources::source_name_for_upstream(
+            &state.config,
+            RegistryType::Rpm,
+            &upstream.url,
+        ),
     }
 }
 
@@ -1351,7 +1362,20 @@ async fn ranked_repomd(
         let modified = state.storage.stat(&key).await.map(|meta| meta.modified);
         if crate::cache_ttl::mutable_ref_fresh(true, state.config.rpm.metadata_ttl, modified) {
             let origin = crate::registry::recorded_origin_url(&state.storage, &key).await;
-            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, true);
+            let source = match origin.as_deref() {
+                Some(url) => {
+                    crate::sources::source_name_for_upstream(&state.config, RegistryType::Rpm, url)
+                }
+                None => "local".to_string(),
+            };
+            repo_pin::record_repo_pull(
+                state,
+                "rpm",
+                RegistryType::Rpm,
+                &display_name,
+                true,
+                &source,
+            );
             return repo_pin::keep(
                 &state.storage,
                 "rpm",
@@ -1382,7 +1406,16 @@ async fn ranked_repomd(
         Ok((data, index)) => {
             let origin = upstreams[index].url.as_str();
             repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), false).await;
-            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, false);
+            let source =
+                crate::sources::source_name_for_upstream(&state.config, RegistryType::Rpm, origin);
+            repo_pin::record_repo_pull(
+                state,
+                "rpm",
+                RegistryType::Rpm,
+                &display_name,
+                false,
+                &source,
+            );
             repo_pin::keep(
                 &state.storage,
                 "rpm",
@@ -1438,7 +1471,22 @@ async fn ranked_mutable_metadata(
     if let Some(data) = &cached {
         let modified = state.storage.stat(&key).await.map(|meta| meta.modified);
         if crate::cache_ttl::mutable_ref_fresh(true, state.config.rpm.metadata_ttl, modified) {
-            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, true);
+            let source = crate::sources::source_name_for_cache(
+                &state.storage,
+                &state.config,
+                RegistryType::Rpm,
+                &key,
+            )
+            .await
+            .unwrap_or_else(|| "local".to_string());
+            repo_pin::record_repo_pull(
+                state,
+                "rpm",
+                RegistryType::Rpm,
+                &display_name,
+                true,
+                &source,
+            );
             return crate::registry::ServedMetadata::Current(data.clone())
                 .response(content_type(path));
         }
@@ -1462,7 +1510,16 @@ async fn ranked_mutable_metadata(
         Ok((data, index)) => {
             let origin = upstreams[index].url.as_str();
             repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), false).await;
-            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, false);
+            let source =
+                crate::sources::source_name_for_upstream(&state.config, RegistryType::Rpm, origin);
+            repo_pin::record_repo_pull(
+                state,
+                "rpm",
+                RegistryType::Rpm,
+                &display_name,
+                false,
+                &source,
+            );
             crate::registry::ServedMetadata::Current(data).response(content_type(path))
         }
         Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
@@ -1498,7 +1555,22 @@ async fn ranked_immutable_metadata(
     let key = package_key(repo, path);
     let display_name = format!("{repo}/{path}");
     if let Ok(data) = state.storage.get(&key).await {
-        repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, true);
+        let source = crate::sources::source_name_for_cache(
+            &state.storage,
+            &state.config,
+            RegistryType::Rpm,
+            &key,
+        )
+        .await
+        .unwrap_or_else(|| "local".to_string());
+        repo_pin::record_repo_pull(
+            state,
+            "rpm",
+            RegistryType::Rpm,
+            &display_name,
+            true,
+            &source,
+        );
         return crate::registry::ServedMetadata::Current(data).response(content_type(path));
     }
     let order = match rpm_order_preferring_path_origin(state, repo, path, upstreams).await {
@@ -1520,7 +1592,16 @@ async fn ranked_immutable_metadata(
         Ok((data, index)) => {
             let origin = upstreams[index].url.as_str();
             repo_pin::cache_served(state, "rpm", &key, &data, Some(origin), true).await;
-            repo_pin::record_repo_pull(state, "rpm", RegistryType::Rpm, &display_name, false);
+            let source =
+                crate::sources::source_name_for_upstream(&state.config, RegistryType::Rpm, origin);
+            repo_pin::record_repo_pull(
+                state,
+                "rpm",
+                RegistryType::Rpm,
+                &display_name,
+                false,
+                &source,
+            );
             crate::registry::ServedMetadata::Current(data).response(content_type(path))
         }
         Err(repo_pin::RankedFetchFailure::Refused) => crate::upstream_client::refused_response(),
@@ -1890,6 +1971,7 @@ async fn download(
                 format!("{repo}/{path}"),
                 crate::registry_type::RegistryType::Rpm,
                 "LOCAL",
+                "local",
             ));
             use nora_registry::verified::{verified_body, GateOutcome};
             let data = match outcome {

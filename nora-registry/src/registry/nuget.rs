@@ -423,6 +423,7 @@ async fn service_index(State(state): State<AppState>) -> Response {
         "service-index".to_string(),
         crate::registry_type::RegistryType::Nuget,
         "LOCAL",
+        "local",
     ));
 
     with_json(index.into_bytes())
@@ -526,11 +527,17 @@ async fn search_query(
             };
             state.metrics.record_download("nuget");
             state.metrics.record_cache_miss("nuget");
+            let source = crate::sources::source_name_for_upstream(
+                &state.config,
+                crate::registry_type::RegistryType::Nuget,
+                &state.config.nuget.search_service,
+            );
             state.activity.push(ActivityEntry::new(
                 ActionType::ProxyFetch,
                 format!("search?{}", qs.chars().take(50).collect::<String>()),
                 crate::registry_type::RegistryType::Nuget,
                 "PROXY",
+                &source,
             ));
             with_json(merged)
         }
@@ -714,11 +721,17 @@ async fn autocomplete_query(
         Ok(merged) => {
             state.metrics.record_download("nuget");
             state.metrics.record_cache_miss("nuget");
+            let source = crate::sources::source_name_for_upstream(
+                &state.config,
+                crate::registry_type::RegistryType::Nuget,
+                &state.config.nuget.autocomplete,
+            );
             state.activity.push(ActivityEntry::new(
                 ActionType::ProxyFetch,
                 format!("autocomplete?{}", qs.chars().take(50).collect::<String>()),
                 crate::registry_type::RegistryType::Nuget,
                 "PROXY",
+                &source,
             ));
             with_json(merged)
         }
@@ -960,11 +973,17 @@ async fn registration_index(
             Ok(Revalidation::Modified { body, validators }) => {
                 state.metrics.record_download("nuget");
                 state.metrics.record_cache_miss("nuget");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::Nuget,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     id_lower.clone(),
                     crate::registry_type::RegistryType::Nuget,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -1157,11 +1176,17 @@ async fn registration_page(
             Ok(text) => {
                 state.metrics.record_download("nuget");
                 state.metrics.record_cache_miss("nuget");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::Nuget,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     format!("{}/page/{}/{}", id_lower, lower, upper),
                     crate::registry_type::RegistryType::Nuget,
                     "PROXY",
+                    &source,
                 ));
 
                 // Before the cache write below replaces the copy (#1146): see the registration index.
@@ -1386,11 +1411,17 @@ async fn version_list(state: AppState, id: &str) -> Response {
             Ok(Revalidation::Modified { body, validators }) => {
                 state.metrics.record_download("nuget");
                 state.metrics.record_cache_miss("nuget");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::Nuget,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     format!("{}/versions", id_lower),
                     crate::registry_type::RegistryType::Nuget,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -1545,11 +1576,20 @@ async fn serve_cached_flatcontainer(
 
     state.metrics.record_download("nuget");
     state.metrics.record_cache_hit("nuget");
+    let source = crate::sources::source_name_for_cache(
+        &state.storage,
+        &state.config,
+        crate::registry_type::RegistryType::Nuget,
+        storage_key,
+    )
+    .await
+    .unwrap_or_else(|| "local".to_string());
     state.activity.push(ActivityEntry::new(
         ActionType::CacheHit,
         format!("{}/{}", id_lower, filename),
         crate::registry_type::RegistryType::Nuget,
         "CACHE",
+        &source,
     ));
 
     // Track last download time for .nupkg files — of proxied packages only: a hosted one writes
@@ -1899,11 +1939,17 @@ async fn flatcontainer_download(
                 }
                 state.metrics.record_download("nuget");
                 state.metrics.record_cache_miss("nuget");
+                let source = crate::sources::source_name_for_upstream(
+                    &state.config,
+                    crate::registry_type::RegistryType::Nuget,
+                    &up.base,
+                );
                 state.activity.push(ActivityEntry::new(
                     ActionType::ProxyFetch,
                     format!("{}/{}", id_lower, filename),
                     crate::registry_type::RegistryType::Nuget,
                     "PROXY",
+                    &source,
                 ));
                 state
                     .audit
@@ -5070,6 +5116,7 @@ impl Answer<'_> {
                     artifact.to_string(),
                     RegistryType::Nuget,
                     "LOCAL",
+                    "local",
                 ));
             }
         } else {
