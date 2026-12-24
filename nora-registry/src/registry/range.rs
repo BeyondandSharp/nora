@@ -105,7 +105,7 @@ fn byte_range_core(
 /// discharged at verification time, not at runtime. (Verified GREEN in-crate,
 /// 17/17 checks in ~0.3s.)
 ///
-/// Run: `make kani`, or `cargo kani -p nora-registry` (CI: `.github/workflows/kani.yml`).
+/// Run: `make kani`, or `cargo kani -p nora-registry` (on demand; not part of the release pipeline).
 /// Compiled only under `--cfg kani`; invisible to the normal build/clippy/test.
 #[cfg(kani)]
 #[kani::proof]

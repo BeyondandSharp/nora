@@ -19,7 +19,7 @@ docker run -d -p 4000:4000 -v nora-data:/data getnora/nora:latest
 Open [http://localhost:4000/ui/](http://localhost:4000/ui/): the registry is ready.
 
 <p align="center">
-  <img src=".github/assets/dashboard.png" alt="NORA dashboard" width="960" />
+  <img src="assets/dashboard.png" alt="NORA dashboard" width="960" />
 </p>
 
 ## Why NORA

@@ -1001,7 +1001,7 @@ mod panic_strategy_tests {
 
     /// The manifests, Cargo configs, Dockerfiles, CI workflows, release hooks and
     /// Makefile of the workspace. Forgejo reads `.forgejo/workflows` (the
-    /// action-template entries); `.github/workflows` is still scanned when present.
+    /// action-template entries); there is no `.github` directory.
     fn build_inputs(root: &Path) -> Vec<PathBuf> {
         let mut files = vec![
             root.join("Cargo.toml"),
@@ -1013,7 +1013,6 @@ mod panic_strategy_tests {
         for (dir, hooks) in [
             (root.to_path_buf(), false),
             (root.join(".forgejo/workflows"), false),
-            (root.join(".github/workflows"), false),
             (root.join(".forgejo/release"), true),
         ] {
             let Ok(entries) = std::fs::read_dir(&dir) else {

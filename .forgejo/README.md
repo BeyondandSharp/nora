@@ -4,8 +4,8 @@ The CI is installed from `BeyondandSharp/action-template` as frozen entries;
 updates happen in the template repository, not here.
 
 - `.forgejo/workflows/` — entry workflows (release tag/manual/delete/promote,
-  docker tag/manual/promote). Forgejo reads `.forgejo/workflows` and ignores
-  `.github/workflows`.
+  docker tag/manual/promote). Forgejo reads `.forgejo/workflows`; the old
+  `.github` directory and its GitHub Actions workflows were removed.
 - `.forgejo/release/preflight.sh` — checks the tag equals the repository-root
   `VERSION` file and that HEAD is the tagged commit.
 - `.forgejo/release/prepare.sh` — builds the source archive and (when a Rust
