@@ -297,6 +297,7 @@ mod tests {
     use axum::http::{Method, StatusCode};
 
     fn configure(c: &mut Config) {
+        c.server.dashboard_show_upstreams = true;
         c.cargo.enabled = true;
         c.cargo.proxies = vec![
             ProxyEntry::Full(Proxy {
@@ -516,40 +517,87 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn registry_upstream_panels_show_each_sources_share() {
+    async fn dashboard_mount_points_show_each_sources_share() {
         let _lock = crate::test_env::env_lock();
         let ctx = create_test_context_with_config(configure);
         seed(&ctx);
-        // Flat format: the panel on the Cargo page and its HTMX fragment carry the share after
-        // each source name.
+        // JSON: every mount point carries each source's share in config order.
+        let (status, json) = get(&ctx, "/api/ui/dashboard", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mounts = value["mount_points"].as_array().unwrap();
+        let mount = |name: &str| mounts.iter().find(|m| m["registry"] == name).unwrap();
+        let cargo = mount("Cargo");
+        assert_eq!(
+            cargo["proxy_upstreams"],
+            serde_json::json!(["https://fast.example", "https://slow.example"])
+        );
+        assert_eq!(
+            cargo["proxy_upstream_shares"],
+            serde_json::json!([50.0, 25.0])
+        );
+        let deb = mount("Debian");
+        let deb_repos = deb["repositories"].as_array().unwrap();
+        let debian = deb_repos.iter().find(|r| r["name"] == "debian").unwrap();
+        assert_eq!(debian["proxy_upstream_shares"], serde_json::json!([100.0]));
+        let ubuntu = deb_repos.iter().find(|r| r["name"] == "ubuntu").unwrap();
+        assert_eq!(
+            ubuntu["proxy_upstream_shares"],
+            serde_json::json!([25.0, 75.0])
+        );
+        let docker = mount("Docker");
+        let docker_repos = docker["repositories"].as_array().unwrap();
+        let hub = docker_repos
+            .iter()
+            .find(|r| r["name"] == "Docker Hub")
+            .unwrap();
+        assert_eq!(
+            hub["proxy_upstream_shares"],
+            serde_json::json!([25.0, 75.0])
+        );
+        let ghcr = docker_repos.iter().find(|r| r["name"] == "ghcr").unwrap();
+        assert_eq!(ghcr["proxy_upstream_shares"], serde_json::json!([100.0]));
+
+        // The dashboard's mount points table shows the percentage after each source.
+        let (status, html) = get(&ctx, "/ui/?lang=en", None).await;
+        assert_eq!(status, StatusCode::OK);
+        for expected in [
+            r#"https://fast.example <span class="text-xs font-medium text-blue-400">50.0%</span>"#,
+            r#"https://slow.example <span class="text-xs font-medium text-blue-400">25.0%</span>"#,
+            r#"https://deb-one.example/debian <span class="text-xs font-medium text-blue-400">100.0%</span>"#,
+            r#"https://ubuntu-one.example/ubuntu <span class="text-xs font-medium text-blue-400">25.0%</span>"#,
+            r#"https://ubuntu-two.example/ubuntu <span class="text-xs font-medium text-blue-400">75.0%</span>"#,
+            r#"https://hub-fast.example <span class="text-xs font-medium text-blue-400">25.0%</span>"#,
+            r#"https://hub-slow.example <span class="text-xs font-medium text-blue-400">75.0%</span>"#,
+            r#"https://ghcr-fast.example <span class="text-xs font-medium text-blue-400">100.0%</span>"#,
+        ] {
+            assert!(html.contains(expected), "mount table missing {expected}");
+        }
+
+        // The registry pages' source configuration panels do not carry the share.
         let (status, cargo) = get(&ctx, "/ui/cargo?lang=en", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             cargo.contains(r#"data-source-name="fast""#),
             "fast source row"
         );
-        assert!(cargo.contains(">50.0%<"), "fast share in the cargo panel");
-        assert!(
-            cargo.contains(">25.0%<"),
-            "slow/local share in the cargo panel"
-        );
+        assert!(!cargo.contains(">50.0%<"), "no share in the cargo panel");
         let (status, fragment) = get(&ctx, "/api/ui/upstreams/cargo?lang=en", None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(fragment.contains(">50.0%<"), "share in the htmx fragment");
-        // Repository-routed format: shares are within each repository group.
+        assert!(
+            !fragment.contains(">50.0%<"),
+            "no share in the htmx fragment"
+        );
         let (status, deb) = get(&ctx, "/ui/deb?lang=en", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(deb.contains(r#"data-repo-name="debian""#));
-        assert!(deb.contains(">100.0%<"));
         assert!(deb.contains(r#"data-repo-name="ubuntu""#));
-        assert!(deb.contains(">75.0%<"), "u-two share within ubuntu");
-        assert!(deb.contains(">25.0%<"), "u-one share within ubuntu");
-        // Docker: shares are within the prefix repository.
+        assert!(!deb.contains(">100.0%<"), "no share in the deb panel");
         let (status, docker) = get(&ctx, "/ui/docker?lang=en", None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(docker.contains(r#"data-source-name="hub-fast""#));
         assert!(docker.contains(r#"data-source-name="ghcr-fast""#));
-        assert!(docker.contains(">100.0%<"), "ghcr-fast share in ghcr");
+        assert!(!docker.contains(">100.0%<"), "no share in the docker panel");
     }
 
     #[tokio::test]

@@ -741,30 +741,45 @@ pub fn render_mount_points_table(
 ) -> String {
     let mut rows = String::new();
     for mount_point in mount_points {
-        let entries: Vec<(&str, &str, &[String], bool)> = if mount_point.repositories.is_empty() {
-            vec![(
-                "",
-                mount_point.mount_path.as_str(),
-                mount_point.proxy_upstreams.as_slice(),
-                mount_point.proxy_hidden,
-            )]
-        } else {
-            mount_point
-                .repositories
+        let entries: Vec<(&str, &str, &[String], &[f64], bool)> =
+            if mount_point.repositories.is_empty() {
+                vec![(
+                    "",
+                    mount_point.mount_path.as_str(),
+                    mount_point.proxy_upstreams.as_slice(),
+                    mount_point.proxy_upstream_shares.as_slice(),
+                    mount_point.proxy_hidden,
+                )]
+            } else {
+                mount_point
+                    .repositories
+                    .iter()
+                    .map(|repo| {
+                        (
+                            repo.name.as_str(),
+                            repo.mount_path.as_str(),
+                            repo.proxy_upstreams.as_slice(),
+                            repo.proxy_upstream_shares.as_slice(),
+                            repo.proxy_hidden,
+                        )
+                    })
+                    .collect()
+            };
+        let multi = entries.len() > 1;
+        for (position, (repository, mount_path, upstreams, shares, hidden)) in
+            entries.iter().enumerate()
+        {
+            let mut shown: Vec<String> = upstreams
                 .iter()
-                .map(|repo| {
-                    (
-                        repo.name.as_str(),
-                        repo.mount_path.as_str(),
-                        repo.proxy_upstreams.as_slice(),
-                        repo.proxy_hidden,
+                .enumerate()
+                .map(|(index, upstream)| {
+                    let share = shares.get(index).copied().unwrap_or(0.0);
+                    format!(
+                        r#"{} <span class="text-xs font-medium text-blue-400">{share:.1}%</span>"#,
+                        html_escape(upstream)
                     )
                 })
-                .collect()
-        };
-        let multi = entries.len() > 1;
-        for (position, (repository, mount_path, upstreams, hidden)) in entries.iter().enumerate() {
-            let mut shown: Vec<String> = upstreams.iter().map(|u| html_escape(u)).collect();
+                .collect();
             if *hidden {
                 let label = if can_sign_in {
                     t.proxy_hidden_sign_in

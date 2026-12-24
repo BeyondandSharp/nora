@@ -171,6 +171,10 @@ pub struct MountPoint {
     pub mount_path: String,
     /// The upstream addresses, for a caller NORA knows; credentials an address carries are cut.
     pub proxy_upstreams: Vec<String>,
+    /// The share of the registry's activity events each `proxy_upstreams` entry served since
+    /// restart, percent, in the same order.
+    #[serde(default)]
+    pub proxy_upstream_shares: Vec<f64>,
     /// The registry has upstreams the caller is not shown: `proxy_upstreams` is empty for them.
     pub proxy_hidden: bool,
     /// Named repositories of a repository-routed format (Docker prefixes, rpm/deb/apk/openwrt repos).
@@ -187,6 +191,10 @@ pub struct RepositoryMount {
     /// Client path of this repository: `/v2/{prefix}/`, `/deb/{repo}/`, `/rpm/{repo}/`, `/apk/{repo}/`, `/openwrt/{repo}/`.
     pub mount_path: String,
     pub proxy_upstreams: Vec<String>,
+    /// The share of this repository's activity events each `proxy_upstreams` entry served
+    /// since restart, percent, in the same order.
+    #[serde(default)]
+    pub proxy_upstream_shares: Vec<f64>,
     pub proxy_hidden: bool,
 }
 
@@ -239,19 +247,35 @@ fn shown_address(url: &str) -> Option<String> {
     crate::url_userinfo::for_dashboard(url).map(std::borrow::Cow::into_owned)
 }
 
-/// The addresses to show for `configured`, and whether any stay hidden: unauthenticated
-/// callers with the setting off see none; an address the parser cannot read stays hidden.
-fn shown_addresses(configured: &[String], show: bool) -> (Vec<String>, bool) {
-    let shown: Vec<String> = if show {
-        configured
-            .iter()
-            .filter_map(|url| shown_address(url))
-            .collect()
+/// The percentage of `total` activity events `count` is; zero before any event.
+fn share_percent(count: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
     } else {
-        Vec::new()
-    };
+        count as f64 / total as f64 * 100.0
+    }
+}
+
+/// The addresses to show for `configured`, their matching shares, and whether any address
+/// stays hidden: unauthenticated callers with the setting off see none; an address the parser
+/// cannot read stays hidden.
+fn shown_addresses(
+    configured: &[String],
+    shares: &[f64],
+    show: bool,
+) -> (Vec<String>, Vec<f64>, bool) {
+    let mut shown: Vec<String> = Vec::new();
+    let mut shown_shares: Vec<f64> = Vec::new();
+    if show {
+        for (index, url) in configured.iter().enumerate() {
+            if let Some(address) = shown_address(url) {
+                shown.push(address);
+                shown_shares.push(shares.get(index).copied().unwrap_or(0.0));
+            }
+        }
+    }
     let hidden = shown.len() < configured.len();
-    (shown, hidden)
+    (shown, shown_shares, hidden)
 }
 
 /// The repositories of a repository-routed format in display order, with their client
@@ -259,12 +283,32 @@ fn shown_addresses(configured: &[String], show: bool) -> (Vec<String>, bool) {
 fn repository_mounts(
     config: &crate::config::Config,
     reg: crate::registry_type::RegistryType,
+    counts: &HashMap<String, u64>,
     show: bool,
 ) -> Vec<RepositoryMount> {
     use crate::registry_type::RegistryType;
     let base = reg.mount_point();
-    let mount = |name: &str, urls: Vec<String>| {
-        let (proxy_upstreams, proxy_hidden) = shown_addresses(&urls, show);
+    let mount = |name: &str, urls: Vec<String>, include_local: bool| {
+        let names: Vec<String> = urls
+            .iter()
+            .map(|url| crate::sources::source_name_for_upstream(config, reg, url))
+            .collect();
+        let mut total: u64 = names
+            .iter()
+            .map(|name| counts.get(name).copied().unwrap_or(0))
+            .sum();
+        if include_local {
+            total += counts
+                .get(crate::sources::LOCAL_SOURCE_NAME)
+                .copied()
+                .unwrap_or(0);
+        }
+        let shares: Vec<f64> = names
+            .iter()
+            .map(|name| share_percent(counts.get(name).copied().unwrap_or(0), total))
+            .collect();
+        let (proxy_upstreams, proxy_upstream_shares, proxy_hidden) =
+            shown_addresses(&urls, &shares, show);
         let mount_path = if matches!(reg, RegistryType::Docker) && name == "Docker Hub" {
             base.to_string()
         } else {
@@ -274,6 +318,7 @@ fn repository_mounts(
             name: name.to_string(),
             mount_path,
             proxy_upstreams,
+            proxy_upstream_shares,
             proxy_hidden,
         }
     };
@@ -298,7 +343,10 @@ fn repository_mounts(
             }
             groups
                 .into_iter()
-                .map(|(name, urls)| mount(&name, urls))
+                .map(|(name, urls)| {
+                    let include_local = name == "Docker Hub";
+                    mount(&name, urls, include_local)
+                })
                 .collect()
         }
         RegistryType::Deb => config
@@ -313,6 +361,7 @@ fn repository_mounts(
                         .into_iter()
                         .map(|e| e.url.to_string())
                         .collect(),
+                    false,
                 )
             })
             .collect(),
@@ -328,6 +377,7 @@ fn repository_mounts(
                         .into_iter()
                         .map(|e| e.url.to_string())
                         .collect(),
+                    false,
                 )
             })
             .collect(),
@@ -343,6 +393,7 @@ fn repository_mounts(
                         .into_iter()
                         .map(|e| e.url.to_string())
                         .collect(),
+                    false,
                 )
             })
             .collect(),
@@ -358,6 +409,7 @@ fn repository_mounts(
                         .into_iter()
                         .map(|e| e.url.to_string())
                         .collect(),
+                    false,
                 )
             })
             .collect(),
@@ -400,16 +452,30 @@ pub async fn build_dashboard_response(state: &AppState, authenticated: bool) -> 
         });
 
         let configured = state.config.upstream_urls_of(*reg);
+        let counts = state.activity.source_counts(name);
+        let total: u64 = crate::sources::sources_for_config(&state.config, *reg)
+            .iter()
+            .map(|source| counts.get(&source.name).copied().unwrap_or(0))
+            .sum();
+        let shares: Vec<f64> = configured
+            .iter()
+            .map(|url| {
+                let source = crate::sources::source_name_for_upstream(&state.config, *reg, url);
+                share_percent(counts.get(&source).copied().unwrap_or(0), total)
+            })
+            .collect();
         // A caller NORA does not know sees no address; a known one sees each address the
         // client parser reads, and an address it cannot read stays hidden.
         let show_upstreams = authenticated || state.config.server.dashboard_show_upstreams;
-        let (proxy_upstreams, proxy_hidden) = shown_addresses(&configured, show_upstreams);
-        let repositories = repository_mounts(&state.config, *reg, show_upstreams);
+        let (proxy_upstreams, proxy_upstream_shares, proxy_hidden) =
+            shown_addresses(&configured, &shares, show_upstreams);
+        let repositories = repository_mounts(&state.config, *reg, &counts, show_upstreams);
 
         mount_points.push(MountPoint {
             registry: reg.display_name().to_string(),
             mount_path: reg.mount_point().to_string(),
             proxy_upstreams,
+            proxy_upstream_shares,
             proxy_hidden,
             repositories,
         });
