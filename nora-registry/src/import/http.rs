@@ -272,7 +272,7 @@ pub fn build_import_client(
     // builder replicates its user-agent/CA handling and adds no_proxy + the
     // DNS-pinning resolver + per-hop redirect guard on top.
     let mut builder = reqwest::ClientBuilder::new() // nosemgrep: reqwest-client-bypass
-        .user_agent(crate::USER_AGENT)
+        .user_agent(crate::user_agent())
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
         // CRITICAL: no_proxy. The DNS-pinning [`GuardedResolver`] is authoritative

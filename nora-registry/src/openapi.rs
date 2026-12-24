@@ -24,7 +24,7 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Nora",
-        version = "1.4.15",
+        version = crate::version(),
         description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, Alpine/APK, OpenWrt (opkg), CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")

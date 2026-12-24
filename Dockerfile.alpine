@@ -3,12 +3,17 @@
 # Multi-stage build for NORA artifact registry.
 # Compiles inside Alpine — musl version always matches runtime.
 #
+# This is the Alpine variant: the final stage (the default target) is the
+# Alpine runtime image; `deploy/Dockerfile.redos` and `deploy/Dockerfile.astra`
+# build the certified-OS variants from a pre-built binary. The version is read
+# from the repository-root VERSION file at compile time (no version lives here).
+#
 # Usage:
-#   docker build .                                             # Alpine (default)
-#   docker build --target redos .                              # RED OS
-#   docker build --target astra .                              # Astra Linux SE
-#   docker buildx build --target binary --output type=local,dest=out .      # amd64 binary
-#   docker buildx build --target binary-arm64 --output type=local,dest=out .  # arm64 binary (cross-compiled)
+#   docker build -f Dockerfile.alpine .                                        # Alpine (default)
+#   docker build -f Dockerfile.alpine --target redos .                         # RED OS
+#   docker build -f Dockerfile.alpine --target astra .                         # Astra Linux SE
+#   docker buildx build -f Dockerfile.alpine --target binary --output type=local,dest=out .      # amd64 binary
+#   docker buildx build -f Dockerfile.alpine --target binary-arm64 --output type=local,dest=out .  # arm64 binary (cross-compiled)
 #
 
 # ── Build ──────────────────────────────────────────────────────────────────
@@ -22,7 +27,7 @@ WORKDIR /build
 # exact channel, so the release binary is reproducible regardless of the base
 # image's bundled rustc.
 COPY rust-toolchain.toml ./
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock VERSION ./
 COPY nora-registry/ nora-registry/
 # The fuzz member's manifest and targets (not its corpus, see .dockerignore) keep
 # the workspace intact so --locked holds; `-p nora-registry` never builds them.
@@ -66,7 +71,7 @@ WORKDIR /build
 COPY rust-toolchain.toml ./
 RUN rustup target add aarch64-unknown-linux-musl
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock VERSION ./
 COPY nora-registry/ nora-registry/
 COPY fuzz/ fuzz/
 

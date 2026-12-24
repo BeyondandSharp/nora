@@ -141,7 +141,7 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
 
     // Add metadata.json
     let metadata = BackupMetadata {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: crate::version().to_string(),
         created_at: UtcTime::now(),
         artifact_count,
         total_bytes,

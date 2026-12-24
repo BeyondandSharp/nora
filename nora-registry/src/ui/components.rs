@@ -3,9 +3,6 @@
 
 use super::i18n::{get_translations, Lang, Translations};
 
-/// Application version from Cargo.toml
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 /// Enabled-registry set for the sidebar nav — immutable process config, set once
 /// at startup via [`set_enabled_registries`]. The sole reader is [`layout_dark`],
 /// which hands it to the sidebar filter so the nav lists exactly the enabled
@@ -560,7 +557,10 @@ pub fn sidebar_dark_with_registries(
             </div>
         </div>
     "#,
-        dashboard_html, registries_section, admin_section, VERSION
+        dashboard_html,
+        registries_section,
+        admin_section,
+        crate::version()
     )
 }
 

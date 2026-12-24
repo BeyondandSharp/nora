@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # test-pre-commit-check.sh — self-test for scripts/pre-commit-check.sh.
 #
-# The version check guards every commit and release tag. It must hold on the BSD
-# userland of macOS (no `grep -P`, #1155), and a version it cannot read is a named
-# failure, not the script stopping on its own error.
+# The version gate guards every commit and release tag: the version lives only in
+# the root VERSION file and every other place inherits it (or keeps the 0.0.0
+# placeholder; OpenAPI reads it through crate::version()). It must hold on the BSD userland of macOS (no `grep -P`, #1155),
+# and a version it cannot read is a named failure, not the script stopping on
+# its own error.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,19 +25,25 @@ SHIM
 chmod +x "$TMP/bsd/grep"
 export REAL_GREP="$(command -v grep)"
 
-layout() { # cargo-version, openapi-line, lock-version (empty = no entry)
+layout() { # version-file, cargo-version, openapi-line, lock-version (empty = no entry)
     rm -rf "$TMP/repo"; mkdir -p "$TMP/repo/scripts" "$TMP/repo/nora-registry/src"
     cp "$ROOT/scripts/pre-commit-check.sh" "$TMP/repo/scripts/"
-    printf '[workspace.package]\nversion = "%s"\n' "$1" > "$TMP/repo/Cargo.toml"
-    printf '#[openapi(\n    info(\n        title = "NORA",\n%s\n    )\n)]\n' "$2" > "$TMP/repo/nora-registry/src/openapi.rs"
+    [ -n "$1" ] && printf '%s\n' "$1" > "$TMP/repo/VERSION"
+    printf '[workspace.package]\nversion = "%s"\n' "$2" > "$TMP/repo/Cargo.toml"
+    printf '#[openapi(\n    info(\n        title = "NORA",\n%s\n    )\n)]\n' "$3" > "$TMP/repo/nora-registry/src/openapi.rs"
     printf '[[package]]\nname = "nora-registry-ext"\nversion = "0.0.1"\n\n' > "$TMP/repo/Cargo.lock"
-    [ -n "$3" ] && printf '[[package]]\nname = "nora-registry"\nversion = "%s"\n' "$3" >> "$TMP/repo/Cargo.lock"
+    [ -n "$4" ] && printf '[[package]]\nname = "nora-registry"\nversion = "%s"\n' "$4" >> "$TMP/repo/Cargo.lock"
     return 0
 }
 
-check() { # expected-rc, description, [path-prefix]
+check() { # expected-rc, description, [path-prefix], [tag]
     local rc=0
-    (cd "$TMP/repo" && PATH="${3:-}$PATH" bash scripts/pre-commit-check.sh) >"$TMP/out" 2>&1 || rc=$?
+    local tag="${4:-}"
+    if [ -n "$tag" ]; then
+        (cd "$TMP/repo" && PATH="${3:-}$PATH" bash scripts/pre-commit-check.sh "$tag") >"$TMP/out" 2>&1 || rc=$?
+    else
+        (cd "$TMP/repo" && PATH="${3:-}$PATH" bash scripts/pre-commit-check.sh) >"$TMP/out" 2>&1 || rc=$?
+    fi
     # A refusal names what failed; a script that stops on its own error says nothing.
     if [ "$rc" = "$1" ] && { [ "$1" = 0 ] || grep -q '^FAIL: ' "$TMP/out"; }; then
         echo "  OK: $2"
@@ -44,18 +52,29 @@ check() { # expected-rc, description, [path-prefix]
     fi
 }
 
+CONFIG='        version = crate::version(),'
 for env in "" "$TMP/bsd:"; do
     name=${env:+without GNU grep}; name=${name:-with GNU grep}
-    layout 1.4.0 '        version = "1.4.0",' 1.4.0
-    check 0 "$name: matching versions pass" "$env"
-    layout 1.4.0 '        version = "1.3.9",' 1.4.0
-    check 1 "$name: another OpenAPI version fails" "$env"
-    layout 1.4.0 '        description = "no version here",' 1.4.0
-    check 1 "$name: an OpenAPI file without a version fails" "$env"
-    layout 1.4.0 '        version = "1.4.0",' 1.3.9
-    check 1 "$name: another Cargo.lock version fails" "$env"
-    layout 1.4.0 '        version = "1.4.0",' ''
+    layout 0.1.0 0.0.0 "$CONFIG" 0.0.0
+    check 0 "$name: VERSION + placeholder inherit chain passes" "$env"
+    layout 0.1.0 0.0.0 "$CONFIG" 0.0.0 "0.1.0"
+    check 0 "$name: matching tag passes" "$env" "0.1.0"
+    layout 0.1.0 0.0.0 "$CONFIG" 0.0.0 "0.1.1"
+    check 1 "$name: another tag fails" "$env" "0.1.1"
+    layout 0.1.0 0.0.0 '        version = "9.9.9",' 0.0.0
+    check 1 "$name: a hard-coded OpenAPI version fails" "$env"
+    layout 0.1.0 0.0.0 '        description = "no version here",' 0.0.0
+    check 1 "$name: an OpenAPI file without the env version fails" "$env"
+    layout 0.1.0 0.0.0 "$CONFIG" 9.9.9
+    check 1 "$name: a Cargo.lock with a real version fails" "$env"
+    layout 0.1.0 0.0.0 "$CONFIG" ''
     check 1 "$name: a Cargo.lock without nora-registry fails" "$env"
+    layout 0.1.0 9.9.9 "$CONFIG" 0.0.0
+    check 1 "$name: a Cargo.toml with a real version fails" "$env"
+    layout '' 0.0.0 "$CONFIG" 0.0.0
+    check 1 "$name: a missing VERSION fails" "$env"
+    layout 'not-a-version' 0.0.0 "$CONFIG" 0.0.0
+    check 1 "$name: a non-semver VERSION fails" "$env"
 done
 
 # The shim is a real BSD-grep stand-in: it refuses -P and passes everything else.

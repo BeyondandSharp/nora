@@ -93,7 +93,7 @@ services:
     image: nora:local
     build:
       context: ../..
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.alpine
     depends_on:
       rustfs-init:
         condition: service_completed_successfully
@@ -115,7 +115,7 @@ services:
     image: nora:local
     build:
       context: ../..
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.alpine
     depends_on:
       seaweedfs-init:
         condition: service_completed_successfully
@@ -135,7 +135,7 @@ services:
     image: nora:local
     build:
       context: ../..
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.alpine
     depends_on:
       garage-init:
         condition: service_completed_successfully

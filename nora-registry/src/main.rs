@@ -87,6 +87,13 @@ mod url_userinfo;
 mod validation;
 mod version_order;
 
+/// Application version: the single source is the repository-root `VERSION` file,
+/// embedded at compile time. Nothing else sets the version (Cargo.toml keeps a
+/// placeholder, OpenAPI/binary/health/UI all call this).
+pub(crate) fn version() -> &'static str {
+    include_str!("../../VERSION").trim()
+}
+
 #[cfg(test)]
 mod test_env;
 #[cfg(test)]
@@ -121,7 +128,7 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Parser)]
-#[command(name = "nora", version, about = "Multi-protocol artifact registry")]
+#[command(name = "nora", version = crate::version(), about = "Multi-protocol artifact registry")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -713,9 +720,10 @@ fn log_outbound_proxy() {
     }
 }
 
-/// User-Agent sent by all outbound HTTP clients. Compile-time `&'static str`
-/// via `concat!`/`env!` — no per-call heap allocation.
-const USER_AGENT: &str = concat!("nora/", env!("CARGO_PKG_VERSION"));
+/// User-Agent sent by all outbound HTTP clients: `nora/<VERSION>`.
+fn user_agent() -> String {
+    format!("nora/{}", crate::version())
+}
 
 /// Build HTTP client with optional custom CA certificate support.
 ///
@@ -761,7 +769,7 @@ fn http_client_builder(
     redirect: reqwest::redirect::Policy,
 ) -> reqwest::ClientBuilder {
     let mut builder = reqwest::ClientBuilder::new()
-        .user_agent(USER_AGENT)
+        .user_agent(user_agent())
         .redirect(redirect);
 
     if let Some(t) = timeout {
@@ -991,7 +999,9 @@ mod panic_strategy_tests {
             .collect()
     }
 
-    /// The manifests, Cargo configs, Dockerfiles, workflows and Makefile of the workspace.
+    /// The manifests, Cargo configs, Dockerfiles, CI workflows, release hooks and
+    /// Makefile of the workspace. Forgejo reads `.forgejo/workflows` (the
+    /// action-template entries); `.github/workflows` is still scanned when present.
     fn build_inputs(root: &Path) -> Vec<PathBuf> {
         let mut files = vec![
             root.join("Cargo.toml"),
@@ -1000,13 +1010,25 @@ mod panic_strategy_tests {
             root.join(".cargo/config"),
             root.join("Makefile"),
         ];
-        for dir in [root.to_path_buf(), root.join(".github/workflows")] {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        for (dir, hooks) in [
+            (root.to_path_buf(), false),
+            (root.join(".forgejo/workflows"), false),
+            (root.join(".github/workflows"), false),
+            (root.join(".forgejo/release"), true),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("Dockerfile")
-                    || name.ends_with(".yml")
-                    || name.ends_with(".yaml")
-                {
+                let wanted = if hooks {
+                    name.ends_with(".sh")
+                } else {
+                    name.starts_with("Dockerfile")
+                        || name.ends_with(".yml")
+                        || name.ends_with(".yaml")
+                };
+                if wanted {
                     files.push(entry.path());
                 }
             }
@@ -1019,7 +1041,9 @@ mod panic_strategy_tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let inputs = build_inputs(root);
         assert!(
-            inputs.iter().any(|f| f.ends_with("Dockerfile")),
+            inputs.iter().any(|f| f
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("Dockerfile"))),
             "the release Dockerfile is among the inputs read"
         );
         for file in inputs {
@@ -1044,10 +1068,10 @@ mod panic_strategy_tests {
         on
     }
 
-    /// Lines of the build inputs that may pass `--all-features`: cargo-deny's check, which
-    /// builds nothing.
-    const ALL_FEATURES_ALLOWED: &[(&str, &str)] =
-        &[(".github/workflows/ci.yml", "arguments: --all-features")];
+    /// Lines of the build inputs that may pass `--all-features`. The old GitHub
+    /// Actions CI ran cargo-deny with `--all-features` there; the current CI
+    /// (`.forgejo/workflows`, action-template entries) runs no build with it.
+    const ALL_FEATURES_ALLOWED: &[(&str, &str)] = &[];
 
     /// The `/__fi/` panic routes are in no shipped build: neither the default features nor any
     /// other feature turn it on, however indirectly; no build file names it, and none builds
@@ -1252,8 +1276,9 @@ mod panic_strategy_tests {
             assert!(text.lines().any(|l| l.trim() == *line), "{file}: {line}");
             assert!(inputs.contains(&root.join(file)), "{file}");
         }
-        assert!(inputs.contains(&root.join("Dockerfile")));
-        assert!(inputs.contains(&root.join(".github/workflows/release.yml")));
+        assert!(inputs.contains(&root.join("Dockerfile.alpine")));
+        assert!(inputs.contains(&root.join("Dockerfile.trixie-slim")));
+        assert!(inputs.contains(&root.join(".forgejo/workflows/release.yml")));
     }
 
     /// The `cfg` predicates the sources may use, without whitespace. Each decides what a build
@@ -4217,7 +4242,7 @@ async fn run_server(
 
     info!(
         address = %addr,
-        version = env!("CARGO_PKG_VERSION"),
+        version = crate::version(),
         storage = state.storage.backend_name(),
         auth_enabled = state.auth.is_some(),
         body_limit_mb = state.config.server.body_limit_mb,

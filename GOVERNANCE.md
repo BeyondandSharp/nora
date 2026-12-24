@@ -44,8 +44,8 @@ Every release passes through four gates:
 |------|-----------|--------|
 | **Pre-commit** | `cargo fmt`, `cargo clippy`, version consistency check | Commit |
 | **Pre-push** | Full test suite, `cargo-deny` | Push |
-| **CI** | 12 parallel jobs (lint, test, clippy, security audit, semver-checks, CodeQL, integration) | Merge |
-| **Release** | Version gate (Cargo.toml = OpenAPI = Cargo.lock = git tag), build + sign + SBOM | Publish |
+| **CI** | Release and Docker publish workflows (action-template) | Tag push |
+| **Release** | Version gate (VERSION = git tag), build + sign + SBOM | Publish |
 
 Releases are signed with [cosign](https://github.com/sigstore/cosign) and include SBOM in CycloneDX and SPDX formats.
 
@@ -55,9 +55,11 @@ Only the maintainer can trigger a release by pushing a version tag.
 
 The [version gate script](scripts/pre-commit-check.sh) enforces consistency:
 
-- `Cargo.toml` version = OpenAPI spec version = `Cargo.lock` version
-- Git tag must match on release
-- CI fails immediately on mismatch
+- The single source of the version is the repository-root `VERSION` file; the
+  binary, health, backup and OpenAPI embed it through `crate::version()`
+  (`include_str!`), and `Cargo.toml`/`Cargo.lock` keep the placeholder `0.0.0`
+- Git tag must match `VERSION` on release
+- The release workflow fails immediately on mismatch
 
 ## Communication
 

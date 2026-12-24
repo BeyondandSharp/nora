@@ -6,7 +6,10 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.15"
+# Placeholder only: the real version lives in the repository-root VERSION file
+# and is embedded at compile time by crate::version() (include_str! in
+# nora-registry/src/main.rs), which the binary, health, backup and OpenAPI use.
+version = "0.0.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"

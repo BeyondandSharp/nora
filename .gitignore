@@ -43,3 +43,8 @@ docs-site/
 # Local pipeline orchestration state (never commit)
 .nora-pipeline.json
 .nora-pipeline-claims.jsonl
+
+# Release artifacts built by .forgejo/release/prepare.sh
+dist/nora-*-src.tar.gz
+dist/nora-*-SHA256SUMS
+dist/nora-linux-*

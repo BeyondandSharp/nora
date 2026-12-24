@@ -66,7 +66,7 @@ async fn health_check(State(state): State<AppState>) -> (StatusCode, Json<Health
 
     let health = HealthStatus {
         status: status.to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: crate::version().to_string(),
         uptime_seconds: uptime,
         storage: StorageHealth {
             backend: state.storage.backend_name().to_string(),

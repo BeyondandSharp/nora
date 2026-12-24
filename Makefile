@@ -56,11 +56,13 @@ version-check:
 install-hooks:
 	@scripts/install-hooks.sh
 
+# The version is read from the repository-root VERSION file (the single source;
+# crate::version() embeds it into the binary and OpenAPI). No VERSION=... argument.
+RELEASE_VERSION := $(shell tr -d ' \t\r\n' < VERSION 2>/dev/null)
+
 release:
-ifndef VERSION
-	$(error VERSION is required. Usage: make release VERSION=0.7.3)
-endif
-	@scripts/pre-commit-check.sh "v$(VERSION)"
+	@test -n "$(RELEASE_VERSION)" || { echo "VERSION file is missing or empty" >&2; exit 1; }
+	@scripts/pre-commit-check.sh "$(RELEASE_VERSION)"
 	$(MAKE) check
-	git tag -a "v$(VERSION)" -m "Release v$(VERSION)"
-	@echo "Ready to push: git push origin v$(VERSION)"
+	git tag -a "$(RELEASE_VERSION)" -m "Release $(RELEASE_VERSION)"
+	@echo "Ready to push: git push origin $(RELEASE_VERSION)"
