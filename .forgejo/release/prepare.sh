@@ -104,6 +104,14 @@ if command -v cargo >/dev/null 2>&1; then
         rustup target add "$musl_target" >/dev/null 2>&1 || true
       fi
     fi
+    # C dependencies (ring, ...) need a musl-target C compiler on glibc hosts.
+    if ! command -v "${musl_arch}-linux-musl-gcc" >/dev/null 2>&1; then
+      if command -v apt-get >/dev/null 2>&1; then
+        echo "[INFO] installing musl-tools for the musl build (best effort)" >&2
+        ( DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+          && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools ) >/dev/null 2>&1 || true
+      fi
+    fi
     musl_ok=0
     if cargo build --release --locked --target "$musl_target" -p nora-registry; then
       musl_ok=1
