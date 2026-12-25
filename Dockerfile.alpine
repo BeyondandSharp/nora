@@ -49,11 +49,12 @@ ARG SOURCE_DATE_EPOCH=0
 # The binary shipped carries no fault injection route (`/__fi/`, src/fault_injection.rs),
 # whatever features or build inputs this build was given: grep refuses it.
 ARG CARGO_FEATURES=""
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/target \
-    cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
-    cp target/release/nora /nora && \
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=build-target-${TARGETARCH},target=/build/target,sharing=locked \
+    CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
+    cp /build/target/${TARGETARCH}/release/nora /nora && \
     strip /nora && \
     ! grep -qF '/__fi/' /nora
 
@@ -89,9 +90,9 @@ COPY fuzz/ fuzz/
 # injection route in the binary shipped.
 ARG SOURCE_DATE_EPOCH=0
 ARG CARGO_FEATURES=""
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/target \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/build/target,sharing=locked \
     cargo build --release --locked --target aarch64-unknown-linux-musl -p nora-registry $CARGO_FEATURES && \
     cp target/aarch64-unknown-linux-musl/release/nora /nora && \
     aarch64-linux-musl-strip /nora && \

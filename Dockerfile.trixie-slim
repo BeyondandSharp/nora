@@ -33,11 +33,12 @@ COPY fuzz/ fuzz/
 # Fixed clock for mimalloc's __DATE__/__TIME__ (see Dockerfile.alpine).
 ARG SOURCE_DATE_EPOCH=0
 ARG CARGO_FEATURES=""
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/build/target \
-    cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
-    cp target/release/nora /nora && \
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=build-target-${TARGETARCH},target=/build/target,sharing=locked \
+    CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
+    cp /build/target/${TARGETARCH}/release/nora /nora && \
     strip /nora && \
     ! grep -qF '/__fi/' /nora
 

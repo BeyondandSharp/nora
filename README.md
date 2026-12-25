@@ -30,7 +30,7 @@ Open [http://localhost:4000/ui/](http://localhost:4000/ui/): the registry is rea
 - **Ready to operate.** A web UI in English, Russian and Chinese — browsing, API tokens with read, write and admin roles, and an admin settings page that also edits every format's upstream sources — keyless publishing from GitHub Actions and GitLab CI with OIDC, rate limits, an audit log and Prometheus metrics.
 - **Works without the internet.** `nora mirror` prefetches what your lockfiles name for air-gapped networks, `nora import` moves an Artifactory or Nexus repository in, and `nora backup` / `nora restore` keep a copy.
 
-## What's new in 0.1.6
+## What's new in 0.1.7
 
 - **Source statistics page.** `/ui/stats` shows every enabled registry and repository with each source's activity count, progress bar and share since restart (English, Russian and Chinese).
 - **Source shares on the dashboard.** The dashboard's mount points table has a separate Share / 占比 column whose percentages line up with each proxy upstream address of that row (per registry for flat formats, per repository for Docker prefix groups, rpm, deb, apk and openwrt). `/api/ui/dashboard` exposes the same values in `proxy_upstream_shares` next to `proxy_upstreams`.
