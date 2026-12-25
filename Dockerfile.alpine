@@ -51,10 +51,17 @@ ARG SOURCE_DATE_EPOCH=0
 # whatever features or build inputs this build was given: grep refuses it.
 ARG CARGO_FEATURES=""
 ARG TARGETARCH
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
+ARG CARGO_MIRROR_REGISTRY
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=build-target-${TARGETARCH},target=/build/target,sharing=locked \
-    CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
+    if [ -n "${CARGO_MIRROR_REGISTRY:-}" ]; then \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR_REGISTRY}" \
+            > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
     cp /build/target/${TARGETARCH}/release/nora /nora && \
     strip /nora && \
     ! grep -qF '/__fi/' /nora
@@ -67,6 +74,8 @@ COPY --from=builder /nora /nora
 FROM ${BASE_REGISTRY}/library/rust:1-alpine3.21@sha256:7dba3db75b0d5861af2e5dcf5b87347411e84403b5c9835be00ef1e72e299d2a AS cross-arm64
 
 ARG APK_PROXY=
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
 
 RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
         sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
@@ -91,10 +100,15 @@ COPY fuzz/ fuzz/
 # injection route in the binary shipped.
 ARG SOURCE_DATE_EPOCH=0
 ARG CARGO_FEATURES=""
+ARG CARGO_MIRROR_REGISTRY
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release --locked --target aarch64-unknown-linux-musl -p nora-registry $CARGO_FEATURES && \
+    if [ -n "${CARGO_MIRROR_REGISTRY:-}" ]; then \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR_REGISTRY}" \
+            > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && cargo build --release --locked --target aarch64-unknown-linux-musl -p nora-registry $CARGO_FEATURES && \
     cp target/aarch64-unknown-linux-musl/release/nora /nora && \
     aarch64-linux-musl-strip /nora && \
     ! grep -qF '/__fi/' /nora

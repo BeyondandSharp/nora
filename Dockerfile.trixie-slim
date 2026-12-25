@@ -35,10 +35,17 @@ COPY fuzz/ fuzz/
 ARG SOURCE_DATE_EPOCH=0
 ARG CARGO_FEATURES=""
 ARG TARGETARCH
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
+ARG CARGO_MIRROR_REGISTRY
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=build-target-${TARGETARCH},target=/build/target,sharing=locked \
-    CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
+    if [ -n "${CARGO_MIRROR_REGISTRY:-}" ]; then \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR_REGISTRY}" \
+            > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
+    fi \
+    && CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
     cp /build/target/${TARGETARCH}/release/nora /nora && \
     strip /nora && \
     ! grep -qF '/__fi/' /nora
