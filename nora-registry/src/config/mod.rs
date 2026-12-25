@@ -3498,9 +3498,14 @@ proxies = [
             "systemctl enable nora",
             "rc-update add nora default",
             "update-rc.d nora defaults",
+            "https://github.com/BeyondandSharp/nora/releases",
         ] {
             assert!(script.contains(wanted), "install.sh lacks {wanted}");
         }
+        assert!(
+            !script.contains("r.fchscastle.com"),
+            "install.sh must not depend on the intranet mirror"
+        );
     }
 
     /// Every fatal case of loading comes back as its own typed error, never a panic:

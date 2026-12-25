@@ -2,11 +2,14 @@
 # NORA Artifact Registry — installer
 #
 # One-line install:
-#   curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- --port 4000
+#   curl -fsSL https://github.com/BeyondandSharp/nora/releases/latest/download/install.sh | sh -s -- --port 4000
+#   (or the script's source on main:
+#    curl -fsSL https://raw.githubusercontent.com/BeyondandSharp/nora/main/dist/install.sh | sh -s -- --port 4000)
 #
 # The script detects the Linux distribution, architecture (amd64/arm64), libc
 # (glibc/musl) and init system (systemd, OpenRC or SysV), downloads a matching
-# binary, installs it with a default configuration and sets up autostart.
+# binary from the GitHub Releases of BeyondandSharp/nora (or a custom base URL),
+# installs it with a default configuration and sets up autostart.
 #
 # Options (all have env equivalents):
 #   --port N            listen port (default 4000, NORA_PORT)
@@ -18,10 +21,10 @@
 #   --log-dir DIR       log directory (default /var/log/nora, NORA_LOG_DIR)
 #   --install-dir DIR   binary directory (default /usr/local/bin, NORA_INSTALL_DIR)
 #   --storage-path DIR  local storage path (default: data dir, NORA_STORAGE_PATH)
-#   --base-url URL      directory that hosts the binaries (default
-#                       https://r.fchscastle.com/raw/install, NORA_BASE_URL)
-#   --version TAG       release directory under --base-url to download from
-#                       (NORA_VERSION); tries <base>/<tag> then <base>
+#   --base-url URL      download binaries from a custom directory instead of
+#                       GitHub Releases (NORA_BASE_URL)
+#   --version TAG       GitHub release tag (default: latest, NORA_VERSION); with
+#                       --base-url, tries <base>/<tag> then <base>
 #   --binary FILE       install this local binary instead of downloading
 #                       (NORA_BINARY)
 #   --binary-url URL    download the binary from this exact URL (NORA_BINARY_URL)
@@ -31,7 +34,7 @@
 #   -h, --help          show this help
 set -eu
 
-DEFAULT_BASE_URL="https://r.fchscastle.com/raw/install"
+GITHUB_REPO="${NORA_GITHUB_REPO:-BeyondandSharp/nora}"
 SERVICE_USER="nora"
 
 usage() {
@@ -48,8 +51,10 @@ Usage: install.sh [options]
   --log-dir DIR       log directory (default /var/log/nora)
   --install-dir DIR   binary directory (default /usr/local/bin)
   --storage-path DIR  local storage path (default: data dir)
-  --base-url URL      directory that hosts the binaries
-  --version TAG       release directory under --base-url
+  --base-url URL      custom directory that hosts the binaries
+                      (default: GitHub Releases of BeyondandSharp/nora)
+  --version TAG       GitHub release tag (default: latest); with --base-url,
+                      tries <base>/<tag> then <base>
   --binary FILE       install this local binary instead of downloading
   --binary-url URL    download the binary from this exact URL
   --init SYSTEM       auto (default), systemd, openrc, sysv, none
@@ -57,7 +62,7 @@ Usage: install.sh [options]
   -h, --help          show this help
 
 One-line install:
-  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- --port 4000
+  curl -fsSL https://github.com/BeyondandSharp/nora/releases/latest/download/install.sh | sh -s -- --port 4000
 USAGE_EOF
 }
 
@@ -69,7 +74,7 @@ CONFIG_DIR="${NORA_CONFIG_DIR:-/etc/nora}"
 LOG_DIR="${NORA_LOG_DIR:-/var/log/nora}"
 INSTALL_DIR="${NORA_INSTALL_DIR:-/usr/local/bin}"
 STORAGE_PATH="${NORA_STORAGE_PATH:-}"
-BASE_URL="${NORA_BASE_URL:-$DEFAULT_BASE_URL}"
+BASE_URL="${NORA_BASE_URL:-}"
 VERSION="${NORA_VERSION:-}"
 BINARY_FILE="${NORA_BINARY:-}"
 BINARY_URL="${NORA_BINARY_URL:-}"
@@ -261,10 +266,30 @@ else
     else
         ASSETS="nora-linux-${ARCH} nora-linux-${ARCH}-musl"
     fi
-    if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then
-        BASES="${BASE_URL%/}/${VERSION} ${BASE_URL%/}"
+    TAG=""
+    if [ -n "$BASE_URL" ]; then
+        if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then
+            TAG="$VERSION"
+            BASES="${BASE_URL%/}/${VERSION} ${BASE_URL%/}"
+        else
+            BASES="${BASE_URL%/}"
+        fi
     else
-        BASES="${BASE_URL%/}"
+        GITHUB_RELEASES="https://github.com/${GITHUB_REPO}/releases"
+        if [ -n "$VERSION" ] && [ "$VERSION" != "latest" ]; then
+            TAG="$VERSION"
+            BASES="${GITHUB_RELEASES}/download/${TAG}"
+        else
+            if download "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" "$TMPDIR_NORA/latest.json" 2>/dev/null; then
+                TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR_NORA/latest.json" | head -n 1)
+            fi
+            if [ -n "$TAG" ]; then
+                BASES="${GITHUB_RELEASES}/download/${TAG}"
+            else
+                echo "warning: could not resolve the latest GitHub release tag; trying latest/download without checksum" >&2
+                BASES="${GITHUB_RELEASES}/latest/download"
+            fi
+        fi
     fi
     FOUND_BASE=""
     for base in $BASES; do
@@ -280,16 +305,23 @@ else
         if [ -n "$FOUND_BASE" ]; then break; fi
     done
     if [ -z "$FOUND_BASE" ]; then
-        echo "error: could not download a NORA binary for ${ARCH}/${LIBC} from ${BASE_URL}" >&2
-        echo "       tried: ${ASSETS}" >&2
-        echo "       hint: pass --binary-url URL, --binary FILE or --base-url URL" >&2
+        echo "error: could not download a NORA binary for ${ARCH}/${LIBC}" >&2
+        echo "       tried: ${ASSETS} under: ${BASES}" >&2
+        echo "       hint: pass --version TAG, --base-url URL, --binary-url URL or --binary FILE" >&2
         exit 1
     fi
-    if download "${FOUND_BASE}/SHA256SUMS" "$TMPDIR_NORA/SHA256SUMS" 2>/dev/null; then
+    SUMS_FILE=""
+    if [ -n "$TAG" ] && download "${FOUND_BASE}/nora-${TAG}-SHA256SUMS" "$TMPDIR_NORA/SHA256SUMS" 2>/dev/null; then
+        SUMS_FILE="$TMPDIR_NORA/SHA256SUMS"
+    fi
+    if [ -z "$SUMS_FILE" ] && download "${FOUND_BASE}/SHA256SUMS" "$TMPDIR_NORA/SHA256SUMS" 2>/dev/null; then
+        SUMS_FILE="$TMPDIR_NORA/SHA256SUMS"
+    fi
+    if [ -n "$SUMS_FILE" ]; then
         want=$(awk -v name="$SELECTED_NAME" '{
             n=$2; sub(/^\*/, "", n);
             if (n == name) { print $1; exit }
-        }' "$TMPDIR_NORA/SHA256SUMS")
+        }' "$SUMS_FILE")
         if [ -n "$want" ]; then
             got=""
             if command -v sha256sum >/dev/null 2>&1; then
@@ -305,6 +337,8 @@ else
                 echo "SHA256 verified."
             fi
         fi
+    else
+        echo "warning: no SHA256SUMS found at ${FOUND_BASE}; skipping checksum" >&2
     fi
 fi
 chmod 0755 "$BIN_TMP"

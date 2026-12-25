@@ -61,7 +61,12 @@ if command -v cargo >/dev/null 2>&1; then
     # glibc binary is still published for glibc hosts).
     musl_target="${musl_arch}-unknown-linux-musl"
     if command -v rustup >/dev/null 2>&1; then
-      rustup target add "$musl_target" >/dev/null 2>&1 || true
+      toolchain=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
+      if [ -n "$toolchain" ]; then
+        rustup target add --toolchain "$toolchain" "$musl_target" >/dev/null 2>&1 || true
+      else
+        rustup target add "$musl_target" >/dev/null 2>&1 || true
+      fi
     fi
     if cargo build --release --locked --target "$musl_target" -p nora-registry; then
       musl_bin="dist/nora-linux-${arch}-musl"

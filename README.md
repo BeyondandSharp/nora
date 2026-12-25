@@ -66,18 +66,22 @@ Opt-in: the Hugging Face proxy (`NORA_HF_ENABLED=true`), RPM/Debian pull-through
 
 ## Install
 
-- **One-line installer (self-hosted, recommended):** detects the Linux distribution, architecture, libc (glibc/musl) and init system (systemd, OpenRC or SysV), installs NORA, writes `/etc/nora/nora.env`, enables autostart and checks `/health`. Works on Debian/Ubuntu and Alpine (POSIX `sh`, no bash needed); amd64 is published and arm64 is selected automatically when an asset is available.
+- **One-line installer (GitHub, recommended):** downloads the installer from GitHub Releases (or the repo's `main` branch), then detects the Linux distribution, architecture, libc (glibc/musl) and init system (systemd, OpenRC or SysV), downloads the matching binary from the [GitHub Releases](https://github.com/BeyondandSharp/nora/releases) of `BeyondandSharp/nora`, verifies its `SHA256SUMS`, writes `/etc/nora/nora.env`, enables autostart and checks `/health`. Works on Debian/Ubuntu and Alpine (POSIX `sh`, no bash needed; glibc and musl amd64 assets are published; arm64 is selected automatically when an asset is available).
 
   ```sh
-  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- --port 4000
+  # Installer asset from the latest GitHub release
+  curl -fsSL https://github.com/BeyondandSharp/nora/releases/latest/download/install.sh | sh -s -- --port 4000
+
+  # Or the installer from the repository's main branch
+  curl -fsSL https://raw.githubusercontent.com/BeyondandSharp/nora/main/dist/install.sh | sh -s -- --port 4000
 
   # Examples: pick another port/public URL, or install without starting yet
-  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- \
+  curl -fsSL https://github.com/BeyondandSharp/nora/releases/latest/download/install.sh | sh -s -- \
     --port 4100 --public-url https://registry.example.com
-  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- --no-start
+  curl -fsSL https://github.com/BeyondandSharp/nora/releases/latest/download/install.sh | sh -s -- --no-start
   ```
 
-  Options: `--port`, `--host`, `--public-url`, `--data-dir`, `--config-dir`, `--log-dir`, `--install-dir`, `--storage-path`, `--base-url`, `--version`, `--binary FILE`, `--binary-url URL`, `--init auto|systemd|openrc|sysv|none`, `--no-start`, `--help`. The script source is [dist/install.sh](dist/install.sh); binaries and `SHA256SUMS` are published at `https://r.fchscastle.com/raw/install/`, and the script itself is also at [git.fchscastle.com](https://git.fchscastle.com/BeyondandSharp/nora/raw/branch/main/dist/install.sh).
+  Options: `--port`, `--host`, `--public-url`, `--data-dir`, `--config-dir`, `--log-dir`, `--install-dir`, `--storage-path`, `--base-url`, `--version`, `--binary FILE`, `--binary-url URL`, `--init auto|systemd|openrc|sysv|none`, `--no-start`, `--help`. `--version TAG` selects a GitHub release tag (default: the latest release); `--base-url URL` downloads from a custom mirror instead. The script source is [dist/install.sh](dist/install.sh); binaries and checksums are attached to each [GitHub release](https://github.com/BeyondandSharp/nora/releases).
 - **Docker:** `getnora/nora` on Docker Hub and `ghcr.io/getnora-io/nora` (amd64, arm64), with RED OS and Astra Linux SE variants (`<version>-redos`, `<version>-astra`).
 - **Kubernetes:** `helm repo add nora https://getnora-io.github.io/helm-charts && helm install nora nora/nora` ([Helm guide](https://getnora.dev/deployment/helm/)).
 - **Binary, `.deb` / `.rpm` packages, from source:** [installation guide](https://getnora.dev/getting-started/installation/).
