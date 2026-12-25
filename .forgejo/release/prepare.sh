@@ -24,6 +24,10 @@ git archive --format=tar --prefix="nora-${RELEASE_VERSION}/" HEAD | gzip -n > "$
 printf '%s\n' "$GITHUB_WORKSPACE/$src" >> "$RELEASE_ASSETS_FILE"
 echo "[OK] source archive: $GITHUB_WORKSPACE/$src"
 
+# The installer is published as an asset too, so
+# releases/download/<tag>/install.sh always matches that release's binaries.
+printf '%s\n' "$GITHUB_WORKSPACE/dist/install.sh" >> "$RELEASE_ASSETS_FILE"
+
 # 2. Release binary (best effort). The version is compiled in from VERSION via
 #    include_str! in nora-registry/src/main.rs, so the binary reports ${version}.
 if ! command -v cargo >/dev/null 2>&1; then
@@ -38,21 +42,44 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 if command -v cargo >/dev/null 2>&1; then
+  build_assets=""
   if cargo build --release --locked -p nora-registry; then
     case "$(uname -m)" in
-      x86_64) arch=amd64 ;;
-      aarch64|arm64) arch=arm64 ;;
-      *) arch=$(uname -m) ;;
+      x86_64) arch=amd64; musl_arch=x86_64 ;;
+      aarch64|arm64) arch=arm64; musl_arch=aarch64 ;;
+      *) arch=$(uname -m); musl_arch=$(uname -m) ;;
     esac
     bin="dist/nora-linux-${arch}"
     cp target/release/nora "$bin"
     chmod +x "$bin"
     printf '%s\n' "$GITHUB_WORKSPACE/$bin" >> "$RELEASE_ASSETS_FILE"
-    ( cd dist && sha256sum "nora-${RELEASE_VERSION}-src.tar.gz" "nora-linux-${arch}" > "nora-${RELEASE_VERSION}-SHA256SUMS" )
-    printf '%s\n' "$GITHUB_WORKSPACE/dist/nora-${RELEASE_VERSION}-SHA256SUMS" >> "$RELEASE_ASSETS_FILE"
+    build_assets="$build_assets nora-linux-${arch}"
     echo "[OK] binary: $GITHUB_WORKSPACE/$bin"
+
+    # Static musl build for Alpine and other musl distributions (best effort:
+    # the job image may not have the musl target/tooling, in which case the
+    # glibc binary is still published for glibc hosts).
+    musl_target="${musl_arch}-unknown-linux-musl"
+    if command -v rustup >/dev/null 2>&1; then
+      rustup target add "$musl_target" >/dev/null 2>&1 || true
+    fi
+    if cargo build --release --locked --target "$musl_target" -p nora-registry; then
+      musl_bin="dist/nora-linux-${arch}-musl"
+      cp "target/${musl_target}/release/nora" "$musl_bin"
+      chmod +x "$musl_bin"
+      printf '%s\n' "$GITHUB_WORKSPACE/$musl_bin" >> "$RELEASE_ASSETS_FILE"
+      build_assets="$build_assets nora-linux-${arch}-musl"
+      echo "[OK] musl binary: $GITHUB_WORKSPACE/$musl_bin"
+    else
+      echo "[WARN] musl build failed; no nora-linux-${arch}-musl asset" >&2
+    fi
   else
     echo "[WARN] cargo build failed; publishing the source archive only" >&2
+  fi
+  if [ -n "$build_assets" ]; then
+    # shellcheck disable=SC2086
+    ( cd dist && sha256sum "nora-${RELEASE_VERSION}-src.tar.gz" install.sh $build_assets > "nora-${RELEASE_VERSION}-SHA256SUMS" )
+    printf '%s\n' "$GITHUB_WORKSPACE/dist/nora-${RELEASE_VERSION}-SHA256SUMS" >> "$RELEASE_ASSETS_FILE"
   fi
 else
   echo "[WARN] no Rust toolchain available; publishing the source archive only" >&2

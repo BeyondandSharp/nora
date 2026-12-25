@@ -3486,6 +3486,23 @@ proxies = [
         }
     }
 
+    /// The one-line installer detects the init system and accepts options such as `--port`.
+    #[test]
+    fn install_script_detects_init_systems_and_takes_options() {
+        let script = include_str!("../../../dist/install.sh");
+        for wanted in [
+            "#!/bin/sh",
+            "--port)",
+            "--public-url",
+            "/sbin/openrc-run",
+            "systemctl enable nora",
+            "rc-update add nora default",
+            "update-rc.d nora defaults",
+        ] {
+            assert!(script.contains(wanted), "install.sh lacks {wanted}");
+        }
+    }
+
     /// Every fatal case of loading comes back as its own typed error, never a panic:
     /// an unreadable config file, invalid TOML, and a configuration validation rejects.
     #[test]
