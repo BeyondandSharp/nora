@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.4
 #
 # Multi-platform packaging from pre-built binaries.
 # No compilation — just COPY the right binary for the target arch.
@@ -9,7 +8,9 @@
 #
 # Expects nora-linux-amd64 and nora-linux-arm64 in the build context.
 
-FROM alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
+ARG BASE_REGISTRY=docker.io
+
+FROM ${BASE_REGISTRY}/library/alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
 ARG TARGETARCH
 ARG APK_PROXY=
 
