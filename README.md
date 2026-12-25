@@ -30,6 +30,13 @@ Open [http://localhost:4000/ui/](http://localhost:4000/ui/): the registry is rea
 - **Ready to operate.** A web UI in English, Russian and Chinese — browsing, API tokens with read, write and admin roles, and an admin settings page that also edits every format's upstream sources — keyless publishing from GitHub Actions and GitLab CI with OIDC, rate limits, an audit log and Prometheus metrics.
 - **Works without the internet.** `nora mirror` prefetches what your lockfiles name for air-gapped networks, `nora import` moves an Artifactory or Nexus repository in, and `nora backup` / `nora restore` keep a copy.
 
+## What's new in 0.1.1
+
+- **Source statistics page.** `/ui/stats` shows every enabled registry and repository with each source's activity count, progress bar and share since restart (English, Russian and Chinese).
+- **Source shares on the dashboard.** The dashboard's mount points table has a separate Share / 占比 column whose percentages line up with each proxy upstream address of that row (per registry for flat formats, per repository for Docker prefix groups, rpm, deb, apk and openwrt). `/api/ui/dashboard` exposes the same values in `proxy_upstream_shares` next to `proxy_upstreams`.
+- **Dashboard layout and activity source names.** Mount points and recent activity are stacked vertically instead of side by side, and recent activity has a source-name column showing which configured source served the artifact (local, the upstream that succeeded, or the recorded cache origin). The same `source_name` is in the dashboard JSON API.
+- **One-line installer with system detection.** `dist/install.sh` is a POSIX `sh` installer that detects the Linux distribution, architecture, libc (glibc/musl) and init system (systemd, OpenRC or SysV), downloads a matching static binary, verifies `SHA256SUMS`, writes `/etc/nora/nora.env`, configures autostart and checks `/health`. It accepts options such as `--port`, `--host`, `--public-url`, `--base-url`, `--binary`, `--init` and `--no-start`.
+
 ## Supported formats
 
 | Format | Proxy & cache | Hosted |
@@ -59,6 +66,18 @@ Opt-in: the Hugging Face proxy (`NORA_HF_ENABLED=true`), RPM/Debian pull-through
 
 ## Install
 
+- **One-line installer (self-hosted, recommended):** detects the Linux distribution, architecture, libc (glibc/musl) and init system (systemd, OpenRC or SysV), installs NORA, writes `/etc/nora/nora.env`, enables autostart and checks `/health`. Works on Debian/Ubuntu and Alpine (POSIX `sh`, no bash needed); amd64 is published and arm64 is selected automatically when an asset is available.
+
+  ```sh
+  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- --port 4000
+
+  # Examples: pick another port/public URL, or install without starting yet
+  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- \
+    --port 4100 --public-url https://registry.example.com
+  curl -fsSL https://r.fchscastle.com/raw/install/install.sh | sh -s -- --no-start
+  ```
+
+  Options: `--port`, `--host`, `--public-url`, `--data-dir`, `--config-dir`, `--log-dir`, `--install-dir`, `--storage-path`, `--base-url`, `--version`, `--binary FILE`, `--binary-url URL`, `--init auto|systemd|openrc|sysv|none`, `--no-start`, `--help`. The script source is [dist/install.sh](dist/install.sh); binaries and `SHA256SUMS` are published at `https://r.fchscastle.com/raw/install/`, and the script itself is also at [git.fchscastle.com](https://git.fchscastle.com/BeyondandSharp/nora/raw/branch/main/dist/install.sh).
 - **Docker:** `getnora/nora` on Docker Hub and `ghcr.io/getnora-io/nora` (amd64, arm64), with RED OS and Astra Linux SE variants (`<version>-redos`, `<version>-astra`).
 - **Kubernetes:** `helm repo add nora https://getnora-io.github.io/helm-charts && helm install nora nora/nora` ([Helm guide](https://getnora.dev/deployment/helm/)).
 - **Binary, `.deb` / `.rpm` packages, from source:** [installation guide](https://getnora.dev/getting-started/installation/).
