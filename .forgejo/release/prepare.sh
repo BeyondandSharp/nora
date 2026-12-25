@@ -70,7 +70,9 @@ if command -v cargo >/dev/null 2>&1; then
     echo "[WARN] first cargo build failed; retrying with rsproxy mirror" >&2
     export RUSTUP_DIST_SERVER="https://rsproxy.cn"
     export RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup"
-    if cargo build --release --locked -p nora-registry; then
+    if cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' \
+      --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' \
+      build --release --locked -p nora-registry; then
       build_ok=1
     fi
   fi
@@ -102,7 +104,18 @@ if command -v cargo >/dev/null 2>&1; then
         rustup target add "$musl_target" >/dev/null 2>&1 || true
       fi
     fi
+    musl_ok=0
     if cargo build --release --locked --target "$musl_target" -p nora-registry; then
+      musl_ok=1
+    else
+      echo "[WARN] first musl build failed; retrying with rsproxy mirror" >&2
+      if cargo --config 'source.crates-io.replace-with="rsproxy-sparse"' \
+        --config 'source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"' \
+        build --release --locked --target "$musl_target" -p nora-registry; then
+        musl_ok=1
+      fi
+    fi
+    if [ "$musl_ok" -eq 1 ]; then
       musl_bin="dist/nora-linux-${arch}-musl"
       cp "target/${musl_target}/release/nora" "$musl_bin"
       chmod +x "$musl_bin"
