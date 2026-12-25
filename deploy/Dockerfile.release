@@ -11,8 +11,12 @@
 
 FROM alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
 ARG TARGETARCH
+ARG APK_PROXY=
 
-RUN apk upgrade --no-cache \
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
+    fi \
+    && apk upgrade --no-cache \
     && apk add --no-cache ca-certificates \
     && addgroup -S nora && adduser -S -G nora nora \
     && mkdir -p /data && chown nora:nora /data

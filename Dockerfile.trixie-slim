@@ -13,7 +13,12 @@
 # ── Build ──────────────────────────────────────────────────────────────────
 FROM rust:1-alpine3.21@sha256:7dba3db75b0d5861af2e5dcf5b87347411e84403b5c9835be00ef1e72e299d2a AS builder
 
-RUN apk add --no-cache musl-dev ca-certificates
+ARG APK_PROXY=
+
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache musl-dev ca-certificates
 
 WORKDIR /build
 

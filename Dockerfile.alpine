@@ -19,7 +19,12 @@
 # ── Build ──────────────────────────────────────────────────────────────────
 FROM rust:1-alpine3.21@sha256:7dba3db75b0d5861af2e5dcf5b87347411e84403b5c9835be00ef1e72e299d2a AS builder
 
-RUN apk add --no-cache musl-dev
+ARG APK_PROXY=
+
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache musl-dev
 
 WORKDIR /build
 
@@ -59,7 +64,12 @@ COPY --from=builder /nora /nora
 # ── Cross-compile arm64 (runs natively on x86, no QEMU) ──────────────────
 FROM rust:1-alpine3.21@sha256:7dba3db75b0d5861af2e5dcf5b87347411e84403b5c9835be00ef1e72e299d2a AS cross-arm64
 
-RUN apk add --no-cache musl-dev \
+ARG APK_PROXY=
+
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache musl-dev \
     && wget -qO- https://musl.cc/aarch64-linux-musl-cross.tgz | tar xz -C /opt
 
 ENV PATH="/opt/aarch64-linux-musl-cross/bin:$PATH" \
@@ -93,7 +103,15 @@ COPY --from=cross-arm64 /nora /nora
 # ── RED OS (FSTEC-certified, RPM-based) ───────────────────────────────────
 FROM registry.red-soft.ru/ubi8/ubi-minimal AS redos
 
-RUN microdnf install -y ca-certificates shadow-utils curl \
+ARG YUM_REPO=
+
+RUN if [ -n "${YUM_REPO}" ] && [ -d /etc/yum.repos.d ]; then \
+        for f in /etc/yum.repos.d/*.repo; do \
+            [ -f "$f" ] || continue; \
+            sed -i -E "s|^(baseurl=)https?://[^/]+|\1${YUM_REPO}|" "$f"; \
+        done; \
+    fi \
+    && microdnf install -y ca-certificates shadow-utils curl \
     && microdnf clean all \
     && groupadd -r nora && useradd -r -g nora -d /data -s /sbin/nologin nora \
     && mkdir -p /data && chown nora:nora /data
@@ -123,7 +141,15 @@ CMD ["serve"]
 # ── Astra Linux SE (FSTEC-certified, Debian-based) ────────────────────────
 FROM registry.astralinux.ru/library/astra/ubi17:latest AS astra
 
-RUN apt-get update \
+ARG APT_PROXY=
+
+RUN if [ -n "${APT_PROXY}" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+            [ -f "$f" ] || continue; \
+            sed -i -E "s|^(URIs:[[:space:]]*)https?://[^/]+|\1${APT_PROXY}|g; s|^(deb[[:space:]]+)https?://[^/]+|\1${APT_PROXY}|g" "$f"; \
+        done; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -r nora && useradd -r -g nora -d /data -s /usr/sbin/nologin nora \
@@ -154,7 +180,12 @@ CMD ["serve"]
 # ── Alpine (default — must be last) ───────────────────────────────────────
 FROM alpine:3.21@sha256:48b0309ca019d89d40f670aa1bc06e426dc0931948452e8491e3d65087abc07d
 
-RUN apk upgrade --no-cache \
+ARG APK_PROXY=
+
+RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
+        sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
+    fi \
+    && apk upgrade --no-cache \
     && apk add --no-cache ca-certificates \
     && addgroup -S nora && adduser -S -G nora nora \
     && mkdir -p /data && chown nora:nora /data
