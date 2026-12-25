@@ -28,9 +28,10 @@ binary, health, backup and OpenAPI inherit it at compile time through
 Docker (`.forgejo/workflows/docker-*.yml`):
 
 - secrets: `GHCR_TOKEN` (and/or `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN`)
-- variants: default table builds `alpine` (`Dockerfile.alpine`) and
-  `trixie-slim` (`Dockerfile.trixie-slim`, default variant carrying `latest`);
-  override with the `DOCKER_VARIANTS` repository variable
+- variants: this repository keeps only the Alpine variant (`Dockerfile.alpine`,
+  default variant carrying `latest`); set the `DOCKER_VARIANTS` repository
+  variable to the alpine-only table (the action-template default table also
+  names a `trixie-slim` Dockerfile this repository no longer carries)
 - platforms: default `linux/amd64,linux/arm64`; set `DOCKER_PLATFORMS` to narrow
 
 Release (`.forgejo/workflows/release*.yml`):

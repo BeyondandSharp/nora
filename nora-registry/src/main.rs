@@ -1276,7 +1276,6 @@ mod panic_strategy_tests {
             assert!(inputs.contains(&root.join(file)), "{file}");
         }
         assert!(inputs.contains(&root.join("Dockerfile.alpine")));
-        assert!(inputs.contains(&root.join("Dockerfile.trixie-slim")));
         assert!(inputs.contains(&root.join(".forgejo/workflows/release.yml")));
     }
 
