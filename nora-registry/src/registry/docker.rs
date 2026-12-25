@@ -648,20 +648,22 @@ async fn blob_open(
     legacy_key: &str,
 ) -> Result<
     (
+        String,
         u64,
         std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
     ),
     crate::storage::StorageError,
 > {
     match storage.get_reader(ns_key).await {
-        Err(crate::storage::StorageError::NotFound) if ns_key != legacy_key => {
-            storage.get_reader(legacy_key).await
-        }
-        other => other,
+        Ok((size, _pin, reader)) => Ok((ns_key.to_string(), size, reader)),
+        Err(crate::storage::StorageError::NotFound) if ns_key != legacy_key => storage
+            .get_reader(legacy_key)
+            .await
+            .map(|(size, _pin, reader)| (legacy_key.to_string(), size, reader)),
+        other => other.map(|(size, _pin, reader)| (ns_key.to_string(), size, reader)),
     }
     // Docker blobs are content-addressed: the URL digest is the integrity
     // check, so the stored pin is not needed here.
-    .map(|(size, _pin, reader)| (size, reader))
 }
 
 /// A blob served from storage or from a fill in flight, checked against its digest as it
@@ -1660,7 +1662,8 @@ async fn check_blob(
         }
         seen.push((key.clone(), legacy_key.clone()));
         // The copy GET would serve, opened the way GET opens it; the reader is dropped unread.
-        if let Ok((size, _reader)) = blob_open(&state.storage, &key, &legacy_key).await {
+        if let Ok((_served_key, size, _reader)) = blob_open(&state.storage, &key, &legacy_key).await
+        {
             opened = Some(size);
             break;
         }
@@ -1775,7 +1778,7 @@ async fn serve_local_blob(
     key: &str,
     legacy_key: &str,
 ) -> Option<Response> {
-    let (size, reader) = blob_open(&state.storage, key, legacy_key).await.ok()?;
+    let (served_key, size, reader) = blob_open(&state.storage, key, legacy_key).await.ok()?;
     // Integrity and quarantine — the gates HEAD asks too. Cover both the 206 range serve and
     // the 200 full serve below.
     if let Some(resp) = stored_blob_refusal(rc, state, name, digest) {
@@ -1822,7 +1825,14 @@ async fn serve_local_blob(
         "LOCAL",
         crate::sources::LOCAL_SOURCE_NAME,
     ));
-    let stream = blob_verifying_stream(reader, digest, format!("docker/{name}/blobs/{digest}"));
+    let evict_state = state.clone();
+    let evict_name = name.to_string();
+    let evict_digest = digest.to_string();
+    let evict_key = served_key;
+    let stream = blob_verifying_stream(reader, digest, format!("docker/{name}/blobs/{digest}"))
+        .on_mismatch(move || {
+            evict_corrupt_blob(evict_state, evict_name, evict_digest, evict_key);
+        });
     Some(
         Response::builder()
             .status(StatusCode::OK)
@@ -1834,6 +1844,135 @@ async fn serve_local_blob(
             .body(nora_registry::verified::stream_body(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     )
+}
+
+/// Evict a cached blob whose streamed integrity check failed and schedule a fresh upstream
+/// fetch, so the broken object is not served on every following request. The current response
+/// is already aborted by the verifying stream (the client never receives a complete body).
+fn evict_corrupt_blob(state: AppState, name: String, digest: String, key: String) {
+    let writes = state.cache_writes.clone();
+    writes.spawn("docker", async move {
+        tracing::warn!(
+            key = %key,
+            digest = %digest,
+            name = %name,
+            "evicting corrupt cached Docker blob after streamed integrity mismatch"
+        );
+        if let Err(e) = state.storage.delete(&key).await {
+            tracing::error!(
+                key = %key,
+                error = %e,
+                "failed to delete corrupt cached Docker blob during eviction"
+            );
+            return;
+        }
+        let _ = state
+            .storage
+            .delete(&crate::registry::origin_key(&key))
+            .await;
+        state.repo_index.invalidate("docker");
+        refetch_blob_after_eviction(&state, &name, &digest, &key).await;
+    });
+}
+
+/// Fetch a blob from the configured upstreams after its corrupt cache entry was evicted, verify
+/// it at every layer (`spool_upstream_blob`'s incremental hash, the source-file hash and the
+/// stored-object readback in `put_from_path_verified`) and cache it only when all pass.
+async fn refetch_blob_after_eviction(state: &AppState, name: &str, digest: &str, key: &str) {
+    let c = canonicalize(name, &state.config.docker);
+    let upstreams = c.upstreams_to_try(&state.config.docker.upstreams);
+    if upstreams.is_empty() {
+        tracing::warn!(
+            name,
+            digest,
+            "no Docker upstream configured to refetch an evicted blob"
+        );
+        return;
+    }
+    let names_to_try: Vec<String> = if name.contains('/') {
+        vec![name.to_string()]
+    } else {
+        vec![name.to_string(), format!("library/{name}")]
+    };
+    let temp_dir = proxy_temp_dir(&state.config.storage.path);
+    let expected = digest
+        .strip_prefix("sha256:")
+        .unwrap_or(digest)
+        .to_ascii_lowercase();
+    for try_name in &names_to_try {
+        for upstream in &upstreams {
+            match fetch_blob_from_upstream(
+                &state.http_client,
+                &upstream.url,
+                try_name,
+                digest,
+                &state.docker_auth,
+                state.config.docker.proxy_timeout,
+                state.config.docker.read_timeout,
+                expose_opt(&upstream.auth),
+                &state.circuit_breaker,
+                &temp_dir,
+            )
+            .await
+            {
+                Ok(mut fetched) => {
+                    if fetched.sha256 != expected {
+                        tracing::warn!(
+                            name = %name,
+                            digest = %digest,
+                            upstream = %upstream.url,
+                            expected = %expected,
+                            actual = %fetched.sha256,
+                            "refetched Docker blob SHA-256 mismatch from upstream — not cached"
+                        );
+                        continue;
+                    }
+                    match state
+                        .storage
+                        .put_from_path_verified(key, &fetched.path, &expected)
+                        .await
+                    {
+                        Ok(()) => {
+                            fetched._guard.disarm();
+                            if let Err(e) = record_origin(&state.storage, key, &upstream.url).await
+                            {
+                                tracing::warn!(
+                                    key = %key,
+                                    error = %e,
+                                    "failed to record Docker blob provenance after refetch"
+                                );
+                            }
+                            state.repo_index.invalidate("docker");
+                            tracing::info!(
+                                key = %key,
+                                digest = %digest,
+                                upstream = %upstream.url,
+                                "refetched and verified Docker blob after cache eviction"
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                key = %key,
+                                digest = %digest,
+                                error = %e,
+                                "refetched Docker blob failed storage verification — not cached"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        name = %name,
+                        digest = %digest,
+                        upstream = %upstream.url,
+                        error = ?e,
+                        "refetch after Docker cache eviction failed"
+                    );
+                }
+            }
+        }
+    }
 }
 
 async fn download_blob(
@@ -5234,7 +5373,7 @@ fn spawn_blob_spool(
         let sha_for_pin = fetched.sha256.clone();
         match state
             .storage
-            .put_from_path(&key, &fetched.path, Some(&sha_for_pin))
+            .put_from_path_verified(&key, &fetched.path, &sha_for_pin)
             .await
         {
             Ok(()) => {
@@ -5253,7 +5392,7 @@ fn spawn_blob_spool(
                 tracing::error!(
                     error = %e,
                     key = %key,
-                    "Failed to store proxied blob — the response still completes from the spool"
+                    "Failed to store verified proxied blob (bad copy removed) — the response still completes from the spool"
                 );
             }
         }
@@ -18295,6 +18434,61 @@ mod upstream_resume_tests {
         );
         assert!(cached(&ctx, &digest).await, "resumed blob must be cached");
         assert_eq!(proxy_temp_count(&ctx), 0);
+    }
+
+    /// A corrupted cached blob is detected while streaming, evicted from storage, and fetched
+    /// again from the upstream; the next pull then succeeds from the repaired cache.
+    #[tokio::test]
+    async fn corrupt_cached_blob_is_evicted_and_refetched() {
+        let (blob, digest) = layer(64 * 1024);
+        let upstream = scripted_upstream(blob.clone(), vec![Plan::fast()], None).await;
+        let ctx = ctx_for(&upstream, 5);
+        let c = canonicalize("library/test", &ctx.state.config.docker);
+        let key = blob_key(c.namespace.as_deref(), &c.name, &digest);
+
+        // Seed a corrupt cached copy; the URL digest still names the good blob.
+        ctx.state
+            .storage
+            .put(&key, b"corrupt cached copy")
+            .await
+            .unwrap();
+
+        let response = pull(&ctx, &digest).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        assert!(
+            body.is_err(),
+            "a corrupt cache hit must abort the streamed body, not deliver it"
+        );
+
+        let started = std::time::Instant::now();
+        let mut repaired = false;
+        while started.elapsed() < Duration::from_secs(10) {
+            if let Ok(data) = ctx.state.storage.get(&key).await {
+                if data.as_ref() == blob.as_slice() {
+                    repaired = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            repaired,
+            "the corrupt cache entry must be evicted and refetched from upstream"
+        );
+        assert!(
+            upstream.hits.load(Ordering::SeqCst) >= 1,
+            "an upstream fetch must happen after eviction"
+        );
+
+        let response = pull(&ctx, &digest).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        assert_eq!(
+            body.expect("the repaired cache entry must serve a clean body")
+                .as_ref(),
+            &blob[..]
+        );
     }
 
     /// A resume the upstream redirects to an inside address the guard refuses ends the

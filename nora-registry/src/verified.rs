@@ -380,6 +380,11 @@ pub fn on_streamed_mismatch(hook: fn()) {
     let _ = ON_STREAMED_MISMATCH.set(hook);
 }
 
+/// A one-shot callback run when a streamed pin check fails (before the aborted body is
+/// returned to the client). Handlers use it to evict a corrupt cached object and schedule a
+/// fresh upstream fetch instead of serving the same bad cache entry on every request.
+type MismatchHook = Box<dyn FnOnce() + Send + 'static>;
+
 /// Frame stream that hashes every frame and, when an integrity pin is
 /// present, withholds the FINAL frame until the digest has been checked at
 /// EOF — a mismatch aborts the body one frame short of completion, so a
@@ -396,6 +401,17 @@ pub struct VerifyingStream {
     /// One-frame holdback buffer (only used while `hashing` is active).
     held: Option<axum::body::Bytes>,
     done: bool,
+    /// Optional context-aware callback for a pin mismatch (e.g. cache eviction).
+    on_mismatch: Option<MismatchHook>,
+}
+
+impl VerifyingStream {
+    /// Attach a one-shot callback invoked when the streaming pin check fails. The callback
+    /// runs before the error frame is returned; use it to invalidate a corrupt cached copy.
+    pub fn on_mismatch(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.on_mismatch = Some(Box::new(hook));
+        self
+    }
 }
 
 impl futures::Stream for VerifyingStream {
@@ -434,6 +450,9 @@ impl futures::Stream for VerifyingStream {
                     if let Some((expected, hasher)) = self.hashing.take() {
                         let computed = hex::encode(hasher.finalize());
                         if computed != expected {
+                            if let Some(hook) = self.on_mismatch.take() {
+                                hook();
+                            }
                             // Counted by the binary as its buffered read counts it, so the operator
                             // sees a streamed mismatch in the metric too (GHSA-x5jx-6r5j-hjj9).
                             if let Some(hook) = ON_STREAMED_MISMATCH.get() {
@@ -475,6 +494,7 @@ pub fn verify_while_streaming(
         key,
         held: None,
         done: false,
+        on_mismatch: None,
     }
 }
 

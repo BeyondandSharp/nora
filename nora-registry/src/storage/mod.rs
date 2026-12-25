@@ -23,7 +23,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Reserved storage prefix for the repository signing key
 /// (`<storage.path>/.signing/nora.key`, see `main.rs` / [`crate::config::SigningConfig`]).
@@ -166,6 +166,21 @@ fn registry_label(key: &str) -> &str {
 
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
+}
+
+/// Full SHA-256 of a file on disk, read in bounded chunks (never loaded into RAM whole).
+async fn sha256_hex_of_file(path: &Path) -> std::io::Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub(crate) fn integrity_violation(key: &str, expected: &str, actual: &str) -> StorageError {
@@ -923,6 +938,101 @@ impl Storage {
         }
     }
 
+    /// Store a file under `key` only after checking the bytes twice: first the source file
+    /// itself against `expected_sha256` (so a spool whose bytes diverged from the incremental
+    /// hash used while downloading is never stored with a correct-looking pin), then the
+    /// final stored object read back from the backend (so an upload/storage corruption cannot
+    /// leave a wrong body pinned as the expected digest). On a stored-object mismatch the
+    /// object is deleted before returning the error.
+    ///
+    /// `expected_sha256` is the lowercase (or uppercase; normalised here) hex digest without
+    /// the `sha256:` prefix.
+    pub async fn put_from_path_verified(
+        &self,
+        key: &str,
+        src: &Path,
+        expected_sha256: &str,
+    ) -> Result<()> {
+        validate_storage_key(key)?;
+        let expected = expected_sha256.to_ascii_lowercase();
+
+        let source_hash = sha256_hex_of_file(src).await?;
+        if source_hash != expected {
+            STORAGE_OPERATIONS
+                .with_label_values(&["put", "integrity_fail"])
+                .inc();
+            tracing::error!(
+                key = %key,
+                expected = %expected,
+                actual = %source_hash,
+                "SECURITY: source file SHA-256 mismatch before caching — refusing to store"
+            );
+            return Err(StorageError::IntegrityViolation);
+        }
+
+        match self.inner.put_from_path(key, src, Some(&expected)).await {
+            Ok(()) => {
+                STORAGE_OPERATIONS.with_label_values(&["put", "ok"]).inc();
+            }
+            Err(e) => {
+                STORAGE_OPERATIONS
+                    .with_label_values(&["put", "error"])
+                    .inc();
+                return Err(e);
+            }
+        }
+
+        if let Err(e) = self.verify_stored_sha256(key, &expected).await {
+            tracing::error!(
+                key = %key,
+                expected = %expected,
+                error = %e,
+                "SECURITY: stored object failed SHA-256 verification after write — deleting corrupt cached object"
+            );
+            if let Err(delete_err) = self.inner.delete(key).await {
+                tracing::error!(
+                    key = %key,
+                    error = %delete_err,
+                    "failed to delete corrupt object after write verification failure"
+                );
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Read an object back from storage and check its complete SHA-256 against `expected_sha256`
+    /// (hex, without the `sha256:` prefix). Used by [`put_from_path_verified`] after a write and
+    /// available for integrity repair checks.
+    pub async fn verify_stored_sha256(&self, key: &str, expected_sha256: &str) -> Result<()> {
+        validate_storage_key(key)?;
+        let expected = expected_sha256.to_ascii_lowercase();
+        let (_, _, mut reader) = self.inner.get_reader(key).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = hex::encode(hasher.finalize());
+        if actual != expected {
+            STORAGE_OPERATIONS
+                .with_label_values(&["get", "integrity_fail"])
+                .inc();
+            tracing::error!(
+                key = %key,
+                expected = %expected,
+                actual = %actual,
+                "SECURITY: stored object SHA-256 mismatch after write"
+            );
+            return Err(StorageError::IntegrityViolation);
+        }
+        Ok(())
+    }
+
     /// Whether the store's conditional create is known to hold ([`ConditionalCreate`]).
     pub fn conditional_create(&self) -> ConditionalCreate {
         self.inner.conditional_create()
@@ -1309,6 +1419,125 @@ mod tests {
             Some(sha.as_str()),
             "put_from_path must record the hash-pin before returning (#604)"
         );
+    }
+
+    /// The verified streaming write path: the source file is hashed before upload and the
+    /// stored object is read back and hashed after upload. A mismatching source is never
+    /// stored; a stored object that fails readback is deleted rather than left behind pinned
+    /// to a digest it does not match.
+    #[tokio::test]
+    async fn put_from_path_verified_checks_source_and_stored_bytes() {
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        struct CorruptingPut {
+            inner: LocalStorage,
+            wrong: PathBuf,
+        }
+
+        #[async_trait]
+        impl StorageBackend for CorruptingPut {
+            async fn put(&self, key: &str, data: &[u8], sha256: &str) -> Result<()> {
+                self.inner.put(key, data, sha256).await
+            }
+            async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)> {
+                self.inner.get(key).await
+            }
+            async fn pin(&self, key: &str) -> Option<String> {
+                self.inner.pin(key).await
+            }
+            async fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix).await
+            }
+            async fn stat(&self, key: &str) -> Option<FileMeta> {
+                self.inner.stat(key).await
+            }
+            async fn health_check(&self) -> bool {
+                true
+            }
+            async fn total_size(&self) -> u64 {
+                0
+            }
+            fn backend_name(&self) -> &'static str {
+                "corrupting-put-test"
+            }
+            async fn put_from_path(
+                &self,
+                key: &str,
+                _src: &Path,
+                sha256: Option<&str>,
+            ) -> Result<()> {
+                // Simulate an upload/storage corruption: different bytes, caller's pin.
+                self.inner
+                    .put_from_path(key, self.wrong.as_path(), sha256)
+                    .await
+            }
+            async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> Result<()> {
+                self.inner.copy(src, dst, sha256).await
+            }
+            async fn get_reader(
+                &self,
+                key: &str,
+            ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)> {
+                self.inner.get_reader(key).await
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        let storage = Storage::new_local(store.to_str().unwrap());
+        let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+        let good_sha = sha(b"verified-bytes");
+
+        let good = dir.path().join("good.bin");
+        std::fs::write(&good, b"verified-bytes").unwrap();
+        storage
+            .put_from_path_verified("raw/verified/good", &good, &good_sha)
+            .await
+            .unwrap();
+        assert_eq!(
+            &storage.get("raw/verified/good").await.unwrap()[..],
+            b"verified-bytes"
+        );
+        assert_eq!(
+            storage.pin("raw/verified/good").await.as_deref(),
+            Some(good_sha.as_str())
+        );
+
+        // The source file does not hash to the digest the caller claims: nothing is stored.
+        let wrong_source = dir.path().join("wrong-source.bin");
+        std::fs::write(&wrong_source, b"other-bytes").unwrap();
+        let err = storage
+            .put_from_path_verified("raw/verified/wrong-source", &wrong_source, &good_sha)
+            .await;
+        assert!(matches!(err, Err(StorageError::IntegrityViolation)));
+        assert!(storage.stat("raw/verified/wrong-source").await.is_none());
+
+        // The source matches, but the backend stores different bytes: readback verification
+        // must fail and delete the corrupt object and its pin.
+        let stored_different = dir.path().join("stored-different.bin");
+        std::fs::write(&stored_different, b"corrupted-on-storage").unwrap();
+        let corrupting = Storage::from_backend(Arc::new(CorruptingPut {
+            inner: LocalStorage::new(store.to_str().unwrap()),
+            wrong: stored_different,
+        }));
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, b"verified-bytes").unwrap();
+        let err = corrupting
+            .put_from_path_verified("raw/verified/corrupt-store", &src, &good_sha)
+            .await;
+        assert!(matches!(err, Err(StorageError::IntegrityViolation)));
+        assert!(
+            corrupting
+                .stat("raw/verified/corrupt-store")
+                .await
+                .is_none(),
+            "a stored object that fails readback verification must be deleted"
+        );
+        assert!(corrupting.pin("raw/verified/corrupt-store").await.is_none());
     }
 
     /// #1154: after a write, a key's pin is the digest the write gave; a copy without one
@@ -2044,11 +2273,13 @@ mod tests {
         "put",
         "put_from_path",
         "put_from_path_if_absent",
+        "put_from_path_verified",
         "put_if_absent",
         "repin",
         "stat",
         "stat_exact",
         "sync_key",
+        "verify_stored_sha256",
     ];
 
     /// Every key- or prefix-taking wrapper method refuses an empty segment on both backends
@@ -2092,6 +2323,14 @@ mod tests {
                     (
                         "put_from_path_if_absent",
                         refused(&s.put_from_path_if_absent(key, &src_file, "00").await),
+                    ),
+                    (
+                        "put_from_path_verified",
+                        refused(&s.put_from_path_verified(key, &src_file, "00").await),
+                    ),
+                    (
+                        "verify_stored_sha256",
+                        refused(&s.verify_stored_sha256(key, "00").await),
                     ),
                     ("copy", copy_to && copy_from),
                     ("stat", s.stat(key).await.is_none()),
