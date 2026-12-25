@@ -12,14 +12,21 @@
 ARG BASE_REGISTRY=docker.io
 
 # ── Build ──────────────────────────────────────────────────────────────────
-FROM ${BASE_REGISTRY}/library/rust:1-alpine3.21@sha256:7dba3db75b0d5861af2e5dcf5b87347411e84403b5c9835be00ef1e72e299d2a AS builder
+FROM --platform=$BUILDPLATFORM ${BASE_REGISTRY}/library/rust:1-alpine3.21@sha256:7dba3db75b0d5861af2e5dcf5b87347411e84403b5c9835be00ef1e72e299d2a AS builder
 
+ARG TARGETARCH
 ARG APK_PROXY=
 
 RUN if [ -n "${APK_PROXY}" ] && [ -f /etc/apk/repositories ]; then \
         sed -i -E "s|^https?://[^/]+|${APK_PROXY}|" /etc/apk/repositories; \
     fi \
-    && apk add --no-cache musl-dev ca-certificates
+    && apk add --no-cache musl-dev ca-certificates \
+    && if [ "${TARGETARCH}" = "arm64" ]; then \
+        wget -qO- https://musl.cc/aarch64-linux-musl-cross.tgz | tar xz -C /opt; \
+    fi
+
+ENV PATH="/opt/aarch64-linux-musl-cross/bin:$PATH" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
 
 WORKDIR /build
 
@@ -27,6 +34,12 @@ WORKDIR /build
 # exact channel, so the release binary is reproducible regardless of the base
 # image's bundled rustc.
 COPY rust-toolchain.toml ./
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
+RUN if [ "${TARGETARCH}" = "arm64" ]; then \
+        rustup target add aarch64-unknown-linux-musl; \
+    fi
+
 COPY Cargo.toml Cargo.lock VERSION ./
 COPY nora-registry/ nora-registry/
 COPY fuzz/ fuzz/
@@ -34,9 +47,6 @@ COPY fuzz/ fuzz/
 # Fixed clock for mimalloc's __DATE__/__TIME__ (see Dockerfile.alpine).
 ARG SOURCE_DATE_EPOCH=0
 ARG CARGO_FEATURES=""
-ARG TARGETARCH
-ARG RUSTUP_DIST_SERVER
-ARG RUSTUP_UPDATE_ROOT
 ARG CARGO_MIRROR_REGISTRY
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
@@ -45,10 +55,16 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
         printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CARGO_MIRROR_REGISTRY}" \
             > "${CARGO_HOME:-/usr/local/cargo}/config.toml"; \
     fi \
-    && CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
-    cp /build/target/${TARGETARCH}/release/nora /nora && \
-    strip /nora && \
-    ! grep -qF '/__fi/' /nora
+    && if [ "${TARGETARCH}" = "arm64" ]; then \
+        CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked --target aarch64-unknown-linux-musl -p nora-registry $CARGO_FEATURES && \
+        cp /build/target/${TARGETARCH}/aarch64-unknown-linux-musl/release/nora /nora && \
+        aarch64-linux-musl-strip /nora; \
+    else \
+        CARGO_TARGET_DIR=/build/target/${TARGETARCH} cargo build --release --locked -p nora-registry $CARGO_FEATURES && \
+        cp /build/target/${TARGETARCH}/release/nora /nora && \
+        strip /nora; \
+    fi \
+    && ! grep -qF '/__fi/' /nora
 
 # ── Runtime ────────────────────────────────────────────────────────────────
 FROM ${BASE_REGISTRY}/library/debian:trixie-slim
