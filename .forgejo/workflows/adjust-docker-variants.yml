@@ -13,7 +13,7 @@ jobs:
     steps:
       - name: Adjust DOCKER_VARIANTS platforms
         env:
-          TOKEN: ${{ github.token }}
+          TOKEN: ${{ secrets.RELEASE_FORGEJO_TOKEN || github.token }}
           BASE: ${{ github.server_url }}/api/v1/repos/BeyondandSharp/nora/actions/variables
         run: |
           node --input-type=module - <<'NODE'
